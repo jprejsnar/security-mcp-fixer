@@ -1275,7 +1275,7 @@ checkout is active.
 | `submit_false_positive_approvals(repo_root=None)` | Open human approval checkboxes, automatically invoked by completion or explicitly requested to reopen. Only selected findings are dismissed; no AI approval argument is accepted. |
 | `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected host code outcome as `{id,status:"fixed" or "failed",reason}`. Leave `validation` empty. The server runs the production build for a `fixed` outcome that has none, records that log, and changes the outcome to `failed` when the build does not pass. A validation string already supplied is kept. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
 | `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
-| `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 obtain Yes/No consent, then submit file/phase coverage and write the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. Cancel/empty selection proceeds to the final report. |
+| `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
 | `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
 
 Software audit reports use clickable filename-and-line links (`#L12`) for VS Code
@@ -1431,9 +1431,10 @@ the same review again. Source selection follows false-positive review; audit
 consent follows source outcomes. Repeated completion does not repeat completed jobs.
 
 Follow each completion response's `status` and `next_tool`. Only after the human
-accepts auditing does `GENERATE_AUDIT_REPORT` provide `audit_prompt` and
-`output_path`. If a form cannot be displayed, ask the human before passing
-`choice="generate_report"` (Yes) or `"done"` (No); never infer consent.
+accepts auditing on the Windows dialog or the MCP form does `GENERATE_AUDIT_REPORT`
+provide `audit_prompt` and `output_path`. Passing `choice` or `selected_ids` does
+not consent and does not select findings. A host that cannot display a form
+authorizes no audit and no audit fix.
 `get_run_status` retains the workflow checklist and audit result
 after a native approval callback. A server restart is not a request to resume
 saved run state.

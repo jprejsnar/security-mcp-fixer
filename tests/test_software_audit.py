@@ -78,6 +78,11 @@ def _context():
     return context
 
 
+def _record_human_audit(engine, choice="generate_report"):
+    """Store a consent result the human form already collected."""
+    return server._software_audit_result(engine, choice)
+
+
 def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_alive(
     tmp_path, monkeypatch
 ):
@@ -394,7 +399,8 @@ def test_ordered_audit_consent_report_checkboxes_and_recorded_fix_report(
         denied = await server.choose_software_audit_action(
             ctx, str(engine.repo_root), choice="fix_from_report"
         )
-        assert denied["status"] == "AUDIT_REPORT_REQUIRED"
+        assert denied["status"] == "HUMAN_FORM_REQUIRED"
+        assert not engine.state.software_audit
         request = await server.complete_security_run(ctx, str(engine.repo_root))
         audit = request.structured_content
         assert audit["status"] == "GENERATE_AUDIT_REPORT"
@@ -601,11 +607,7 @@ def test_audit_start_prints_the_exact_prompt_to_the_console(tmp_path, monkeypatc
     monkeypatch.setattr(server, "_console_for_progress", lambda: console)
 
     # Act
-    result = asyncio.run(
-        server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="generate_report"
-        )
-    )
+    result = _record_human_audit(engine)
 
     # Assert
     prompt = result["audit_prompt"]
@@ -632,11 +634,7 @@ def test_generate_report_returns_the_prompt_and_home_path(tmp_path, monkeypatch)
     context = _context()
 
     # Act
-    result = asyncio.run(
-        server.choose_software_audit_action(
-            context, str(engine.repo_root), choice="generate_report"
-        )
-    )
+    result = _record_human_audit(engine)
 
     # Assert
     assert result["status"] == "GENERATE_AUDIT_REPORT"
@@ -800,11 +798,7 @@ def test_first_audit_response_keeps_the_prompt_and_later_reads_omit_it(
     monkeypatch.setenv("PROGRESS_CONSOLE", "off")
 
     # Act
-    first = asyncio.run(
-        server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="generate_report"
-        )
-    )
+    first = _record_human_audit(engine)
     again = asyncio.run(
         server.choose_software_audit_action(_context(), str(engine.repo_root))
     )
@@ -897,11 +891,7 @@ def test_failed_prompt_delivery_save_can_be_retried(tmp_path, monkeypatch):
 
     # Act
     with pytest.raises(OSError, match="disk full"):
-        asyncio.run(
-            server.choose_software_audit_action(
-                _context(), str(engine.repo_root), choice="generate_report"
-            )
-        )
+        _record_human_audit(engine)
     pending_after_failure = engine.state.software_audit.get("prompt_delivered")
     monkeypatch.setattr(engine, "_remember", original)
     delivered = asyncio.run(
@@ -1099,11 +1089,7 @@ def test_progress_draft_is_persisted_but_cannot_be_accepted_as_a_finished_report
     source.write_text("class App {}", encoding="utf-8")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     context = _context()
-    initial = asyncio.run(
-        server.choose_software_audit_action(
-            context, str(engine.repo_root), choice="generate_report"
-        )
-    )
+    initial = _record_human_audit(engine)
     report = Path(initial["output_path"])
     asyncio.run(
         server.choose_software_audit_action(
@@ -1148,11 +1134,7 @@ def test_progress_persistence_never_replaces_host_written_findings(
     # Arrange
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
-    initial = asyncio.run(
-        server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="generate_report"
-        )
-    )
+    initial = _record_human_audit(engine)
     report = Path(initial["output_path"])
     findings = (
         "# Actual audit findings\n### 7. Selectable findings\nNo selectable findings.\n"
@@ -1170,8 +1152,8 @@ def test_progress_persistence_never_replaces_host_written_findings(
     assert report.read_text(encoding="utf-8") == findings
 
 
-def test_fix_choice_starts_a_scan_when_no_report_exists(tmp_path, monkeypatch):
-    """Retain scan-then-select intent instead of stopping at a missing report."""
+def test_fix_choice_argument_does_not_start_a_scan(tmp_path, monkeypatch):
+    """A host-supplied fix choice is not consent to scan."""
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
@@ -1187,11 +1169,8 @@ def test_fix_choice_starts_a_scan_when_no_report_exists(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "GENERATE_AUDIT_REPORT"
-    assert result["choice"] == "fix_from_report"
-    assert result["select_after_report"] is True
-    assert "report_ready=True" in result["message"]
-    assert engine.state.software_audit["output_path"] == result["output_path"]
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit == {}
 
 
 def test_scan_progress_then_report_ready_opens_the_exact_report(tmp_path, monkeypatch):
@@ -1208,8 +1187,11 @@ def test_scan_progress_then_report_ready_opens_the_exact_report(tmp_path, monkey
 
     async def exercise():
         """Drive the same continuation the host AI receives after the scan choice."""
-        initial = await server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="fix_from_report"
+        initial = await asyncio.to_thread(
+            server._software_audit_result,
+            engine,
+            "fix_from_report",
+            select_after_report=True,
         )
         pending = await server.choose_software_audit_action(
             _context(), str(engine.repo_root)
@@ -1277,8 +1259,11 @@ def test_report_ready_never_uses_an_unrelated_report(
 
     async def exercise():
         """Create a pending scan, then add a differently named report as a distraction."""
-        initial = await server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="fix_from_report"
+        initial = await asyncio.to_thread(
+            server._software_audit_result,
+            engine,
+            "fix_from_report",
+            select_after_report=True,
         )
         _report(
             home, "### 7. Selectable findings\n- R99 | Low | old.cs:1 | Old finding\n"
@@ -1334,8 +1319,11 @@ def test_report_ready_requests_the_required_format_once(tmp_path, monkeypatch):
 
     async def exercise():
         """Submit the same nonconforming report twice."""
-        initial = await server.choose_software_audit_action(
-            _context(), str(engine.repo_root), choice="fix_from_report"
+        initial = await asyncio.to_thread(
+            server._software_audit_result,
+            engine,
+            "fix_from_report",
+            select_after_report=True,
         )
         await asyncio.to_thread(
             Path(initial["output_path"]).write_text,
@@ -1470,9 +1458,7 @@ def test_background_handoff_stays_visible_after_the_starting_request(
                 _context(), str(engine.repo_root), report_ready=True
             )
             assert ready["status"] == "CHOICE_REQUIRED"
-            return await server.choose_software_audit_action(
-                _context(), str(engine.repo_root), choice="done"
-            )
+            return await server._apply_human_audit_choice(_context(), engine, "done")
 
         request.params = {"name": "choose_software_audit_action"}
         completed = await server._progress_middleware(request, finish)
@@ -1546,19 +1532,23 @@ def test_fix_choice_requires_selectable_findings(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
     # Act
-    result = asyncio.run(
+    refused = asyncio.run(
         server.choose_software_audit_action(
             _context(), str(engine.repo_root), choice="fix_from_report"
         )
     )
+    unchanged = engine.state.software_audit["status"]
+    listed = server._software_audit_fix(engine, None)
 
     # Assert
-    assert result["status"] == "ITEMS_REQUIRED"
-    assert "Do not invent items" in result["message"]
+    assert refused["status"] == "HUMAN_FORM_REQUIRED"
+    assert unchanged == "AUDIT_REPORT_GENERATED"
+    assert listed["status"] == "ITEMS_REQUIRED"
+    assert "Do not invent items" in listed["message"]
 
 
 def test_fix_choice_lists_unchecked_items_before_any_edit(tmp_path, monkeypatch):
-    """Offer one checkbox per finding and fix nothing until the human checks one."""
+    """A tool argument cannot turn the report list into an authorized selection."""
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
@@ -1588,14 +1578,13 @@ def test_fix_choice_lists_unchecked_items_before_any_edit(tmp_path, monkeypatch)
     )
 
     # Assert
-    assert result["status"] == "SELECTION_REQUIRED"
-    assert [item["id"] for item in result["items"]] == ["R01", "S02"]
-    assert result["report_path"] == str(report)
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit["status"] == "AUDIT_REPORT_GENERATED"
     context.elicit.assert_not_called()
 
 
 def test_fix_choice_keeps_only_checked_items(tmp_path, monkeypatch):
-    """Fix the checked finding and leave the unchecked finding unchanged."""
+    """A host-supplied id list does not authorize audit fixes."""
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
@@ -1624,17 +1613,11 @@ def test_fix_choice_keeps_only_checked_items(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "FIX_FROM_AUDIT_REPORT"
-    assert result["report_path"] == str(report)
-    assert [item["id"] for item in result["selected_items"]] == ["R01"]
-    assert "Leave every unchecked audit item unchanged." in result["message"]
-    assert "Never guess or invent a cause" in result["message"]
-    assert "what the change corrects and why" in result["message"]
-    assert (
-        "Do not call submit_false_positive_approvals from this job" in result["message"]
-    )
-    assert "unchecked boxes for those false positives" in result["message"]
-    assert "Do not commit, push, or open a merge request." in result["message"]
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit["status"] == "AUDIT_REPORT_GENERATED"
+    assert "selected_items" not in engine.state.software_audit
+    authorized = server._software_audit_fix(engine, ["R01"])
+    assert [item["id"] for item in authorized["selected_items"]] == ["R01"]
 
 
 def test_empty_checkbox_selection_fixes_nothing(tmp_path, monkeypatch):
@@ -1661,9 +1644,8 @@ def test_empty_checkbox_selection_fixes_nothing(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "NONE_SELECTED"
-    assert result["selected_items"] == []
-    assert "Do not change code, commit, or push." in result["message"]
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit["status"] == "AUDIT_REPORT_GENERATED"
 
 
 def test_unknown_audit_item_is_rejected(tmp_path, monkeypatch):
@@ -1690,8 +1672,8 @@ def test_unknown_audit_item_is_rejected(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "ERROR"
-    assert "R99" in result["reason"]
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit["status"] == "AUDIT_REPORT_GENERATED"
 
 
 def test_done_choice_changes_nothing(tmp_path, monkeypatch):
@@ -1706,9 +1688,8 @@ def test_done_choice_changes_nothing(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "DONE"
-    assert "Do not change code, commit, or push." in result["message"]
-    assert "output_path" not in result
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit == {}
 
 
 def test_unknown_choice_is_rejected(tmp_path, monkeypatch):
@@ -1723,7 +1704,7 @@ def test_unknown_choice_is_rejected(tmp_path, monkeypatch):
     )
 
     # Assert
-    assert result["status"] == "ERROR"
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
     assert engine.state.software_audit == {}
 
 
@@ -1847,7 +1828,8 @@ def test_failed_audit_offer_is_explicit_and_does_not_authorize_an_action(
     )
 
     # Assert
-    assert result["status"] == "DONE"
+    assert result["status"] == "HUMAN_FORM_REQUIRED"
+    assert engine.state.software_audit["status"] == "CHOICE_UNAVAILABLE"
     context.elicit.assert_awaited_once()
     assert engine.state.changes == []
 

@@ -101,6 +101,10 @@ _RAISE_THE_HUMAN_FIX_SELECTION_RESPONSE_DOES_NOT_MATCH = (
 _RAISE_THE_HUMAN_FORM_RESPONSE_DOES_NOT_MATCH = (
     "The human form response does not match the live request."
 )
+_REASON_AUDIT_ARGUMENTS_ARE_NOT_HUMAN_CONSENT = (
+    "Audit consent and finding selection come only from the human form. "
+    "A tool argument cannot start a scan or authorize a fix."
+)
 _MODERN_ELICITATION_PROTOCOL = "2026-07-28"
 _FORM_FIX_SELECTION = "fix_selection"
 _FORM_FALSE_POSITIVE = "false_positive_approval"
@@ -3530,7 +3534,7 @@ async def _offer_software_audit(
                     selected,
                     {
                         "status": "CONSENT_REQUIRED",
-                        "message": "Ask the human whether to run the software audit. Call choose_software_audit_action(choice='generate_report' for Yes or 'done' for No). Do not choose for the human.",
+                        "message": "This host cannot display a human form. No audit was started and no fix was authorized.",
                     },
                 )
             if selected.state is not state:
@@ -3592,15 +3596,13 @@ async def _offer_audit_choices(
                 "reason": "The software-audit choice belonged to a previous run. No action was authorized for the current run.",
             }
         if choice is not None:
-            return await choose_software_audit_action(
-                ctx, str(selected.repo_root), choice=choice
-            )
+            return await _apply_human_audit_choice(ctx, selected, choice)
         result = {
             "status": "CHOICE_REQUIRED",
             "choices": choice_labels(),
             "message": (
-                "The report is complete. Ask select fixes or exit, then call "
-                "choose_software_audit_action with that choice. Do not choose for the human."
+                "The report is complete. Select fixes or exit on the human form. "
+                "A tool argument cannot make that choice."
             ),
         }
     except asyncio.CancelledError:
@@ -3992,9 +3994,8 @@ def _audit_fix_from_report(
             "items": items,
             "report_hash": report_hash,
             "message": (
-                "Show one unchecked checkbox per item. Call choose_software_audit_action "
-                "again with choice fix_from_report and selected_ids set to the checked ids only. "
-                "An empty selection fixes nothing. Do not choose for the human."
+                "The human form shows one unchecked checkbox per item. "
+                "A tool argument cannot select items. An empty form fixes nothing."
             ),
         }
     known = {item["id"] for item in items}
@@ -4379,6 +4380,81 @@ def _selected_source_handoff(selected: Engine) -> dict[str, Any] | None:
     return result
 
 
+def _human_form_required() -> dict[str, str]:
+    """Refuse a host argument that would otherwise act as human consent."""
+    return {
+        "status": "HUMAN_FORM_REQUIRED",
+        "reason": _REASON_AUDIT_ARGUMENTS_ARE_NOT_HUMAN_CONSENT,
+    }
+
+
+async def _apply_human_audit_choice(
+    ctx: Context,
+    selected: Engine,
+    choice: str,
+    selected_ids: list[str] | None = None,
+) -> dict[str, Any] | InputRequiredResult:
+    """Apply a choice a Windows dialog or MCP form already collected."""
+    selected_choice = normalize_choice(choice)
+    if selected_choice is None:
+        return {
+            "status": "ERROR",
+            "reason": "choice must be generate_report, fix_from_report, or done.",
+        }
+    if selected_choice != "fix_from_report" or selected_ids is not None:
+        if selected_choice == "fix_from_report":
+            result = await asyncio.to_thread(
+                _software_audit_fix, selected, selected_ids
+            )
+            return await _finish_empty_audit(ctx, selected, result)
+        result = await asyncio.to_thread(
+            _software_audit_result, selected, selected_choice
+        )
+        if selected.state.workflow and result["status"] == "DONE":
+            completed = await complete_security_run(ctx, str(selected.repo_root))
+            if isinstance(completed, InputRequiredResult):
+                return completed
+            return completed.structured_content
+        return result
+    return await _collect_audit_fix_selection(ctx, selected)
+
+
+async def _collect_audit_fix_selection(
+    ctx: Context, selected: Engine
+) -> dict[str, Any] | InputRequiredResult:
+    """Show the unchecked audit-fix form. A missing form authorizes nothing."""
+    prepared = await asyncio.to_thread(_software_audit_fix, selected, None)
+    if prepared["status"] != "SELECTION_REQUIRED":
+        return await _finish_empty_audit(ctx, selected, prepared)
+    if selected.state.workflow and desktop_approval.available():
+        return await _open_audit_approval(ctx, selected, "FIX_SELECTION", prepared)
+    audit_state = selected.state
+    try:
+        checked = await _ask_audit_items(ctx, selected, prepared["items"])
+        if isinstance(checked, InputRequiredResult):
+            return checked
+    except (OSError, RuntimeError, ValueError, MCPError) as exc:
+        logger.warning(_LOG_AUDIT_ITEMS_NOT_COLLECTED, exc, exc_info=True)
+        return prepared
+    if checked is None:
+        return prepared
+    if (
+        selected.state is not audit_state
+        or selected.state.software_audit.get("output_path") != prepared["report_path"]
+    ):
+        return {
+            "status": "ERROR",
+            "reason": "The audit selection belongs to a replaced run. No fixes were authorized.",
+        }
+    result = await asyncio.to_thread(
+        _software_audit_fix,
+        selected,
+        checked,
+        expected_report_hash=prepared["report_hash"],
+    )
+    return await _finish_empty_audit(ctx, selected, result)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Continue jobs or choose software audit action",
@@ -4395,7 +4471,7 @@ async def choose_software_audit_action(
     report_ready: bool = False,
     progress: dict[str, Any] | None = None,
 ) -> dict[str, Any] | InputRequiredResult:
-    """Await the next job; obtain audit consent, then coverage-check report_ready before unchecked audit fixes."""
+    """Await the next job. choice and selected_ids do not consent or authorize fixes."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
     if (
         choice is None
@@ -4421,6 +4497,8 @@ async def choose_software_audit_action(
             if isinstance(result, InputRequiredResult):
                 return result
             return result.structured_content
+    if choice is not None or selected_ids is not None:
+        return _human_form_required()
     previous = selected.state.software_audit
     if (
         choice is None
@@ -4581,9 +4659,7 @@ async def choose_software_audit_action(
             },
         )
         if selected.state.workflow:
-            return await choose_software_audit_action(
-                ctx, str(selected.repo_root), choice="fix_from_report"
-            )
+            return await _collect_audit_fix_selection(ctx, selected)
         return await _offer_audit_choices(ctx, selected)
     elif previous.get("status") in {
         "GENERATE_AUDIT_REPORT",
@@ -4594,69 +4670,17 @@ async def choose_software_audit_action(
             selected,
             _audit_review_handoff(previous, previous.get("coverage") or {}),
         )
-    selected_choice = normalize_choice(choice)
-    if choice is None:
-        previous = selected.state.software_audit
-        if selected.state.workflow and not previous:
-            return await _offer_software_audit(ctx, selected)
-        if previous and previous.get("choice") != "fix_from_report":
-            return _compact_audit(previous)
-        if not previous:
-            source_work = _selected_source_handoff(selected)
-            if source_work is not None:
-                return source_work
-            return await _offer_software_audit(ctx, selected)
-        selected_choice = "fix_from_report"
-    if choice is not None and selected_choice is None:
-        return {
-            "status": "ERROR",
-            "reason": "choice must be generate_report, fix_from_report, or done.",
-        }
-    if selected_choice != "fix_from_report" or selected_ids is not None:
-        if selected_choice == "fix_from_report":
-            result = await asyncio.to_thread(
-                _software_audit_fix, selected, selected_ids
-            )
-            return await _finish_empty_audit(ctx, selected, result)
-        result = await asyncio.to_thread(
-            _software_audit_result, selected, selected_choice
-        )
-        if selected.state.workflow and result["status"] == "DONE":
-            completed = await complete_security_run(ctx, str(selected.repo_root))
-            if isinstance(completed, InputRequiredResult):
-                return completed
-            return completed.structured_content
-        return result
-    prepared = await asyncio.to_thread(_software_audit_fix, selected, None)
-    if prepared["status"] != "SELECTION_REQUIRED":
-        return await _finish_empty_audit(ctx, selected, prepared)
-    if selected.state.workflow and desktop_approval.available():
-        return await _open_audit_approval(ctx, selected, "FIX_SELECTION", prepared)
-    audit_state = selected.state
-    try:
-        checked = await _ask_audit_items(ctx, selected, prepared["items"])
-        if isinstance(checked, InputRequiredResult):
-            return checked
-    except (OSError, RuntimeError, ValueError, MCPError) as exc:
-        logger.warning(_LOG_AUDIT_ITEMS_NOT_COLLECTED, exc, exc_info=True)
-        return prepared
-    if checked is None:
-        return prepared
-    if (
-        selected.state is not audit_state
-        or selected.state.software_audit.get("output_path") != prepared["report_path"]
-    ):
-        return {
-            "status": "ERROR",
-            "reason": "The audit selection belongs to a replaced run. No fixes were authorized.",
-        }
-    result = await asyncio.to_thread(
-        _software_audit_fix,
-        selected,
-        checked,
-        expected_report_hash=prepared["report_hash"],
-    )
-    return await _finish_empty_audit(ctx, selected, result)
+    previous = selected.state.software_audit
+    if selected.state.workflow and not previous:
+        return await _offer_software_audit(ctx, selected)
+    if previous and previous.get("choice") != "fix_from_report":
+        return _compact_audit(previous)
+    if not previous:
+        source_work = _selected_source_handoff(selected)
+        if source_work is not None:
+            return source_work
+        return await _offer_software_audit(ctx, selected)
+    return await _collect_audit_fix_selection(ctx, selected)
 
 
 async def _finish_empty_audit(
