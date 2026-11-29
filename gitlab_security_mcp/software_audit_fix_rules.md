@@ -18,7 +18,7 @@ Leave the code unchanged when any item above is missing. Report that selected it
 
 Leave the code unchanged when investigation shows the reported defect is not present. Record the id, location, and the evidence that shows why the warning does not apply. Unknown reachability does not establish a false positive.
 
-Keep every such item. After the selected work, show the human one unchecked box per false positive. The human chooses. Record each checked id in that item's `failed` result. Do not call `submit_false_positive_approvals` from this audit job: that tool is accepted only while job 4 is current, and this job does not dismiss a GitLab finding. A checked id is the human's selection for a later job 4 dismissal, and only when it is the same vulnerability downloaded for this run. An audit item with no GitLab vulnerability stays on the list and is not a GitLab update. Report each unfixed false positive as `failed`, with the evidence in `reason` and the investigation in `validation`, so it is not recorded as repaired.
+Keep every such item. After the selected work, show the human one unchecked box per false positive. The human chooses. Record each checked id in that item's `failed` result. Do not call `submit_false_positive_approvals` from this audit job. Job 4 has already finished, a checkbox here does not dismiss a GitLab finding, and it does not reopen that dismissal. An audit item is not a GitLab update. Report each unfixed false positive as `failed`, with the evidence in `reason` and the investigation in `validation`, so it is not recorded as repaired.
 
 ### Reporting outcomes
 

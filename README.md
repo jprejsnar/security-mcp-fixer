@@ -96,9 +96,14 @@ Current changes after 1.0.61 (unreleased):
   `"none"` or exact candidate lines, plus rejected leads and phases; a phase needs
   receipts that record it or a not-applicable reason; the last handoff returns
   every candidate as `candidate_notes`. The prompt now says a passing test never
-  disproves a visible defect in any category, lets the host open callers and
-  reread prompt sections, and opens publisher documentation only when a
-  candidate depends on it.
+  disproves a visible defect in any category, lets the host open callers the
+  evidence section requires, applies prompt sections already in context without
+  copying them back, and opens publisher documentation only when a candidate
+  depends on it. The host does not re-read a file already returned in
+  `next_sources`. An audit item reported `fixed` must include the check that
+  failed before the change and passed after it; the server does not fill that
+  validation with the source-job production build. An audit false-positive
+  checkbox does not dismiss a GitLab finding or reopen job 4.
 - Audit prompt consistency: the checklist now defines the `security` and
   `language_quality` receipt keys and names each item's key; phases are applied
   per file because batches arrive by folder; config and test files get clear
@@ -1124,9 +1129,12 @@ The server hashes every reviewed file, so a progress receipt and a source review
 do not include `sha256`. It returns the cited source in the verification result,
 and the host does not open that file again. A package qualification stored by
 `qualify_package_update` is reused by the fix form; the host does not paste that
-review or re-read its pages. A source fix reported as `fixed` with an empty
+review or re-read its pages. A GitLab source fix reported as `fixed` with an empty
 `validation` field is checked by the server's production build, and the host
-does not run that build or paste its log. The accepted audit report gets a
+does not run that build or paste its log. An audit fix reported as `fixed`
+must already include, in `validation`, the check that failed before the change
+and passed after it. The server does not replace that check with a production
+build. The accepted audit report gets a
 server coverage appendix, so the host does not restate the inventory or phases.
 
 ## Architecture
@@ -1340,7 +1348,7 @@ checkout is active.
 | `run_validation_matrix(repo_root=None)` | Validate the human-authorized batch once; skip remediation checks when code fixes were declined. Only on failure, isolate grouped subsets, revert incompatible updates and prove the retained checkout green. Unchanged successful validation is reused. |
 | `review_false_positives(repo_root=None)` | List eligible assessments for verification. Returns immediately and dismisses nothing. |
 | `submit_false_positive_approvals(repo_root=None)` | Open human approval checkboxes, automatically invoked by completion or explicitly requested to reopen. Only selected findings are dismissed; no AI approval argument is accepted. |
-| `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected host code outcome as `{id,status:"fixed" or "failed",reason}`. Leave `validation` empty. The server runs the production build for a `fixed` outcome that has none, records that log, and changes the outcome to `failed` when the build does not pass. A validation string already supplied is kept. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
+| `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected GitLab source outcome as `{id,status:"fixed" or "failed",reason}` and leave `validation` empty. The server runs the production build for that source outcome, records that log, and changes it to `failed` when the build does not pass. A validation string already supplied is kept. An audit fix instead includes `validation`: the check that failed before the change and passed after it. The server does not substitute a production build for that check. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
 | `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
 | `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
 | `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
@@ -1439,9 +1447,12 @@ one receipt records it, or when `not_applicable_phases` gives the reason it does
 not apply; that reason is printed in the coverage appendix. The server keeps
 every candidate line and returns them all as `candidate_notes` with the handoff
 that follows the last receipt, so the report is written from durable notes
-instead of compacted context. The host does not read the draft report or request
-the whole prompt again, but it rereads prompt sections as it applies them and
-reopens a reviewed file when a newly found caller depends on it.
+instead of compacted context. The host does not read the draft report, request
+the whole prompt again, or copy the prompt into its reply. It applies the prompt
+sections already in context, reviews batch files from `next_sources` without
+reading those paths again, and reopens a file outside the batch when a caller,
+template, test, or contract is still needed. A project rule that says not to
+reopen a file does not limit that evidence read.
 After the last batch the host writes the report once, replacing the
 draft, and completes coverage before `report_ready=True`.
 The AI scans the returned `repo_root`, periodically

@@ -635,7 +635,10 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "A passing test does not disprove a defect, in any category." in flat
     assert "limit GitLab's scanner jobs only" in flat
     assert "Open any caller, template, test, or configuration outside the batch" in flat
-    assert "Reread any section of this prompt" in flat
+    assert (
+        "Apply this prompt's sections from context; do not copy them into the reply"
+        in flat
+    )
     assert "Do not read publisher documentation up front" in flat
     assert "`rejected_leads`" in text and "`candidate_notes`" in text
     assert "Do not review those CI-excluded" not in flat
@@ -659,6 +662,40 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "| S02 | Conditional | Security |" in text
     assert "If the code proves no caller exists, the lead belongs in section 9" in flat
     assert "The server also forces `high`" in flat
+
+
+def test_audit_fixed_outcome_keeps_the_hosts_check(tmp_path, monkeypatch):
+    """An audit fix cannot borrow the source-job production build as its proof."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    workflow.start(engine)
+    while engine.state.workflow["current"] < 6:
+        workflow.advance(engine)
+    engine.state.software_audit = {
+        "status": "FIX_FROM_AUDIT_REPORT",
+        "choice": "fix_from_report",
+        "selected_items": [
+            {"id": "R01", "severity": "Medium", "location": "a:1", "problem": "x"}
+        ],
+    }
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+
+    # Act
+    result = asyncio.run(
+        server.complete_security_run(
+            _context(),
+            str(engine.repo_root),
+            code_results=[
+                {"id": "R01", "status": "fixed", "reason": "Changed formatter."}
+            ],
+        )
+    )
+
+    # Assert
+    assert result.structured_content["status"] == "ERROR"
+    assert "validation" in result.structured_content["reason"]
+    assert engine.state.software_audit["status"] == "FIX_FROM_AUDIT_REPORT"
+    assert "audit:R01" not in engine.state.workflow["code_results"]
 
 
 def test_pre_rename_phase_name_is_still_accepted(tmp_path):
@@ -801,7 +838,8 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
     assert "coverage" not in resumed
     assert resumed["continue_review"] is True
     assert resumed["next_files"] == remaining[: server._AUDIT_BATCH_MAX_FILES]
-    assert "Review the related files in next_files" in resumed["next_action"]
+    assert "Review next_files from next_sources" in resumed["next_action"]
+    assert "do not read those paths again" in resumed["next_action"]
     assert "Do not request audit_prompt again" in resumed["next_action"]
     assert "write output_path once" in resumed["next_action"]
     assert resumed["remaining_file_count"] == len(remaining)

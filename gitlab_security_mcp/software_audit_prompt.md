@@ -26,8 +26,8 @@ Review the first-party application code, shared libraries, tests, scripts, Git h
 - In section 1, list the discovered paths and their product/deployment roles. Explicitly record when no matching file was found after searching a product. In sections 4 and 6, distinguish files reviewed from configuration/image checks or deployed behavior that could not be executed.
 
 **Project AI guidance (use only what exists):**
-- Look for and load any available AI rules, skills, instructions, AGENT files, Copilot instructions, Cursor rules, `.github/copilot-instructions.md`, `AGENTS.md`, `.cursorrules`, skill files, rule bodies, or similar guidance in the repository root or standard locations.
-- Use what is actually present: do **not** assume a fixed count of rules, skills, or references. If none exist, proceed with standard engineering best practices for the detected stack(s).
+- Before the first batch, read the project AI rules, skills, and instructions that exist (AGENT files, Copilot instructions, Cursor rules, `.github/copilot-instructions.md`, `AGENTS.md`, `.cursorrules`, and skill or rule files). Do not reload them for every file, and do not assume a fixed count.
+- Apply a project rule only when it governs the file under review. It yields to this prompt's evidence bar, caller rule, and declared-version contract, including a rule that says not to reopen a file or to read only a diff. If none exist, use ordinary engineering practice for the detected stack.
 
 **Out of scope:** generated code, build output, package stores, vendored source, binaries, and Git internals (see "Audit protocol"). Lockfiles are not finding targets. Dependency code may be opened only to verify an integration contract.
 
@@ -95,7 +95,7 @@ the code is in scope; see "Per-file review checklist".
 
 ## Language contracts
 
-Apply these only to the version the repo declares. Do not retarget Java, .NET, TypeScript, JavaScript, or any other language as an audit finding or a selected fix. Read the publisher page for that declared version before a language-quality or deprecated-API finding, and before a fix that introduces an API you have not confirmed exists in that version. A style preference, a missing type by itself, or a newer-language feature is not a finding. A non-ISO 8601 date-time value is not a style preference in this audit; it is a required project rule (see "Per-file review checklist"). A deprecated or removed API is a finding only when the call is on a reachable path and the publisher page for the declared version says it is deprecated or removed. The recommended replacement is the current API from that page, available in the declared version, not a removed one.
+Apply a language bullet only when that language or tool is in the manifests, and only to the version the repo declares. Do not quote unused bullets in the report. Do not retarget Java, .NET, TypeScript, JavaScript, or any other language as an audit finding or a selected fix. Read the publisher page for that declared version before a language-quality or deprecated-API finding, and before a fix that introduces an API you have not confirmed exists in that version. A style preference, a missing type by itself, or a newer-language feature is not a finding. A non-ISO 8601 date-time value is not a style preference in this audit; it is a required project rule (see "Per-file review checklist"). A deprecated or removed API is a finding only when the call is on a reachable path and the publisher page for the declared version says it is deprecated or removed. The recommended replacement is the current API from that page, available in the declared version, not a removed one.
 
 - **Java (declared 17 or newer, including Java 17):** Follow the Java SE documentation for that release. Close `AutoCloseable` resources with try-with-resources. Do not recommend `sun.*` or the deprecated `SecurityManager` as a fix. Quarkus and Jakarta libraries use `jakarta.*` when the project's imports already do. Do not rewrite `javax` to `jakarta`, or the reverse, as a style pass.
 - **JavaScript:** Follow the current MDN reference for the syntax the repo's `engines` or toolchain accepts. On a line you are already changing for a proven defect, use `const` or `let` rather than `var`. `===` is the fix only when the reachable bug is a coerced comparison. An unhandled rejection is a finding only on a reachable path. Optional chaining does not validate input.
@@ -236,7 +236,7 @@ process-boundary inputs and outputs, failure behavior, and lifetime.
 
 **Batches and receipts.** Each handoff's `next_files` is a batch of related
 files from one folder, with full text in `next_sources` as `<line>|<code>`.
-Open any caller, template, test, or configuration outside the batch whenever a
+Do not read a path whose numbered text is already in `next_sources`. Open any caller, template, test, or configuration outside the batch whenever a
 candidate's evidence needs it, using bounded, line-numbered ranges, and reopen a
 reviewed file when a newly found caller depends on it. After each batch, send one
 receipt per file (see "Per-file review checklist") in
@@ -245,7 +245,7 @@ reasons for phases that do not apply in `progress.not_applicable_phases`. Do not
 send sha256; the server hashes each file, and a changed file needs a fresh
 receipt. Do not claim an unread file was read.
 
-**Context.** Reread any section of this prompt whenever you apply it. Receipts
+**Context.** Apply this prompt's sections from context; do not copy them into the reply or request the prompt again. Receipts
 are the durable notes; when you compact context, keep each open candidate's path,
 line, category, and caller evidence. Never compact, paraphrase, or drop this
 prompt's evidence requirements, severity rules, output format, or human-approval
@@ -334,7 +334,7 @@ Produce the report in this structure:
 
 ### 1. Scope summary
 Brief note on what was reviewed, which stacks were detected, and which (if any) project AI rules/skills/instructions were loaded.
-Include the threat model from "Risk triage" and the files reviewed at `high` risk.
+Include the threat model from "Risk triage": the trust boundaries, where PHI/PII and credentials flow, and which components are `high` risk and why. Do not list every high-risk path; the coverage appendix lists files.
 List each build dependency reviewed with its resolved version, and the official documentation URL for each one a finding relies on.
 Record every entry point opened, grouped by review phase, including each action's auth scheme and authorization rule. Mark anything not reviewed as a limitation rather than implying full coverage.
 
@@ -382,7 +382,7 @@ List intentionally incomplete paths (mock data, TODOs, and unimplemented methods
 
 ### 9. Investigated and rejected
 
-Add one short line per lead you opened and did not report, with the reason. Include pattern-search hits in tests, already-guarded catches, and unimplemented methods with no production caller (refer to section 8 where applicable). These entries are not selectable.
+Add one short line per opened candidate you did not report, with the linked line and the reason. Include a checklist candidate you rejected, a pattern-search hit you traced (including one in a test), and an already-guarded catch. Do not copy every file's `"none"` verdict into this section; the receipts keep those. Point unimplemented methods with no production caller at section 8. These entries are not selectable.
 
 ---
 

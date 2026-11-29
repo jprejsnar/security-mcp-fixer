@@ -177,11 +177,14 @@ A request to run gitlab-security on this repo uses seven sequential jobs:
    source/config findings. Fix only selected IDs, then complete_security_run with
    code_results=[{id,status:fixed|failed,reason}]. Leave validation empty. The
    server runs the production build and records it. Do not run that build or
-   paste its log. Failed attempts need the real blocker.
+   paste its log. Failed attempts need the real blocker. Empty validation is
+   only for this job.
 6. Ask the human YES/NO before a deep-dive software audit. No means skip the
    audit, not the final report. Yes generates the complete coverage-checked report,
-   THEN opens unchecked audit-fix boxes. Complete selected audit fixes with the
-   same code_results schema. Send current item/stage via progress.message.
+   THEN opens unchecked audit-fix boxes. Follow audit_prompt for the review.
+   A fixed audit item needs code_results validation: the check that failed before
+   the change and passed after it. Do not leave that validation empty, and do not
+   substitute the job 5 production build. Send current item/stage via progress.message.
 7. Generate and display the final unresolved-remediation Markdown, including
    package current/target versions and blockers, plus unsuccessful code attempts.
 Use complete_security_run to advance one job at a time; it returns the next
@@ -238,31 +241,18 @@ Call complete_security_run after each approved batch, even when every finding
     selection follows false-positive review. Audit generation needs human consent.
 If the human accepts the audit, generate the complete report BEFORE its fixes.
    Never reuse a previous run's report or skip unreviewed application areas.
-   Follow the inventory and submit per-file checklist receipts and completed
-   review phases via progress. AUDIT_INCOMPLETE means continue the read-only review.
-   After report_ready=True, show unchecked findings from the completed report.
-   Fix mode starts
-   with every checkbox unchecked and fixes only the checked items. Do not
-   choose for the human. Do not commit, push, or open a merge request.
-   GENERATE_AUDIT_REPORT and AUDIT_IN_PROGRESS require the host AI to scan
-   repo_root now; the server cannot run that AI scan itself. Report progress
-   with choose_software_audit_action(progress={message:...,
-   files:[{path:<inventory-relative>,assessment:...,risk:high|standard,
-   checklist:{<category>:"none"|[{line,note}]},rejected_leads:...,phases:[...]}],
-   completed_phases:[entry_points|data_access|errors_logs|bounded_work|ui_siblings],
-   not_applicable_phases:{<phase>:<reason>}})
-   after each batch of the returned next_files paths. Send
-   progress.generation_preflight_done=true with generated_exclusions before review;
-   never open generated code. Review next_files from their numbered next_sources
-   text, and open callers, templates, tests, or configuration outside the batch
-   whenever evidence needs them. Do not read the draft report. Write the
-   report once, from the candidate_notes the last handoff returns. Complete every
-   inventory file; a phase completes only when receipts record it or a reason says
-   it does not apply. Counts are derived from receipts.
-   After writing the exact output_path,
-   call choose_software_audit_action(report_ready=True) to open the fix checklist
-   when requested. Finish selected fixes with complete_security_run(code_results=...).
-   Do not stop at a generation request or skip that continuation.
+   Follow audit_prompt: review every inventory file from its next_sources text,
+   do not read those paths again, and open a caller, template, test, or contract
+   outside the batch when the evidence section requires it. Submit the prompt's
+   per-file receipt. Do not send sha256. AUDIT_INCOMPLETE means continue the
+   read-only review. Do not read the draft. Write the report once from
+   candidate_notes, then choose_software_audit_action(report_ready=True).
+   Fix only checked items. Do not choose for the human. Do not commit, push,
+   or open a merge request. GENERATE_AUDIT_REPORT and AUDIT_IN_PROGRESS require
+   the host AI to scan repo_root now; the server cannot run that AI scan itself.
+   Send progress.generation_preflight_done=true with generated_exclusions before
+   review; never open generated code. Do not stop at a generation request or
+   skip that continuation.
 If select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, do not
 edit or poll. Call choose_software_audit_action with repo_root only: it waits for
 the owned background work and returns its audit handoff to this active AI turn.
@@ -530,9 +520,9 @@ def _compact_tool_schema(
 class _CompactMCPServer(MCPServer):
     """Keep structured tool discovery inside the existing AI context budget."""
 
-    async def list_tools(self) -> list[MCPTool]:
+    async def list_tools(self, *args, **kwargs) -> list[MCPTool]:
         """Preserve tool titles, contracts and constraints while trimming duplicate labels."""
-        tools = await super().list_tools()
+        tools = await super().list_tools(*args, **kwargs)
         return [
             tool.model_copy(
                 update={
@@ -548,12 +538,6 @@ class _CompactMCPServer(MCPServer):
             for tool in tools
         ]
 
-
-mcp = _CompactMCPServer(
-    "gitlab-security-mcp",
-    instructions=INSTRUCTIONS,
-    version=__version__,
-)
 
 _CONSOLE_READER = """
 import ctypes
@@ -1322,7 +1306,12 @@ async def _progress_middleware(
     return result
 
 
-mcp.middleware.append(_progress_middleware)
+mcp = _CompactMCPServer(
+    "gitlab-security-mcp",
+    instructions=INSTRUCTIONS,
+    version=__version__,
+    middleware=[_progress_middleware],
+)
 # One engine per checkout. The registry lock covers only map updates.
 # Tool work uses the engine's own lock, so two repositories can proceed together.
 _engines: dict[Path, Engine] = {}
@@ -2935,10 +2924,26 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
             f"Waiting for code-fix outcomes: {', '.join(missing)}",
             status="WAITING_FOR_AI",
         )
+        if audit:
+            message = (
+                "Fix only selected audit items, then call "
+                "complete_security_run(code_results=[{id,status:fixed|failed,reason,validation}]). "
+                "A fixed result needs the check that failed before the change and passed "
+                "after it. The server does not substitute a production build. Report real "
+                "failures, not success-shaped fallbacks. Send progress={id,message} while working."
+            )
+        else:
+            message = (
+                "Fix only selected items, then call "
+                "complete_security_run(code_results=[{id,status:fixed|failed,reason}]). "
+                "Leave validation empty. The server runs the production build and records it. "
+                "Do not run that build or paste its log. Report real failures, not "
+                "success-shaped fallbacks. Send progress={id,message} while working."
+            )
         return {
             "status": "CODE_FIX_RESULTS_REQUIRED",
             "selected_ids": missing,
-            "message": "Fix only selected items, then call complete_security_run(code_results=[{id,status:fixed|failed,reason}]). Leave validation empty. The server runs the production build and records it. Do not run that build or paste its log. Report real failures, not success-shaped fallbacks. Send progress={id,message} while working.",
+            "message": message,
         }
     return None
 
@@ -3112,7 +3117,6 @@ async def _continue_workflow(
         }:
             return await _offer_software_audit(ctx, selected)
         if audit.get("status") == "FIX_FROM_AUDIT_REPORT":
-            code_results = await _fill_source_validation(selected, code_results)
             missing = _record_code_results(selected, code_results)
             if missing:
                 return missing
@@ -3683,8 +3687,8 @@ async def _offer_audit_choices(
             "choices": choice_labels(),
             "reason": str(exc),
             "message": (
-                "No code was changed. Ask the human using these choices, then call "
-                "choose_software_audit_action with the human's choice."
+                "No code was changed. This host could not show the human form, so "
+                "nothing was authorized. Do not send choice or selected_ids."
             ),
         }
     return await asyncio.to_thread(_record_audit_result, selected, result)
@@ -3724,12 +3728,13 @@ _AUDIT_DETAILS_AFTER_LOSS = (
     "get_run_status(repo_root=..., include_audit_details=True)."
 )
 _REREAD_SAVED_PROMPT = (
-    "Do not request audit_prompt again; reread its sections from your context as "
-    "needed. Do not read the output_path draft"
+    "Do not request audit_prompt again. Apply its sections from context; do not "
+    "copy them into the reply. Do not read the output_path draft"
 )
 _FOLLOW_INCLUDED_PROMPT = (
-    "Follow the audit_prompt included in this response and reread its sections as "
-    "needed. Do not request it again or read the output_path draft"
+    "Follow the audit_prompt included in this response. Apply its sections from "
+    "context; do not copy them into the reply or request it again. Do not read "
+    "the output_path draft"
 )
 _AUDIT_SOURCE_LINE_SEPARATOR = "|"
 _AUDIT_PREFLIGHT_KEY = "generation_preflight_done"
@@ -3743,17 +3748,13 @@ _AUDIT_PREFLIGHT_REQUIRED = (
 _LOG_AUDIT_SOURCES_UNREADABLE = "Audit batch could not read %d inventory file(s) under %s as UTF-8; the host reads them"
 _AUDIT_HANDOFF_ACTION = (
     "Continue the read-only audit now; do not end the turn or ask the developer to "
-    "type continue. Review the related files in next_files from next_sources "
-    "(<line>|<code>). Open callers, templates, tests, or configuration outside the "
-    "batch whenever a candidate's evidence needs them, and reopen a reviewed file "
-    "when a new caller depends on it. Submit one receipt per file in one call: "
-    'risk ("high" or "standard", see Risk triage), checklist with every category as '
-    '"none" or [{{line, note}}], rejected_leads naming the categories whose leads you '
-    "rejected and why (on a high-risk file, every deep-review category left as none, "
-    "with the guard that rules it out), and the phases the file "
-    "was reviewed under. {reread}; the server keeps every candidate line and returns "
-    "them as candidate_notes when remaining_file_count is zero. Complete a phase only "
-    "with receipts that record it or a not_applicable_phases reason. Then write "
+    "type continue. Review next_files from next_sources (<line>|<code>) and do not "
+    "read those paths again. Open a caller, template, test, or contract outside the "
+    "batch when evidence needs it, and reopen a reviewed file when a new caller "
+    "depends on it. Submit one receipt per file in one call, using the audit prompt's "
+    "checklist, risk, rejected_leads, and phases. {reread} The server returns "
+    "candidate_notes when remaining_file_count is zero. Complete a phase only with "
+    "receipts that record it or a not_applicable_phases reason. Then write "
     "output_path once from candidate_notes and call choose_software_audit_action with "
     "the same repo_root and report_ready=True. Only after context loss, call "
     "get_run_status with include_audit_details=True."
@@ -4096,39 +4097,14 @@ def _software_audit_result(
             "message": (
                 "Write the software audit markdown to output_path and nowhere else. "
                 "Follow audit_prompt exactly, including its selectable-findings section. "
-                "Resolve source links from the directory containing output_path to files "
-                "under repo_root, with #L<line> fragments for VS Code and Cursor. "
-                "One checkbox is shown later for each of those lines. "
                 "Do not change application code, tests, dependencies, CI, or GitLab. "
                 "Do not commit or push. "
-                "The host AI must scan repo_root now; this server does not run an AI scan. "
-                "The home-directory progress draft already exists and the server keeps it "
-                "current; do not read it. Write output_path once, from the candidate_notes "
-                "the last handoff returns. "
-                "Do not ask the developer to type continue for this approved audit. "
-                "Review the inventory in the batches of related files the server returns as "
-                "next_files. "
-                "First read each project's generator configuration and send "
-                "progress.generation_preflight_done=true with every generated output in "
-                "progress.generated_exclusions; numbered source arrives in next_sources only "
-                "after that, without generated files. Never open or review generated code. "
-                "Open callers, templates, tests, and configuration outside the batch whenever "
-                "evidence needs them. After each batch call "
-                "choose_software_audit_action with the same repo_root and per-file progress "
-                "receipts, then review the next_files it returns. Counts describe reviewed files, "
-                "not successful fixes. Inventory paths are in coverage.files. "
-                "Submit progress.files=[{path,assessment,risk,checklist,rejected_leads,phases}] for "
-                'every file; checklist gives every category as "none" or [{line,note}]. '
-                "Do not compute or send sha256; the server hashes the file. "
-                "Complete each review phase only when receipts record it, or give its reason "
-                "in progress.not_applicable_phases. "
-                "Do not list the inventory or phases in the report; the server appends "
-                "the coverage appendix. Partial scans cannot be accepted as complete. "
-                "Never inflate the finding count. "
-                "After saving the exact output_path, call "
-                "choose_software_audit_action(repo_root=..., report_ready=True). "
-                "Do not end the workflow before that call; it opens unchecked findings "
-                "only after coverage passes. Report selected fix outcomes with complete_security_run to finish the final unresolved report."
+                "Do not read the output_path draft. Send "
+                "progress.generation_preflight_done=true before numbered source arrives, "
+                "and never open generated code. Review next_files from next_sources and "
+                "do not read those paths again. After the last batch, write output_path "
+                "once from candidate_notes and call "
+                "choose_software_audit_action(repo_root=..., report_ready=True)."
             ),
         }
         _show_audit_prompt(engine, result["audit_prompt"])
@@ -4235,31 +4211,14 @@ def _audit_fix_from_report(
         "report_path": str(report),
         "selected_items": selected,
         "message": (
-            "Fix only selected_items. Leave every unchecked audit item unchanged. "
-            "Investigate each selected item before editing. Apply a change only for a "
-            "reproduced root cause, with an Arrange-Act-Assert test that fails before "
-            "the change and passes after it. Follow the repo's declared language "
-            "version and its current official docs. Do not retarget Java, .NET, "
-            "TypeScript, or JavaScript. The change adds no compiler errors and no "
-            "new warnings. On every changed code, Dockerfile, nginx.conf, or "
-            "build/script line, add a comment in that file's normal syntax that "
-            "states what the change corrects and why. Leave the code unchanged "
-            "when the reproduction, the test, or that comment is missing, or when "
-            "the change would make the code less correct or less stable. Never "
-            "guess or invent a cause, a line, or a test result. "
-            "When investigation shows the reported defect is absent, leave the code "
-            "unchanged and record the item as a false positive with the evidence. "
-            "Unknown reachability is not a false positive. After the selected work, "
-            "show unchecked boxes for those false positives. Record each box the "
-            "human checks in that item's failed result. Do not call "
-            "submit_false_positive_approvals from this job; it is accepted only "
-            "in job 4, and only for the same downloaded GitLab vulnerability. "
-            "Report each "
-            "unfixed false positive as failed, with the evidence in reason and the "
-            "investigation in validation. Before editing, read the current public "
-            "guidance for this repository's languages and frameworks. "
-            "Do not commit, push, or open a merge request. "
-            "The human reviews the diff and decides whether it is committed."
+            "Fix only selected_items. Follow the fix_rules in this response: "
+            "reproduce the root cause, record the check that failed before the "
+            "change and passed after it, and put the why-comment on each changed "
+            "line. Leave every unchecked item unchanged. Unknown reachability is "
+            "not a false positive. Show the human one unchecked box per false "
+            "positive and record each checked id as failed. Do not call "
+            "submit_false_positive_approvals from this job. Do not commit, push, "
+            "or open a merge request."
         ),
     }
 

@@ -6,7 +6,7 @@ Change it only in `ai/guardrails.md`, `ai/skill.md`, or `ai/agent.md`. This bloc
 
 ## Compaction
 
-- Keep the session small. Do not re-read a file, repeat a tool result, or restate work already in context.
+- Keep the session small. Do not re-read a file, repeat a tool result, or restate work already in context. When a software-audit prompt is in context, follow that prompt's evidence and caller rules for the files it tells you to open. This compaction rule still applies to every other file.
 - Search first. Read only the lines a change needs.
 - Do not paste logs, diffs, or reports into the reply.
 - Do not call `get_run_status` with `include_audit_details=True` except to recover a lost audit.
