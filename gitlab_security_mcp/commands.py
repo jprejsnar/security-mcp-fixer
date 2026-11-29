@@ -24,6 +24,7 @@ from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     atomic_write_text,
     environment_secrets,
+    exception_record,
     log_concurrency,
     log_task,
     logged_lock,
@@ -62,7 +63,7 @@ _COMMAND_FAILURE_LOG = (
     "Command failed tool=%s exit=%s cwd=%s stdout_log=%s stderr_log=%s detail=%s"
 )
 _COMMAND_LOG_LOCATIONS = " stdout_log={} stderr_log={}"
-_COMMAND_READER_FAILURE = "Command output reader failed stream=%s"
+_COMMAND_READER_FAILURE = "Command output reader failed stream=%s: %s"
 _RAISE_COMMAND_PIPES_WERE_NOT_OPENED = "Command pipes were not opened"
 _RAISE_COULD_NOT_FIND_SUSPENDED_COMMAND_THREAD = (
     "Could not find suspended command thread"
@@ -966,10 +967,10 @@ class CommandRunner:
                 log_concurrency(
                     "worker_error",
                     f"command-reader:{name}",
-                    error=type(exc).__name__,
+                    **exception_record(exc),
                 )
                 logging.getLogger(_LOGGER_NAME).warning(
-                    _COMMAND_READER_FAILURE, name, exc_info=exc
+                    _COMMAND_READER_FAILURE, name, exc, exc_info=exc
                 )
                 with output_lock:
                     errors.append(exc)

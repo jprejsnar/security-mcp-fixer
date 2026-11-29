@@ -228,6 +228,7 @@ def plan_remediation(
                 override=package_plan.strategy == "override",
             )
         except (OSError, ValueError) as exc:
+            log_unexpected(exc, "package plan")
             return None, str(exc)
     candidates = [item for item in (package_plan, image_plan) if item is not None]
     if not candidates:

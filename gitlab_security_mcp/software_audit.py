@@ -598,7 +598,9 @@ def _ci_pattern_compiles(ci_file: str, variable: str, pattern: str) -> bool:
     try:
         re.compile(_doublestar_regex(pattern))
     except re.error as exc:
-        logger.warning(_LOG_CI_PATTERN_INVALID, pattern, variable, ci_file, exc)
+        logger.warning(
+            _LOG_CI_PATTERN_INVALID, pattern, variable, ci_file, exc, exc_info=exc
+        )
         return False
     return True
 
@@ -612,7 +614,7 @@ def _ci_exclusions(root: Path, files_found: list[Path]) -> list[dict]:
             with ci_file.open(encoding="utf-8") as stream:
                 data = YAML().load(stream)
         except (OSError, UnicodeDecodeError, YAMLError) as exc:
-            logger.warning(_LOG_CI_EXCLUSIONS_UNREADABLE, relative, exc)
+            logger.warning(_LOG_CI_EXCLUSIONS_UNREADABLE, relative, exc, exc_info=exc)
             continue
         base = ci_file.parent.relative_to(root).as_posix()
         for variable, value in _ci_exclusion_values(data):

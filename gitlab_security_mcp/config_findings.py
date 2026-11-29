@@ -15,7 +15,7 @@ from pathlib import Path
 
 from gitlab_security_mcp.alpine_packages import AlpineLookupError, ApkPins
 from gitlab_security_mcp.remediate import Plan
-from gitlab_security_mcp.util import atomic_write_text, resolve_inside
+from gitlab_security_mcp.util import atomic_write_text, log_unexpected, resolve_inside
 
 _RAISE_THE_CONFIGURATION_PLAN_DOES_NOT_NAME_EXACT_LINES = (
     "The configuration plan does not name exact lines."
@@ -195,6 +195,7 @@ def assess_config(
         with resolved.open(encoding="utf-8", newline="") as stream:
             lines = stream.read().splitlines()
     except OSError as exc:
+        log_unexpected(exc, "configuration finding read")
         return ConfigAssessment("manual", f"The {label} file could not be read: {exc}")
     cited = _cited(lines, location.get("startLine"))
     if cited is None:
@@ -575,6 +576,7 @@ def _apk_pin_plan(
     try:
         found = resolver(image, pins, names)
     except AlpineLookupError as exc:
+        log_unexpected(exc, "Alpine package lookup")
         return ConfigAssessment(
             "manual",
             f"{exc} The apk packages were not pinned; the Dockerfile was left unchanged.",

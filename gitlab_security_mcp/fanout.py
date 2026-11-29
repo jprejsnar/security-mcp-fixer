@@ -16,6 +16,7 @@ from typing import TypeVar
 from gitlab_security_mcp.util import (
     _resource_counters,
     _resource_interval,
+    exception_record,
     log_concurrency,
 )
 
@@ -52,7 +53,7 @@ def map_ordered(
     workers = min(MAX_WORKERS, len(sequence))
     before = _resource_counters()
     started = perf_counter()
-    error = None
+    failure = None
     submitted = len(sequence)
     with ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="security-io"
@@ -74,7 +75,7 @@ def map_ordered(
                     submitted += 1
             return [results[index] for index in range(submitted)]
         except BaseException as exc:
-            error = type(exc).__name__
+            failure = exc
             raise
         finally:
             for future in pending:
@@ -86,6 +87,6 @@ def map_ordered(
                 workers=workers,
                 items=submitted,
                 duration_ms=round(elapsed * 1000, 3),
-                error=error,
+                **exception_record(failure),
                 **_resource_interval(before, _resource_counters(), elapsed),
             )

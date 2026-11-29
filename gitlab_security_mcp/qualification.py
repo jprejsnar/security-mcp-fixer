@@ -26,6 +26,7 @@ from gitlab_security_mcp.official_docs import manager_documentation
 from gitlab_security_mcp.util import (
     atomic_write_text,
     json_object,
+    log_unexpected,
     read_bounded,
     resolve_inside,
 )
@@ -984,6 +985,7 @@ def run_checks(
                 **({"cwd": workdir} if workdir != root.resolve() else {}),
             )
         except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+            log_unexpected(exc, f"qualification check {kind}")
             rows.append(
                 {
                     "command": check["argv"],

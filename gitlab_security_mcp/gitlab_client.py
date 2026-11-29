@@ -20,6 +20,7 @@ import httpx
 from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.util import (
     log_unexpected,
+    note_graphql_errors,
     read_bounded_response,
     redact,
     timed_http_stream,
@@ -850,6 +851,19 @@ class GitLabClient:
                     error=_RAISE_GITLAB_RESPONSE_EXCEEDS_THE_SIZE_LIMIT,
                 )
             )
+            if isinstance(payload, dict):
+                errors = payload.get("errors")
+                if isinstance(errors, list):
+                    errors = [
+                        {
+                            **error,
+                            "message": self._clean(str(error.get("message") or "")),
+                        }
+                        if isinstance(error, dict)
+                        else error
+                        for error in errors
+                    ]
+                note_graphql_errors(errors)
         return payload, None
 
     def _clean(self, text: str) -> str:

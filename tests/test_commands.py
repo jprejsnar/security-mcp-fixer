@@ -1076,6 +1076,68 @@ def test_redact_removes_percent_encoded_secrets():
     assert text.count("[REDACTED]") == 2
 
 
+def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
+    """Estimate host tokens by area without copying text or inventing model usage."""
+    # Arrange
+    from types import SimpleNamespace
+
+    from gitlab_security_mcp.util import log_ai_tokens
+
+    payload = {
+        "status": "AUDIT_IN_PROGRESS",
+        "next_sources": "1|secret-line",
+        "message": "continue",
+        "software_audit": {"audit_prompt": "x" * 8, "fix_rules": "yyyy"},
+    }
+
+    class _Listed:
+        """Stand in for one advertised tool."""
+
+        def model_dump(self, mode="json"):
+            """Return the catalog fields the host would receive."""
+            return {"name": "run_prechecks", "description": "abcd"}
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        log_ai_tokens(
+            "choose_software_audit_action",
+            payload,
+            arguments={"repo_root": "C:/secret-checkout"},
+        )
+        log_ai_tokens("tools/list", [_Listed()])
+        log_ai_tokens(
+            "list_security_findings",
+            SimpleNamespace(
+                content=[SimpleNamespace(text="## Execution Progress\nline")]
+            ),
+        )
+    records = [
+        json.loads(record.message.removeprefix("AI tokens "))
+        for record in caplog.records
+        if record.message.startswith("AI tokens ")
+    ]
+
+    # Assert
+    task = records[0]
+    areas = {item["area"]: item for item in task["areas"]}
+    assert task["task"] == "choose_software_audit_action"
+    assert task["estimate"] == "characters_divided_by_4"
+    assert task["billed_tokens"] is None
+    assert task["reasoning_tokens"] is None
+    assert "does not receive" in task["reasoning"]
+    assert areas["next_sources"]["characters"] == len("1|secret-line")
+    assert areas["next_sources"]["estimated_tokens"] == 4
+    assert areas["audit_prompt"]["estimated_tokens"] == 2
+    assert areas["fix_rules"]["characters"] == 4
+    assert areas["message"]["characters"] == len("continue")
+    assert areas["tool_arguments"]["characters"] > 0
+    assert "tool_result" in areas
+    assert records[1]["areas"][0]["area"] == "tool_catalog"
+    assert records[2]["areas"][0]["area"] == "progress"
+    assert "secret-line" not in caplog.text
+    assert "secret-checkout" not in caplog.text
+
+
 def test_task_performance_logs_cpu_memory_time_and_gc(caplog):
     """Record wall time, process CPU, working set and collection counts."""
     # Arrange
@@ -1103,21 +1165,26 @@ def test_task_performance_logs_cpu_memory_time_and_gc(caplog):
     assert record["error"] is None
 
 
-def test_task_performance_keeps_the_original_exception(caplog):
-    """Log the exception class and still raise it for the caller."""
+def test_task_performance_keeps_the_original_exception(caplog, monkeypatch):
+    """Log the exception message, cause, and stack, and still raise it."""
     # Arrange
     from gitlab_security_mcp.util import log_task
+
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-hidden")
 
     # Act
     with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
         with pytest.raises(ValueError):
             with log_task("failing-task"):
-                raise ValueError("secret token glpat-hidden")
+                raise ValueError("token glpat-hidden") from OSError("disk offline")
     record = json.loads(caplog.records[-1].message.removeprefix("Task performance "))
 
     # Assert
     assert record["task"] == "failing-task"
     assert record["error"] == "ValueError"
+    assert record["error_message"] == "token [REDACTED]"
+    assert record["error_cause"] == [{"type": "OSError", "message": "disk offline"}]
+    assert record["error_stack"]
     assert "glpat-hidden" not in caplog.records[-1].message
 
 
@@ -1346,9 +1413,11 @@ def test_stderr_formatter_adds_context_and_redacts_tracebacks(monkeypatch):
     import sys
 
     from gitlab_security_mcp.server import _stderr_handler
+    from gitlab_security_mcp.util import reset_request_diagnostics
 
     secret = "fixture/token"
     monkeypatch.setenv("GITLAB_TOKEN", secret)
+    reset_request_diagnostics()
     try:
         raise ValueError(f"Synthetic credential {secret}")
     except ValueError:

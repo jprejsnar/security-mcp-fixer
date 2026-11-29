@@ -45,6 +45,9 @@ def test_cancellation_is_propagated_and_logged_as_an_error(boundary, caplog):
 
     # Assert
     assert record["error"] == "CancelledError"
+    assert "error_message" in record
+    assert "error_cause" in record
+    assert "error_stack" in record
 
 
 def test_main_and_branch_reports_overlap_and_keep_main_first():
@@ -648,7 +651,55 @@ def test_http_timings_include_body_failures_without_secrets(
     assert len(record["gc_collections"]) == 3
     assert record["response_bytes"] == (None if outcome == "timeout" else 11)
     assert record["request_bytes"] in {None, 0}
-    assert "secret" not in text
+    assert "secret-password" not in text
+    assert "secret-query" not in text
+    assert "secret-fragment" not in text
+    assert "secret-header" not in text
+    if outcome in {"timeout", "body_error"}:
+        assert record["error_message"] == "secret-body"
+        assert record["error_stack"]
+    elif outcome == "http_error":
+        assert record["error_message"]
+        assert "secret-body" not in record["error_message"]
+        assert record["error_stack"]
+    else:
+        assert record["error_message"] is None
+        assert record["error_stack"] is None
+
+
+def test_graphql_errors_are_stored_on_the_http_timing(tmp_path):
+    """Record GraphQL error text on the timing line without the request token."""
+    # Arrange
+    path = tmp_path / "http-timings.jsonl"
+
+    def handler(_request):
+        """Return one GraphQL error and no data."""
+        return httpx.Response(
+            200, json={"errors": [{"message": "field boom token secret-token"}]}
+        )
+
+    # Act
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = GitLabClient(
+            "secret-token",
+            api_url="https://example.test/api/v4",
+            http=http,
+            http_log_path=path,
+        )
+        with pytest.raises(RuntimeError, match="field boom"):
+            client._request(
+                "POST",
+                "https://example.test/api/graphql",
+                {"query": "query Broken { project { id } }", "variables": {}},
+            )
+
+    # Assert
+    text = path.read_text(encoding="utf-8")
+    record = json.loads(text)
+    assert record["operation"] == "Broken"
+    assert record["graphql_errors"] == ["field boom token [REDACTED]"]
+    assert record["error"] is None
+    assert "secret-token" not in text
 
 
 @pytest.mark.parametrize("operation", ["advisory_get", "advisory_post", "gitlab"])
@@ -1198,16 +1249,18 @@ def test_fanout_refills_workers_without_waiting_for_the_first_result(monkeypatch
     assert last_started.is_set()
 
 
-def test_fanout_logs_worker_count_duration_and_failure(caplog):
-    """Record a fan-out batch and the exception class when a worker fails."""
+def test_fanout_logs_worker_count_duration_and_failure(caplog, monkeypatch):
+    """Record a fan-out batch and the exception message when a worker fails."""
 
     # Arrange
     def succeed(item):
         """Return the item unchanged."""
         return item
 
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-hidden")
+
     def fail(item):
-        """Fail one worker with a message that must not be logged."""
+        """Fail one worker with a credential that must be redacted."""
         if item == 1:
             raise RuntimeError("secret glpat-hidden")
         return item
@@ -1235,6 +1288,8 @@ def test_fanout_logs_worker_count_duration_and_failure(caplog):
     assert records[0]["thread"]
     assert records[0]["error"] is None
     assert records[1]["error"] == "RuntimeError"
+    assert records[1]["error_message"] == "secret [REDACTED]"
+    assert records[1]["error_stack"]
     assert all("glpat-hidden" not in record.message for record in caplog.records)
 
 

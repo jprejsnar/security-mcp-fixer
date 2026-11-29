@@ -85,7 +85,7 @@ _CPE_PRODUCT_FIELD = 4
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_COULD_NOT_PUBLISH_NVD_PACING_PROGRESS = "Could not publish NVD pacing progress"
 _LOG_NVD_TRANSIENT_REQUEST_FAILURE_RETRYING_ATTEMPT_OF = (
-    "NVD transient request failure (%s); retrying attempt %s of %s."
+    "NVD transient request failure (%s): %s; retrying attempt %s of %s."
 )
 
 
@@ -353,6 +353,7 @@ class AdvisoryClient:
                     },
                 )
             except httpx.HTTPError as exc:
+                log_unexpected(exc, f"OSV package query {package}")
                 errors.append(self._clean(f"osv-query:{package}: {exc}"))
                 queried = None
             known = {item.get("id") for item in osv_records}
@@ -511,6 +512,7 @@ class AdvisoryClient:
             sources.append(f"cve:{ident}")
             return payload
         except (httpx.HTTPError, ValueError) as exc:
+            log_unexpected(exc, f"CVE record read {ident}")
             errors.append(self._clean(f"cve:{ident}: {exc}"))
             return None
 
@@ -555,9 +557,10 @@ class AdvisoryClient:
                     logger.warning(
                         _LOG_NVD_TRANSIENT_REQUEST_FAILURE_RETRYING_ATTEMPT_OF,
                         type(exc).__name__,
+                        exc,
                         attempt + 2,
                         _NVD_ATTEMPTS,
-                        exc_info=True,
+                        exc_info=exc,
                     )
         except ADVISORY_READ_FAILURES as exc:
             log_unexpected(exc, f"NVD advisory read {cve}")

@@ -804,6 +804,7 @@ def _run(
     try:
         result = runner.run(argv, timeout=timeout, check=False, **options)
     except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+        log_unexpected(exc, "validation check")
         row = _row(None, "FAILED", required, f"Check could not execute: {exc}")
         row["command"] = argv
         return row
@@ -826,6 +827,7 @@ def _execute_product_check(
             **({"cwd": cwd} if cwd is not None else {}),
         )
     except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+        log_unexpected(exc, f"validation {kind}")
         row = _row(None, "FAILED", True, f"{kind} check could not execute: {exc}")
         row.update(command=argv, kind=kind, output_complete=False)
         return row

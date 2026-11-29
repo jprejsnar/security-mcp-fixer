@@ -79,6 +79,16 @@ shows the newest mirror for each checkout. Another VS Code or Cursor window can
 run a different repository at the same time.
 
 Current changes after 1.0.61 (unreleased):
+- Each MCP task logs an estimated host-token breakdown by area, including
+  the server instructions, the tool catalog, tool arguments, and the result
+  fields that dominate context. `billed_tokens` and `reasoning_tokens` stay
+  null because this server does not receive the host model's usage.
+- Exception logs include the exception message, cause chain, and traceback.
+  Task, fan-out, command-reader, and HTTP records do the same. An exception
+  line also adds the current CPU, memory, and GC snapshot, plus the latest
+  HTTP call and its GraphQL operation or errors when one exists. GraphQL
+  errors are stored on that call's timing record. URL credentials are removed
+  from those messages.
 - Software audit batches: `next_files` is a batch of related files from one
   folder, at most 25 files and about 60 KB, replacing the fixed 20 paths.
 - Software audit source delivery: after the generation preflight, each handoff
@@ -764,7 +774,14 @@ Measured before/after using the same JSON serialization:
 | Workflow instructions plus tool catalog | 35,437 | 30,643 | 13.5% |
 | Synthetic 20-finding JSON text response | 5,931 | 3,879 | 34.6% |
 
-These are character counts, **not billed token measurements**. Actual token and
+These are character counts, **not billed token measurements**. Each tool call,
+`tools/list`, and the once-per-process server instructions also write one stderr
+`AI tokens` line. It estimates tokens at 4 characters each and splits that
+estimate across the areas a later change can shrink: instructions, tool catalog,
+audit prompt, fix rules, numbered source, cited source, progress, reports, and
+the remaining result. `billed_tokens` and `reasoning_tokens` are null because
+this server does not receive the host model's prompt, completion, cache, or
+reasoning usage. Actual token and
 cost savings depend on the host, model, caching and workload. Required source
 reads, publisher/security documentation, human selection, compatibility checks,
 validation and complete final report tables have not been shortened or skipped.
@@ -3592,20 +3609,26 @@ include local evidence, public advisories, target planning, compatibility/licens
 review, lint/policy checks, official documentation, application, and post-update
 validation. Tool start/finish messages include the outcome and elapsed time.
 Each tool call and allowlisted command also writes one stderr performance
-record: wall-clock duration, process CPU time and percent, working-set memory
+record and one estimated host-token record. The performance record has wall-clock duration, process CPU time and percent, working-set memory
 and its change, garbage-collection counts, objects collected, and
 uncollectable objects for each generation, and the thread name. Contended
 engine, command, and registry locks log their wait with that same resource
 interval. Fan-out batches log worker count, item count, duration, the thread
-that joined them, the CPU, memory and GC interval for the batch, and the
-exception class when a worker fails or is cancelled. Each network call,
-including every GraphQL page inside a fan-out, writes the same interval plus
-the request and response byte counts. A named GraphQL operation, such as
+that joined them, and the CPU, memory and GC interval for the batch. A worker
+failure or cancellation also records the exception message, its cause chain,
+and stack frames that name the file and line without copying source text.
+Each network call, including every GraphQL page inside a fan-out, writes the
+same interval plus the request and response byte counts, and on failure the
+same exception message, cause, and stack. A named GraphQL operation, such as
 `SecurityFindings`, is recorded on that call so overlapping pages can be
-matched to the batch.
-Command-reader and uncaught thread failures log the exception class and thread
-name; commands that fail before producing a result log the tool, checkout, child
-process ID and traceback. Approval-window start, visibility, close and PowerShell
+matched to the batch. GraphQL errors returned by a completed response are
+stored on that same record. URL userinfo, query strings, and fragments are
+removed from those messages.
+Command-reader and uncaught thread failures log the exception message, cause,
+stack, and thread name. An exception line also adds the current process CPU,
+memory, and GC counts, plus the latest HTTP call and its GraphQL operation or
+errors when this process has made one. Commands that fail before producing a
+result log the tool, checkout, child process ID and traceback. Approval-window start, visibility, close and PowerShell
 diagnostics are logged with the dialog process ID. A logging failure does not
 fail the task. Child-process CPU is not included.
 CPU, memory, and GC samples describe the process over each task's interval;
@@ -3644,7 +3667,7 @@ Values of `GITLAB_TOKEN`, `GITLAB_PERSONAL_ACCESS_TOKEN`, `GITHUB_TOKEN`,
 replaced with `[REDACTED]`; other secrets in application output are not scrubbed.
 Unexpected exceptions produce a failure message with a traceback. A handler
 that converts any exception into a failed result logs a WARNING with the
-operation, the exception text, and the traceback. That includes I/O,
+operation, the exception text, the cause chain, and the traceback. That includes I/O,
 validation, command, and HTTP failures. The returned result still carries the
 message. Git, DNS, pnpm, Maven, Gradle, project-discovery, report-diff,
 approval, audit, GitLab read-retry, Alpine lookup, official-documentation

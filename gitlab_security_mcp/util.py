@@ -13,10 +13,12 @@ import shutil
 import sys
 import tempfile
 import threading
+import traceback
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import SubprocessError
@@ -37,8 +39,20 @@ _HTTP_LOG_LOCK = threading.Lock()
 _LOG_PROCESS_MEMORY_UNAVAILABLE = "Could not read process memory: %s"
 _LOG_HTTP_TIMING_WRITE = "Could not write HTTP timing log %s: %s"
 _LOG_CONVERTED_FAILURE = (
-    "Converted %s into a failed result during %s: %s; traceback follows"
+    "Converted %s into a failed result during %s: %s; cause: %s; traceback follows"
 )
+_LOG_DIAGNOSTICS = "diagnostics %s"
+_LOG_DIAGNOSTICS_UNAVAILABLE = "Could not collect exception diagnostics: %s"
+_NO_CAUSE = "-"
+_MAX_EXCEPTION_MESSAGE_CHARS = 500
+_MAX_CAUSE_DEPTH = 8
+_MAX_STACK_FRAMES = 20
+_MAX_GRAPHQL_ERRORS = 5
+_MAX_GRAPHQL_ERROR_CHARS = 300
+_GRAPHQL_ERRORS_MALFORMED = "malformed GraphQL error"
+_GRAPHQL_ERROR_UNKNOWN = "unknown GraphQL error"
+_URL_WITH_USERINFO = re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@")
+_URL_QUERY_OR_FRAGMENT = re.compile(r"(?i)(https?://[^\s?#]+)[?#][^\s]*")
 _LOG_RESOLVE_INSIDE = "Could not resolve %s inside %s: %s"
 _SERVER_LOG_DIRECTORY = "gitlab-security-mcp"
 _ATOMIC_REPLACE_ATTEMPTS = 10
@@ -53,13 +67,80 @@ _server_log_handler: logging.Handler | None = None
 _WINDOWS_MEMORY_QUERY_FAILED = "Windows process memory query failed"
 _memory_log_lock = threading.Lock()
 _atomic_replace_lock = threading.Lock()
+_last_http_lock = threading.Lock()
+_diagnostic_guard = threading.local()
 _memory_unavailable_logged = False
+_last_http: dict | None = None
+_graphql_error_note: ContextVar[list[str] | None] = ContextVar(
+    "gitlab_security_mcp_graphql_errors", default=None
+)
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_TASK_PERFORMANCE = "Task performance %s"
 _LOG_CONCURRENCY = "Concurrency %s"
 _LOG_HTTP_TIMING = "HTTP timing %s"
-_LOG_COULD_NOT_WRITE_TASK_PERFORMANCE_LOG = "Could not write task performance log"
-_LOG_COULD_NOT_WRITE_CONCURRENCY_LOG = "Could not write concurrency log"
+_LOG_COULD_NOT_WRITE_TASK_PERFORMANCE_LOG = "Could not write task performance log: %s"
+_LOG_COULD_NOT_WRITE_CONCURRENCY_LOG = "Could not write concurrency log: %s"
+_LOG_AI_TOKENS = "AI tokens %s"
+_LOG_COULD_NOT_WRITE_AI_TOKEN_LOG = "Could not write AI token log: %s"
+_CHARS_PER_ESTIMATED_TOKEN = 4
+_AI_TOKEN_ESTIMATE = "characters_divided_by_4"
+_AI_TOKEN_REASONING = (
+    "Estimated from host-facing text at 4 characters per token. "
+    "billed_tokens and reasoning_tokens are null because this server does not "
+    "receive the host model's prompt, completion, cache, or reasoning usage."
+)
+_PROGRESS_TEXT_PREFIX = "## Execution Progress"
+_REASON_INSTRUCTIONS = (
+    "Server instructions are loaded once per MCP session. Shorten them only "
+    "by moving repeated procedure text into the tool that needs it."
+)
+_REASON_CATALOG = (
+    "Advertised tool names, descriptions, and schemas. A repeated tools/list "
+    "costs the host again unless the host caches the catalog."
+)
+_REASON_PROGRESS = (
+    "Progress transcript prepended to the tool result. It repeats lines the "
+    "host may already have as progress notifications."
+)
+_REASON_PROSE = "Host-facing prose that is not a structured tool result."
+_REASON_REMAINDER = (
+    "Remaining structured fields for this task. A large remainder is the next "
+    "place to stop repeating unchanged evidence."
+)
+_REASON_ARGUMENTS = (
+    "Arguments the host sent with this tool call. They are already in the "
+    "host transcript, so a large value was paid for twice."
+)
+_AI_TOKEN_AREA_REASONS = {
+    "audit_prompt": (
+        "Software-audit review prompt. Send it once, then point later "
+        "handoffs at the copy already in context."
+    ),
+    "fix_rules": (
+        "Audit fix rules. Send them once with the first selected-item response."
+    ),
+    "next_sources": (
+        "Numbered source for this batch. The host should not read those files again."
+    ),
+    "next_files": "Paths for the current batch.",
+    "cited_source": "Cited source returned so the host does not reopen that file.",
+    "candidate_notes": "Candidates collected for the audit report.",
+    "message": "Instruction telling the host what to do next.",
+    "progress_output": (
+        "Progress lines copied into the structured result as well as the transcript."
+    ),
+    "final_summary_markdown": "Final remediation report markdown.",
+    "human_report": "Human-readable report returned to the host.",
+    "coverage": "Audit coverage receipts. Routine progress should keep these compact.",
+    "package_reviews": (
+        "Stored package qualification evidence. Do not send it again on routine status."
+    ),
+    "ai_source_review": "Cited source-review evidence returned to the host.",
+}
+_TASK_TOKEN_AREAS = {
+    "server_instructions": ("server_instructions", _REASON_INSTRUCTIONS),
+    "tools/list": ("tool_catalog", _REASON_CATALOG),
+}
 GIT_OPERATION_FAILURES = (OSError, RuntimeError, ValueError, SubprocessError)
 CONVERTED_DEFECTS = (AttributeError, LookupError, TypeError)
 ADVISORY_READ_FAILURES = (
@@ -293,38 +374,196 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
     }
 
 
+def _safe_log_text(text: str) -> str:
+    """Redact credentials and URL userinfo, queries, and fragments."""
+    cleaned = _URL_QUERY_OR_FRAGMENT.sub(r"\1", text)
+    cleaned = _URL_WITH_USERINFO.sub(r"\1", cleaned)
+    return redact(cleaned, environment_secrets())
+
+
+def _exception_message(exc: BaseException) -> str:
+    """Return one redacted exception message, capped for a log record."""
+    return _safe_log_text(str(exc))[:_MAX_EXCEPTION_MESSAGE_CHARS]
+
+
+def _cause_chain(exc: BaseException) -> list[dict[str, str]] | None:
+    """Walk __cause__, then an unsuppressed context, without repeating an exception."""
+    current = exc.__cause__
+    if current is None and not exc.__suppress_context__:
+        current = exc.__context__
+    causes = []
+    seen = {id(exc)}
+    while (
+        current is not None
+        and id(current) not in seen
+        and len(causes) < _MAX_CAUSE_DEPTH
+    ):
+        seen.add(id(current))
+        causes.append(
+            {"type": type(current).__name__, "message": _exception_message(current)}
+        )
+        nxt = current.__cause__
+        if nxt is None and not current.__suppress_context__:
+            nxt = current.__context__
+        current = nxt
+    return causes or None
+
+
+def _cause_summary(exc: BaseException) -> str:
+    """Return the cause chain as one log clause, or a dash when there is none."""
+    causes = _cause_chain(exc)
+    if not causes:
+        return _NO_CAUSE
+    return "; ".join(f"{item['type']}: {item['message']}" for item in causes)
+
+
+def _stack_frames(exc: BaseException) -> list[str] | None:
+    """Return file, line, and function frames without copying source lines."""
+    frames = traceback.extract_tb(exc.__traceback__)[-_MAX_STACK_FRAMES:]
+    rendered = [f"{frame.filename}:{frame.lineno} in {frame.name}" for frame in frames]
+    return rendered or None
+
+
+def exception_record(exc: BaseException | None) -> dict:
+    """Describe an exception with its message, cause chain, and stack frames.
+
+    A missing exception is recorded as nulls so a successful span stays explicit.
+    Source lines are omitted because a call site can contain a credential.
+    """
+    if exc is None:
+        return {
+            "error": None,
+            "error_message": None,
+            "error_cause": None,
+            "error_stack": None,
+        }
+    return {
+        "error": type(exc).__name__,
+        "error_message": _exception_message(exc),
+        "error_cause": _cause_chain(exc),
+        "error_stack": _stack_frames(exc),
+    }
+
+
+def note_graphql_errors(errors: object) -> None:
+    """Remember this request's GraphQL errors until its HTTP timing record is written."""
+    if errors is None:
+        return
+    if not isinstance(errors, list):
+        _graphql_error_note.set([_GRAPHQL_ERRORS_MALFORMED])
+        return
+    messages = []
+    for error in errors[:_MAX_GRAPHQL_ERRORS]:
+        if not isinstance(error, dict):
+            messages.append(_GRAPHQL_ERRORS_MALFORMED)
+            continue
+        message = error.get("message")
+        text = (
+            _GRAPHQL_ERROR_UNKNOWN
+            if not isinstance(message, str) or not message
+            else message
+        )
+        messages.append(_safe_log_text(text)[:_MAX_GRAPHQL_ERROR_CHARS])
+    if messages:
+        _graphql_error_note.set(messages)
+
+
+def reset_request_diagnostics() -> None:
+    """Drop the remembered HTTP call. Tests use this to keep log lines independent."""
+    global _last_http
+    with _last_http_lock:
+        _last_http = None
+    _graphql_error_note.set(None)
+
+
+def _remember_http(record: dict) -> None:
+    """Keep the latest HTTP call so a later exception log can name it."""
+    global _last_http
+    summary = {
+        "source": record.get("source"),
+        "method": record.get("method"),
+        "url": record.get("url"),
+        "status_code": record.get("status_code"),
+        "duration_ms": record.get("duration_ms"),
+        "operation": record.get("operation"),
+        "error": record.get("error"),
+        "error_message": record.get("error_message"),
+    }
+    errors = record.get("graphql_errors")
+    if errors:
+        summary["graphql_errors"] = errors
+    with _last_http_lock:
+        _last_http = summary
+
+
+def _last_http_summary() -> dict | None:
+    """Return a copy of the latest HTTP call, if this process has made one."""
+    with _last_http_lock:
+        return None if _last_http is None else dict(_last_http)
+
+
+def diagnostic_line() -> str:
+    """Return CPU, memory, GC, and the latest HTTP or GraphQL call.
+
+    The line is empty when diagnostics themselves fail. The guard stops that
+    failure from collecting diagnostics again while its own warning is formatted.
+    """
+    if getattr(_diagnostic_guard, "active", False):
+        return ""
+    _diagnostic_guard.active = True
+    try:
+        counters = _resource_counters()
+        payload = {
+            "process_cpu_seconds": round(counters["cpu"], 6),
+            "memory_bytes": counters["memory_bytes"],
+            "gc_collections": counters["gc_collections"],
+            "gc_collected": counters["gc_collected"],
+            "gc_uncollectable": counters["gc_uncollectable"],
+        }
+        http = _last_http_summary()
+        if http is not None:
+            payload["http"] = http
+        return _LOG_DIAGNOSTICS.format(json.dumps(payload, ensure_ascii=True))
+    except Exception as exc:
+        logger.warning(_LOG_DIAGNOSTICS_UNAVAILABLE, exc, exc_info=exc)
+        return ""
+    finally:
+        _diagnostic_guard.active = False
+
+
 def _log_performance(name: str, before: dict) -> None:
     """Write one performance record. A logging failure must not fail the task."""
     try:
         after = _performance_sample()
         wall = after["wall"] - before["wall"]
-        error = sys.exc_info()[0]
+        failure = sys.exc_info()[1]
         record = {
             "event": "task_performance",
             "task": name,
             "duration_ms": round(wall * 1000, 3),
             **_resource_interval(before, after, wall),
-            "error": None if error is None else error.__name__,
+            **exception_record(failure if isinstance(failure, BaseException) else None),
             "worker": threading.current_thread().name,
         }
         logger.info(_LOG_TASK_PERFORMANCE, json.dumps(record, ensure_ascii=True))
-    except Exception:
-        logger.warning(_LOG_COULD_NOT_WRITE_TASK_PERFORMANCE_LOG, exc_info=True)
+    except Exception as exc:
+        logger.warning(_LOG_COULD_NOT_WRITE_TASK_PERFORMANCE_LOG, exc, exc_info=exc)
 
 
 def log_unexpected(exc: BaseException, context: str) -> None:
     """Record every failure a handler converts into a result, with its stack.
 
-    The returned result keeps the message. The warning adds the operation and
-    the traceback so a later reader can find the file and line. Malformed
-    external data can raise the same types as a defect, so the record is a
-    warning rather than an error.
+    The returned result keeps the message. The warning adds the operation, the
+    exception message, the cause chain, and the traceback. Malformed external
+    data can raise the same types as a defect, so the record is a warning
+    rather than an error.
     """
     logger.warning(
         _LOG_CONVERTED_FAILURE,
         type(exc).__name__,
         context,
-        exc,
+        _exception_message(exc),
+        _cause_summary(exc),
         exc_info=exc,
     )
 
@@ -340,8 +579,8 @@ def log_concurrency(kind: str, name: str, **fields: object) -> None:
     record.update(fields)
     try:
         logger.info(_LOG_CONCURRENCY, json.dumps(record, ensure_ascii=True))
-    except Exception:
-        logger.warning(_LOG_COULD_NOT_WRITE_CONCURRENCY_LOG, exc_info=True)
+    except Exception as exc:
+        logger.warning(_LOG_COULD_NOT_WRITE_CONCURRENCY_LOG, exc, exc_info=exc)
 
 
 @contextmanager
@@ -435,6 +674,172 @@ def log_task(name: str) -> Generator[None, None, None]:
         _log_performance(name, before)
 
 
+def estimate_tokens(characters: int) -> int:
+    """Estimate host tokens from a character count. This is not a billed count."""
+    if characters <= 0:
+        return 0
+    return (characters + _CHARS_PER_ESTIMATED_TOKEN - 1) // _CHARS_PER_ESTIMATED_TOKEN
+
+
+def _json_ready(value: object) -> object:
+    """Return a JSON-ready copy without stringifying an unknown object."""
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            return dump(mode="json")
+        except TypeError:
+            return dump()
+    if isinstance(value, list):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    return None
+
+
+def _measure(value: object) -> int:
+    """Return the compact JSON size of a host-facing value."""
+    ready = _json_ready(value)
+    if isinstance(ready, str):
+        return len(ready)
+    if ready is None:
+        return 0
+    try:
+        return len(json.dumps(ready, ensure_ascii=False, separators=(",", ":")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _token_area(name: str, characters: int, reason: str) -> dict:
+    """Describe one host-facing area without copying its text."""
+    return {
+        "area": name,
+        "characters": characters,
+        "estimated_tokens": estimate_tokens(characters),
+        "reason": reason,
+    }
+
+
+def _areas_from_mapping(payload: dict) -> list[dict]:
+    """Split a structured result into the areas that dominate host context."""
+    areas = []
+    remainder = {}
+    for key, value in payload.items():
+        if key == "software_audit" and isinstance(value, dict):
+            areas.extend(_areas_from_mapping(value))
+            continue
+        reason = _AI_TOKEN_AREA_REASONS.get(str(key))
+        if reason is None:
+            remainder[key] = value
+            continue
+        areas.append(_token_area(str(key), _measure(value), reason))
+    if remainder:
+        areas.append(_token_area("tool_result", _measure(remainder), _REASON_REMAINDER))
+    return areas
+
+
+def _host_texts(payload: object) -> list[str] | None:
+    """Return MCP text blocks when the payload carries them."""
+    content = getattr(payload, "content", None)
+    if not isinstance(content, list):
+        return None
+    texts = [
+        item.text for item in content if isinstance(getattr(item, "text", None), str)
+    ]
+    return texts or None
+
+
+def _json_object(text: str) -> dict | None:
+    """Parse one compact JSON object, or return None when the text is prose."""
+    if not text.lstrip().startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _token_areas(task: str, payload: object) -> list[dict]:
+    """Classify one task's host-facing payload."""
+    named = _TASK_TOKEN_AREAS.get(task)
+    if named is not None:
+        area, reason = named
+        return [_token_area(area, _measure(payload), reason)]
+    texts = _host_texts(payload)
+    if texts is not None:
+        areas = []
+        for text in texts:
+            if text.startswith(_PROGRESS_TEXT_PREFIX):
+                areas.append(_token_area("progress", len(text), _REASON_PROGRESS))
+                continue
+            parsed = _json_object(text)
+            if parsed is None:
+                areas.append(_token_area("tool_result", len(text), _REASON_PROSE))
+            else:
+                areas.extend(_areas_from_mapping(parsed))
+        return areas
+    structured = getattr(payload, "structured_content", None)
+    if isinstance(structured, dict):
+        return _areas_from_mapping(structured)
+    if isinstance(payload, dict):
+        return _areas_from_mapping(payload)
+    return [_token_area("tool_result", _measure(payload), _REASON_REMAINDER)]
+
+
+def _merge_token_areas(areas: list[dict]) -> list[dict]:
+    """Sum repeated areas so the estimate is rounded once per area."""
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for area in areas:
+        name = str(area["area"])
+        current = merged.get(name)
+        if current is None:
+            current = {**area, "characters": 0}
+            merged[name] = current
+            order.append(name)
+        current["characters"] = int(current["characters"]) + int(area["characters"])
+        current["estimated_tokens"] = estimate_tokens(int(current["characters"]))
+    return [merged[name] for name in order]
+
+
+def log_ai_tokens(task: str, payload: object, *, arguments: object = None) -> None:
+    """Log estimated host tokens for one task, split by area.
+
+    The line has counts and fixed reasons only. It does not copy the payload,
+    and it does not claim the host model's billed or reasoning usage.
+    """
+    try:
+        areas = _merge_token_areas(_token_areas(task, payload))
+        if arguments is not None:
+            areas = _merge_token_areas(
+                [
+                    *areas,
+                    _token_area(
+                        "tool_arguments", _measure(arguments), _REASON_ARGUMENTS
+                    ),
+                ]
+            )
+        if not areas:
+            areas = [_token_area("tool_result", 0, _REASON_REMAINDER)]
+        characters = sum(int(area["characters"]) for area in areas)
+        record = {
+            "event": "ai_tokens",
+            "task": task,
+            "estimate": _AI_TOKEN_ESTIMATE,
+            "billed_tokens": None,
+            "reasoning_tokens": None,
+            "reasoning": _AI_TOKEN_REASONING,
+            "areas": areas,
+            "characters": characters,
+            "estimated_tokens": estimate_tokens(characters),
+        }
+        logger.info(_LOG_AI_TOKENS, json.dumps(record, ensure_ascii=True))
+    except Exception as exc:
+        logger.warning(_LOG_COULD_NOT_WRITE_AI_TOKEN_LOG, exc, exc_info=exc)
+
+
 def _request_bytes(response: httpx.Response | None) -> int | None:
     """Return the request body size. The body itself is not logged."""
     if response is None:
@@ -488,19 +893,21 @@ def timed_http_stream(
     """Time a request through body consumption and log safe concurrent spans.
 
     Only the final append is serialized. Network and body work stay concurrent.
-    Transport failures retain their exception class, never exception messages,
-    request headers, payloads, query strings or response bodies.
+    A failure keeps its message, cause, and stack frames. URL userinfo, query
+    strings, fragments, request headers, payloads, and response bodies are not
+    copied into the record.
     """
     before = _resource_counters()
     started_at = utc_now_iso()
     started = perf_counter()
     response = None
-    error = None
+    failure = None
+    _graphql_error_note.set(None)
     try:
         with client.stream(method, url, **kwargs) as response:
             yield response
     except BaseException as exc:
-        error = type(exc).__name__
+        failure = exc
         raise
     finally:
         duration_ms = round((perf_counter() - started) * 1000, 3)
@@ -516,13 +923,17 @@ def timed_http_stream(
             "status_code": response.status_code if response is not None else None,
             "request_bytes": _request_bytes(response),
             "response_bytes": _response_bytes(response),
-            "error": error,
+            **exception_record(failure),
             **_resource_interval(before, _resource_counters(), duration_ms / 1000),
         }
+        graphql_errors = _graphql_error_note.get()
+        if graphql_errors:
+            record["graphql_errors"] = graphql_errors
         record["worker"] = record["thread"]
         if operation is not None:
             record["operation"] = operation
         text = json.dumps(record, ensure_ascii=True)
+        _remember_http(record)
         logger.info(_LOG_HTTP_TIMING, text)
         if log_path is not None:
             try:
@@ -582,7 +993,9 @@ def atomic_write_text(path: Path, text: str, *, exclusive: bool = False) -> None
                         # A retried replace that later succeeds is not a failure;
                         # an exhausted retry propagates to the caller's warning.
                         if attempt == 0:
-                            logger.info(_LOG_ATOMIC_REPLACE_RETRY, path, exc)
+                            logger.info(
+                                _LOG_ATOMIC_REPLACE_RETRY, path, exc, exc_info=exc
+                            )
                         sleep(
                             min(
                                 _ATOMIC_REPLACE_RETRY_SECONDS * 2**attempt,

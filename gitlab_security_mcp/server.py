@@ -82,7 +82,10 @@ from gitlab_security_mcp.state import RunState
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     attach_server_log,
+    diagnostic_line,
     environment_secrets,
+    log_ai_tokens,
+    log_unexpected,
     logged_lock,
     redact,
 )
@@ -448,11 +451,17 @@ class _StderrFormatter(logging.Formatter):
     converter = gmtime
 
     def format(self, record: logging.LogRecord) -> str:
-        """Redact the complete rendered record, including chained tracebacks."""
-        return redact(
-            super().format(record),
-            environment_secrets(),
-        )
+        """Redact the complete rendered record, including chained tracebacks.
+
+        An exception record also gains the process CPU, memory, and GC snapshot
+        and the latest HTTP or GraphQL call when one has been made.
+        """
+        rendered = super().format(record)
+        if record.exc_info and record.exc_info[1] is not None:
+            extra = diagnostic_line()
+            if extra:
+                rendered = f"{rendered}\n{extra}"
+        return redact(rendered, environment_secrets())
 
 
 def _log_formatter() -> _StderrFormatter:
@@ -486,6 +495,19 @@ def _configure_logging() -> None:
     logger.setLevel(logging.INFO)
     logger.propagate = False
     attach_server_log(_log_formatter())
+    _log_instruction_tokens()
+
+
+_instruction_tokens_logged = False
+
+
+def _log_instruction_tokens() -> None:
+    """Record the server instructions once per process."""
+    global _instruction_tokens_logged
+    if _instruction_tokens_logged:
+        return
+    _instruction_tokens_logged = True
+    log_ai_tokens("server_instructions", INSTRUCTIONS)
 
 
 def _install_host_logging() -> None:
@@ -1114,6 +1136,10 @@ async def _progress_middleware(
     context: ServerRequestContext[Any, Any], call_next: CallNext
 ) -> HandlerResult:
     """Deliver live text bars to the active MCP request without crossing checkouts."""
+    if context.method == "tools/list":
+        listed = await call_next(context)
+        log_ai_tokens("tools/list", listed)
+        return listed
     if context.method != "tools/call":
         return await call_next(context)
     global _progress_calls, _progress_console_enabled
@@ -1220,6 +1246,7 @@ async def _progress_middleware(
     ticker = asyncio.create_task(pulse())
     terminal = True
     tool_outcome = "FAILED"
+    result = None
     try:
         result = await call_next(context)
         if (
@@ -1303,6 +1330,9 @@ async def _progress_middleware(
                     + "\n```"
                 ),
             )
+    if result is not None:
+        arguments = (getattr(context, "params", None) or {}).get("arguments")
+        log_ai_tokens(str(name or "tools/call"), result, arguments=arguments)
     return result
 
 
@@ -1617,7 +1647,7 @@ async def verify_security_finding(
             "The host AI must examine the source and submit an evidence-backed "
             "source_review. No false-positive conclusion or GitLab change was made."
         )
-        logger.warning(_LOG_SOURCE_REVIEW_BLOCKED, finding_id, reason)
+        logger.warning(_LOG_SOURCE_REVIEW_BLOCKED, finding_id, reason, exc_info=exc)
         result.update(
             await asyncio.to_thread(
                 selected.record_source_review_blocker, finding_id, reason
@@ -4151,6 +4181,7 @@ def _audit_fix_from_report(
             }
         items = audit_items(text)
     except (OSError, UnicodeError) as exc:
+        log_unexpected(exc, "software audit report read")
         return {
             "status": "ERROR",
             "choice": "fix_from_report",
@@ -4693,6 +4724,7 @@ async def choose_software_audit_action(
         try:
             details = SoftwareAuditProgress.model_validate(progress)
         except ValueError as exc:
+            log_unexpected(exc, "software audit progress")
             return {"status": "ERROR", "reason": f"Invalid audit progress: {exc}"}
         reviewed_files, total_files = details.reviewed_files, details.total_files
         if (
@@ -4727,6 +4759,7 @@ async def choose_software_audit_action(
                 not_applicable_phases=details.not_applicable_phases,
             )
         except (OSError, ValueError) as exc:
+            log_unexpected(exc, "software audit coverage")
             return {"status": "ERROR", "reason": str(exc)}
         if details.generation_preflight_done:
             coverage[_AUDIT_PREFLIGHT_KEY] = True
