@@ -57,9 +57,12 @@ from gitlab_security_mcp.progress_extension import (
 from gitlab_security_mcp.report import write_unresolved_report
 from gitlab_security_mcp.security_artifacts import archive_run_logs, run_log_files
 from gitlab_security_mcp.software_audit import (
+    CHECKLIST_CATEGORIES,
     REVIEW_PHASES,
     append_coverage_appendix,
+    audit_candidate_notes,
     audit_coverage_gaps,
+    audit_fix_rules,
     audit_format_issues,
     audit_has_no_findings,
     audit_inventory,
@@ -67,6 +70,7 @@ from gitlab_security_mcp.software_audit import (
     audit_report_is_draft,
     audit_report_path,
     choice_labels,
+    generated_paths,
     normalize_choice,
     persist_audit_draft,
     project_file_name,
@@ -234,7 +238,7 @@ Call complete_security_run after each approved batch, even when every finding
     selection follows false-positive review. Audit generation needs human consent.
 If the human accepts the audit, generate the complete report BEFORE its fixes.
    Never reuse a previous run's report or skip unreviewed application areas.
-   Follow the inventory and submit per-file hash/assessment receipts and completed
+   Follow the inventory and submit per-file checklist receipts and completed
    review phases via progress. AUDIT_INCOMPLETE means continue the read-only review.
    After report_ready=True, show unchecked findings from the completed report.
    Fix mode starts
@@ -243,12 +247,18 @@ If the human accepts the audit, generate the complete report BEFORE its fixes.
    GENERATE_AUDIT_REPORT and AUDIT_IN_PROGRESS require the host AI to scan
    repo_root now; the server cannot run that AI scan itself. Report progress
    with choose_software_audit_action(progress={message:...,
-   files:[{path:<inventory-relative>,assessment:...}],
-   completed_phases:[entry_points|data_access|errors_logs|resource_lifetime|ui_siblings]})
-   after each batch of the returned next_files paths. Read only next_files; do not
-   reread the audit prompt, the draft report, or files with receipts. Write the
-   report once after the last batch. Complete every inventory file and all five phases;
-   record non-applicable phases honestly. Counts are derived from receipts.
+   files:[{path:<inventory-relative>,assessment:...,risk:high|standard,
+   checklist:{<category>:"none"|[{line,note}]},rejected_leads:...,phases:[...]}],
+   completed_phases:[entry_points|data_access|errors_logs|bounded_work|ui_siblings],
+   not_applicable_phases:{<phase>:<reason>}})
+   after each batch of the returned next_files paths. Send
+   progress.generation_preflight_done=true with generated_exclusions before review;
+   never open generated code. Review next_files from their numbered next_sources
+   text, and open callers, templates, tests, or configuration outside the batch
+   whenever evidence needs them. Do not read the draft report. Write the
+   report once, from the candidate_notes the last handoff returns. Complete every
+   inventory file; a phase completes only when receipts record it or a reason says
+   it does not apply. Counts are derived from receipts.
    After writing the exact output_path,
    call choose_software_audit_action(report_ready=True) to open the fix checklist
    when requested. Finish selected fixes with complete_security_run(code_results=...).
@@ -354,6 +364,13 @@ _CREATE_NEW_CONSOLE = 0x10
 _MAX_PROGRESS_TEXT = 2000
 _MAX_QUEUED_PROGRESS_MESSAGES = 64
 _AUDIT_FILES_PAGE_SIZE = 20
+# A batch is a set of related files (same folder) small enough for a real
+# per-file checklist pass, with room left to open callers outside the batch.
+_AUDIT_BATCH_MAX_FILES = 25
+_AUDIT_BATCH_MAX_BYTES = 60_000
+# A folder with fewer files may share a batch with the next folder of the same module.
+_AUDIT_BATCH_MIN_FILES = 4
+_LOG_AUDIT_BATCH_UNSIZED = "Audit batch sizing could not stat %d inventory file(s) under %s; counted them as empty"
 _MAX_DETAIL_MESSAGE = 500
 _PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS = 2
 _UNKNOWN_EXCEPTION_TYPE = "unknown"
@@ -3273,6 +3290,36 @@ class AuditReviewedFile(BaseModel):
     assessment: str = Field(min_length=1)
 
 
+class AuditCandidateLine(BaseModel):
+    """One candidate defect line the host found for a checklist category."""
+
+    line: int = Field(ge=1, strict=True)
+    note: str = Field(min_length=1)
+
+
+class AuditFileReceipt(AuditReviewedFile):
+    """A per-file review: every checklist category, rejected leads, and phases."""
+
+    checklist: dict[str, Literal["none"] | list[AuditCandidateLine]] = Field(
+        description=(
+            "Every category in "
+            + ", ".join(CHECKLIST_CATEGORIES)
+            + ': "none" or the exact candidate lines.'
+        )
+    )
+    rejected_leads: str = Field(
+        min_length=1,
+        description="Checklist categories whose leads were checked and rejected, and why.",
+    )
+    risk: Literal["high", "standard"] = Field(
+        description='Review depth from "Risk triage" in the audit prompt.',
+    )
+    phases: list[str] = Field(
+        default_factory=list,
+        description="Review phases this file was examined under.",
+    )
+
+
 class AuditGeneratedExclusion(BaseModel):
     """Bind a generated output path to the project's current generator evidence."""
 
@@ -3286,9 +3333,18 @@ class SoftwareAuditProgress(BaseModel):
     message: str = Field(min_length=1, strict=True)
     reviewed_files: int | None = Field(default=None, ge=0, strict=True)
     total_files: int | None = Field(default=None, ge=0, strict=True)
-    files: list[AuditReviewedFile] = Field(default_factory=list)
+    files: list[AuditFileReceipt] = Field(default_factory=list)
     generated_exclusions: list[AuditGeneratedExclusion] = Field(default_factory=list)
+    generation_preflight_done: bool = Field(
+        default=False,
+        strict=True,
+        description="True once every project's generator configuration was read and its outputs registered.",
+    )
     completed_phases: list[str] = Field(default_factory=list)
+    not_applicable_phases: dict[str, str] = Field(
+        default_factory=dict,
+        description="Phase name to the reason it does not apply to this checkout.",
+    )
 
 
 class SoftwareAuditChoice(BaseModel):
@@ -3361,7 +3417,8 @@ async def _finish_audit_approval(
                 checked,
                 expected_report_hash=prepared["report_hash"],
             )
-            await _finish_empty_audit(ctx, selected, result)
+            # This background result never reaches the host; its next poll gets the rules.
+            await _finish_empty_audit(ctx, selected, result, deliver=False)
     except asyncio.CancelledError:
         if _audit_request_is_current(selected, state, request_id):
             _record_audit_result(
@@ -3666,10 +3723,40 @@ _AUDIT_DETAILS_AFTER_LOSS = (
     "Omitted to save tokens. Only after context loss call "
     "get_run_status(repo_root=..., include_audit_details=True)."
 )
-_REREAD_SAVED_PROMPT = "Do not reread audit_prompt, the output_path draft,"
+_REREAD_SAVED_PROMPT = (
+    "Do not request audit_prompt again; reread its sections from your context as "
+    "needed. Do not read the output_path draft"
+)
 _FOLLOW_INCLUDED_PROMPT = (
-    "Follow the audit_prompt included in this response once. "
-    "Do not request it again or reread the output_path draft,"
+    "Follow the audit_prompt included in this response and reread its sections as "
+    "needed. Do not request it again or read the output_path draft"
+)
+_AUDIT_SOURCE_LINE_SEPARATOR = "|"
+_AUDIT_PREFLIGHT_KEY = "generation_preflight_done"
+_AUDIT_PREFLIGHT_REQUIRED = (
+    "Source is withheld until the generation preflight is done, so generated code "
+    "never enters the prompt. Read each project's generator configuration, then call "
+    "choose_software_audit_action with progress.generation_preflight_done=true and "
+    "every generated output in progress.generated_exclusions. The next handoff "
+    "returns next_sources without generated files."
+)
+_LOG_AUDIT_SOURCES_UNREADABLE = "Audit batch could not read %d inventory file(s) under %s as UTF-8; the host reads them"
+_AUDIT_HANDOFF_ACTION = (
+    "Continue the read-only audit now; do not end the turn or ask the developer to "
+    "type continue. Review the related files in next_files from next_sources "
+    "(<line>|<code>). Open callers, templates, tests, or configuration outside the "
+    "batch whenever a candidate's evidence needs them, and reopen a reviewed file "
+    "when a new caller depends on it. Submit one receipt per file in one call: "
+    'risk ("high" or "standard", see Risk triage), checklist with every category as '
+    '"none" or [{{line, note}}], rejected_leads naming the categories whose leads you '
+    "rejected and why (on a high-risk file, every deep-review category left as none, "
+    "with the guard that rules it out), and the phases the file "
+    "was reviewed under. {reread}; the server keeps every candidate line and returns "
+    "them as candidate_notes when remaining_file_count is zero. Complete a phase only "
+    "with receipts that record it or a not_applicable_phases reason. Then write "
+    "output_path once from candidate_notes and call choose_software_audit_action with "
+    "the same repo_root and report_ready=True. Only after context loss, call "
+    "get_run_status with include_audit_details=True."
 )
 
 
@@ -3678,7 +3765,14 @@ def _compact_audit(audit: dict[str, Any]) -> dict[str, Any]:
     compact = {
         key: deepcopy(value)
         for key, value in audit.items()
-        if key not in {"audit_prompt", "coverage", "coverage_gaps", "prompt_delivered"}
+        if key
+        not in {
+            "audit_prompt",
+            "coverage",
+            "coverage_gaps",
+            "prompt_delivered",
+            _FIX_RULES_DELIVERED,
+        }
     }
     coverage = audit.get("coverage") or {}
     if coverage:
@@ -3767,7 +3861,33 @@ def _first_prompt_delivery(engine: Engine, response: dict[str, Any]) -> dict[str
 
 def _deliver_compact_audit(engine: Engine, audit: dict[str, Any]) -> dict[str, Any]:
     """Return a compact audit, including the prompt when the host has not received it."""
-    return _first_prompt_delivery(engine, _compact_audit(audit))
+    return _deliver_fix_rules(
+        engine, _first_prompt_delivery(engine, _compact_audit(audit))
+    )
+
+
+_FIX_RULES_DELIVERED = "fix_rules_delivered"
+
+
+def _deliver_fix_rules(engine: Engine, response: dict[str, Any]) -> dict[str, Any]:
+    """Attach the fix-phase rules once, on the first response carrying a selection.
+
+    The review prompt omits them, so the host does not carry them through the audit.
+    """
+    saved = engine.state.software_audit
+    if (
+        response.get("status") != "FIX_FROM_AUDIT_REPORT"
+        or saved.get("status") != "FIX_FROM_AUDIT_REPORT"
+        or saved.get(_FIX_RULES_DELIVERED)
+    ):
+        return response
+    saved[_FIX_RULES_DELIVERED] = True
+    try:
+        engine._remember()
+    except OSError:
+        saved[_FIX_RULES_DELIVERED] = False
+        raise
+    return {**response, "fix_rules": audit_fix_rules()}
 
 
 def _software_audit_blocked(engine: Engine) -> dict[str, Any] | None:
@@ -3802,7 +3922,81 @@ def _software_audit_blocked(engine: Engine) -> dict[str, Any] | None:
     return None
 
 
-def _audit_review_handoff(result: dict[str, Any], coverage: dict) -> dict[str, Any]:
+def _audit_folder(name: str) -> str:
+    """Return a path's folder; files in one folder are reviewed together."""
+    return name.rpartition("/")[0]
+
+
+def _audit_module(name: str) -> str:
+    """Return a path's top-level folder, the widest grouping a batch may span."""
+    return name.partition("/")[0] if "/" in name else ""
+
+
+def _audit_batch(root: Path, remaining: list[str]) -> list[str]:
+    """Return the next related paths that fit the batch budget; always at least one."""
+    batch: list[str] = []
+    total = 0
+    unsized = 0
+    for name in remaining[:_AUDIT_BATCH_MAX_FILES]:
+        if batch and _audit_folder(name) != _audit_folder(batch[-1]):
+            # Root files (build manifests) may join the first module they precede.
+            related = _audit_module(batch[0]) in {"", _audit_module(name)}
+            if len(batch) >= _AUDIT_BATCH_MIN_FILES or not related:
+                break
+        try:
+            size = (root / name).stat().st_size
+        except OSError:
+            unsized += 1
+            size = 0
+        if batch and total + size > _AUDIT_BATCH_MAX_BYTES:
+            break
+        batch.append(name)
+        total += size
+    if unsized:
+        logger.warning(_LOG_AUDIT_BATCH_UNSIZED, unsized, root)
+    return batch
+
+
+def _audit_sources(root: Path, batch: list[str]) -> dict[str, str]:
+    """Return each readable batch file as numbered lines so the host needs no read calls."""
+    sources: dict[str, str] = {}
+    unreadable = 0
+    for name in batch:
+        try:
+            text = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable += 1
+            continue
+        sources[name] = "\n".join(
+            f"{number}{_AUDIT_SOURCE_LINE_SEPARATOR}{line}"
+            for number, line in enumerate(text.splitlines(), start=1)
+        )
+    if unreadable:
+        logger.warning(_LOG_AUDIT_SOURCES_UNREADABLE, unreadable, root)
+    return sources
+
+
+def _audit_batch_handoff(
+    root: Path, remaining: list[str], *, preflight_done: bool
+) -> dict[str, Any]:
+    """Return the next batch and, after the generation preflight, its numbered source."""
+    # Recheck at send time: a file can become generated after the inventory was taken.
+    candidates: list[str] = []
+    for start in range(0, len(remaining), _AUDIT_BATCH_MAX_FILES):
+        window = remaining[start : start + _AUDIT_BATCH_MAX_FILES]
+        generated = generated_paths(root, window)
+        candidates = [name for name in window if name not in generated]
+        if candidates:
+            break
+    batch = _audit_batch(root, candidates)
+    if not preflight_done:
+        return {"next_files": batch, "generation_preflight": _AUDIT_PREFLIGHT_REQUIRED}
+    return {"next_files": batch, "next_sources": _audit_sources(root, batch)}
+
+
+def _audit_review_handoff(
+    root: Path, result: dict[str, Any], coverage: dict
+) -> dict[str, Any]:
     """Return bounded continuation context without discarding recoverable evidence."""
     gaps = (
         result.get("coverage_gaps") if result["status"] == "AUDIT_INCOMPLETE" else None
@@ -3821,45 +4015,46 @@ def _audit_review_handoff(result: dict[str, Any], coverage: dict) -> dict[str, A
         for key, value in result.items()
         if key not in {"audit_prompt", "coverage", "coverage_gaps", "prompt_delivered"}
     }
+    handoff = _audit_batch_handoff(
+        root,
+        remaining,
+        preflight_done=bool(coverage.get(_AUDIT_PREFLIGHT_KEY)),
+    )
+    batch = handoff["next_files"]
     if gaps is not None:
         response["coverage_gaps"] = {
             **gaps,
-            "remaining_files": remaining[:_AUDIT_FILES_PAGE_SIZE],
+            "remaining_files": batch,
             "remaining_file_count": len(remaining),
-            "remaining_files_truncated": len(remaining) > _AUDIT_FILES_PAGE_SIZE,
+            "remaining_files_truncated": len(remaining) > len(batch),
         }
-    return deepcopy(
-        {
-            **response,
-            "continue_review": True,
-            "generated_exclusions": coverage.get("generated_exclusions", []),
-            "remaining_file_count": len(remaining),
-            "next_files": remaining[:_AUDIT_FILES_PAGE_SIZE],
-            "remaining_phases": gaps["remaining_phases"]
-            if gaps is not None
-            else sorted(REVIEW_PHASES - set(coverage.get("completed_phases", [])))
-            if coverage.get("files")
-            else [],
-            "context_recovery_tool": "get_run_status",
-            "next_action": (
-                "Continue the read-only audit now, including after delegated reviews finish. "
-                "A progress receipt is not a completed job: do not end the turn with a "
-                "partial findings summary or ask the developer to type continue. "
-                "Read only the paths in next_files, then submit their real progress.files "
-                "receipts in one call. Record candidate findings with exact lines in each "
-                "receipt's assessment. "
-                f"{_REREAD_SAVED_PROMPT} "
-                "or any file that already has a receipt; the server keeps the draft. "
-                "Repeat with each returned next_files until remaining_file_count is zero "
-                "and every phase is complete. Then write output_path once, replacing the "
-                "draft, and call choose_software_audit_action with the same repo_root and "
-                "report_ready=True. That call opens the unchecked fix-selection GUI. "
-                "Wait for its human selection before any code changes. Only after context loss, "
-                "call get_run_status with the same repo_root and include_audit_details=True "
-                "to recover software_audit's full prompt, inventory, receipts and coverage gaps."
-            ),
-        }
-    )
+    return {
+        **deepcopy(
+            {
+                **response,
+                "continue_review": True,
+                "generated_exclusions": coverage.get("generated_exclusions", []),
+                "remaining_file_count": len(remaining),
+                "next_files": batch,
+                "remaining_phases": gaps["remaining_phases"]
+                if gaps is not None
+                else sorted(REVIEW_PHASES - set(coverage.get("completed_phases", [])))
+                if coverage.get("files")
+                else [],
+                "context_recovery_tool": "get_run_status",
+                "next_action": _AUDIT_HANDOFF_ACTION.format(
+                    reread=_REREAD_SAVED_PROMPT
+                ),
+            }
+        ),
+        **{key: value for key, value in handoff.items() if key != "next_files"},
+        # Durable per-file notes: the report is written from these, not from memory.
+        **(
+            {"candidate_notes": audit_candidate_notes(coverage)}
+            if not remaining and coverage.get("files")
+            else {}
+        ),
+    }
 
 
 def _show_audit_prompt(engine: Engine, prompt: str) -> None:
@@ -3908,15 +4103,25 @@ def _software_audit_result(
                 "Do not commit or push. "
                 "The host AI must scan repo_root now; this server does not run an AI scan. "
                 "The home-directory progress draft already exists and the server keeps it "
-                "current; do not read it. Write output_path once, after the last batch. "
+                "current; do not read it. Write output_path once, from the candidate_notes "
+                "the last handoff returns. "
                 "Do not ask the developer to type continue for this approved audit. "
-                "Review the inventory in batches of the next 20 paths. After each batch call "
+                "Review the inventory in the batches of related files the server returns as "
+                "next_files. "
+                "First read each project's generator configuration and send "
+                "progress.generation_preflight_done=true with every generated output in "
+                "progress.generated_exclusions; numbered source arrives in next_sources only "
+                "after that, without generated files. Never open or review generated code. "
+                "Open callers, templates, tests, and configuration outside the batch whenever "
+                "evidence needs them. After each batch call "
                 "choose_software_audit_action with the same repo_root and per-file progress "
-                "receipts, then read only the next_files it returns. Counts describe reviewed files, "
+                "receipts, then review the next_files it returns. Counts describe reviewed files, "
                 "not successful fixes. Inventory paths are in coverage.files. "
-                "Submit progress.files=[{path,assessment}] for every file. "
+                "Submit progress.files=[{path,assessment,risk,checklist,rejected_leads,phases}] for "
+                'every file; checklist gives every category as "none" or [{line,note}]. '
                 "Do not compute or send sha256; the server hashes the file. "
-                "Submit progress.completed_phases for all five review phases. "
+                "Complete each review phase only when receipts record it, or give its reason "
+                "in progress.not_applicable_phases. "
                 "Do not list the inventory or phases in the report; the server appends "
                 "the coverage appendix. Partial scans cannot be accepted as complete. "
                 "Never inflate the finding count. "
@@ -3936,6 +4141,14 @@ def _software_audit_result(
     recorded = _record_audit_result(engine, result)
     if deliver and _prompt_pending(engine.state.software_audit):
         _mark_prompt_delivered(engine)
+    if result["status"] == "GENERATE_AUDIT_REPORT":
+        # The batch source is returned, never saved in run state.
+        return {
+            **recorded,
+            **_audit_batch_handoff(
+                engine.repo_root, result["coverage"]["files"], preflight_done=False
+            ),
+        }
     return recorded
 
 
@@ -4507,7 +4720,7 @@ async def choose_software_audit_action(
         and progress is None
         and previous.get("status") in {"FIX_FROM_AUDIT_REPORT", "ERROR"}
     ):
-        return _compact_audit(previous)
+        return _deliver_fix_rules(selected, _compact_audit(previous))
     if (
         selected.state.workflow
         and normalize_choice(choice) == "fix_from_report"
@@ -4552,9 +4765,12 @@ async def choose_software_audit_action(
                 generated_exclusions=[
                     item.model_dump() for item in details.generated_exclusions
                 ],
+                not_applicable_phases=details.not_applicable_phases,
             )
         except (OSError, ValueError) as exc:
             return {"status": "ERROR", "reason": str(exc)}
+        if details.generation_preflight_done:
+            coverage[_AUDIT_PREFLIGHT_KEY] = True
         if coverage["files"]:
             reviewed_files, total_files = (
                 len(coverage["reviews"]),
@@ -4579,7 +4795,9 @@ async def choose_software_audit_action(
         _publish_audit_progress(result)
         return _first_prompt_delivery(
             selected,
-            _audit_review_handoff(
+            await asyncio.to_thread(
+                _audit_review_handoff,
+                selected.repo_root,
                 {key: result[key] for key in ("status", "output_path", "progress")},
                 coverage,
             ),
@@ -4626,7 +4844,10 @@ async def choose_software_audit_action(
                 },
             )
             return _first_prompt_delivery(
-                selected, _audit_review_handoff(incomplete, coverage)
+                selected,
+                await asyncio.to_thread(
+                    _audit_review_handoff, selected.repo_root, incomplete, coverage
+                ),
             )
         result = await asyncio.to_thread(_audit_fix_from_report, report, None)
         if result["status"] in {"ERROR", "ITEMS_REQUIRED"}:
@@ -4668,7 +4889,12 @@ async def choose_software_audit_action(
     } and (choice is None or normalize_choice(choice) == previous.get("choice")):
         return _first_prompt_delivery(
             selected,
-            _audit_review_handoff(previous, previous.get("coverage") or {}),
+            await asyncio.to_thread(
+                _audit_review_handoff,
+                selected.repo_root,
+                previous,
+                previous.get("coverage") or {},
+            ),
         )
     previous = selected.state.software_audit
     if selected.state.workflow and not previous:
@@ -4684,7 +4910,7 @@ async def choose_software_audit_action(
 
 
 async def _finish_empty_audit(
-    ctx: Context, selected: Engine, result: dict
+    ctx: Context, selected: Engine, result: dict, *, deliver: bool = True
 ) -> dict | InputRequiredResult:
     """Skipping audit fixes still produces the final unresolved report."""
     if selected.state.workflow and result["status"] in {"NONE_SELECTED", "NO_FINDINGS"}:
@@ -4692,7 +4918,7 @@ async def _finish_empty_audit(
         if isinstance(completed, InputRequiredResult):
             return completed
         return completed.structured_content
-    return result
+    return _deliver_fix_rules(selected, result) if deliver else result
 
 
 def _publish_audit_progress(result: dict[str, Any]) -> None:

@@ -17,9 +17,14 @@ def no_interactive_approval_windows(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolated_progress_mirror(tmp_path_factory, monkeypatch):
     """Keep editor progress mirrors out of the developer's real home directory."""
+    from gitlab_security_mcp import progress
+
     directory = tmp_path_factory.mktemp("progress-mirror")
     monkeypatch.setenv("GITLAB_SECURITY_PROGRESS_DIR", str(directory))
-    return directory
+    monkeypatch.setattr(progress, "_last_prune", None)
+    yield directory
+    progress.flush_pending()
+    progress._written.clear()
 
 
 @pytest.fixture(autouse=True)

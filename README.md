@@ -39,8 +39,10 @@ This is one chat request, not a terminal command. The workflow runs these
    fixes only selected findings and records successful or unsuccessful outcomes.
 6. **Optional deep-dive audit:** ask **Yes / No** first. Yes generates the
    coverage-checked report before showing unchecked audit-fix choices. A checked
-   fix needs a reproduced root cause and a test that fails before the change and
-   passes after it. A selected item that is not a defect is left unchanged.
+   fix needs a reproduced root cause and a check that fails before the change and
+   passes after it: an Arrange-Act-Assert test for application code, or a command
+   that exercises the changed Dockerfile, nginx, CI, or build line. A selected item
+   that is not a defect is left unchanged.
 7. **Final unresolved report:** write and display
    `.security-mcp/reports/<project>-unresolved-remediation.md`, with package current/target
    versions and blockers, plus unsuccessful code attempts and their reasons.
@@ -75,6 +77,71 @@ A window with open folders shows a run only when that checkout is one of those
 folders, or a directory inside one of them. A window with no open folder still
 shows the newest mirror for each checkout. Another VS Code or Cursor window can
 run a different repository at the same time.
+
+Current changes after 1.0.61 (unreleased):
+- Software audit batches: `next_files` is a batch of related files from one
+  folder, at most 25 files and about 60 KB, replacing the fixed 20 paths.
+- Software audit source delivery: after the generation preflight, each handoff
+  returns `next_sources`, the batch's numbered source, so the host needs no read
+  call per file. It still opens callers, tests, and templates outside the batch.
+- Generated code exclusion: source is withheld until the host sends
+  `progress.generation_preflight_done=true`, and each batch is rechecked before it
+  is sent. Detection now also covers `.gitattributes` `linguist-generated` paths,
+  more build/cache directories, more generated file names, and more generator
+  header wording.
+- GitLab CI variables: `DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` are read
+  from each `.gitlab-ci.yml` and reported in the coverage appendix. They limit
+  GitLab's scanners only; those paths stay in the audit.
+- Deeper software audit: each file receipt must give every checklist category as
+  `"none"` or exact candidate lines, plus rejected leads and phases; a phase needs
+  receipts that record it or a not-applicable reason; the last handoff returns
+  every candidate as `candidate_notes`. The prompt now says a passing test never
+  disproves a visible defect in any category, lets the host open callers and
+  reread prompt sections, and opens publisher documentation only when a
+  candidate depends on it.
+- Audit prompt consistency: the checklist now defines the `security` and
+  `language_quality` receipt keys and names each item's key; phases are applied
+  per file because batches arrive by folder; config and test files get clear
+  verdict rules; `rejected_leads` must always name a key; the findings tables
+  carry ID and Severity, and Conditional rows use `Conditional`; and Dockerfile,
+  nginx, CI, and build fixes may be verified by a command that exercises the
+  changed line instead of a unit test.
+- Audit prompt split: the review prompt the host carries through the audit
+  dropped from about 11,100 to 8,700 tokens. The fix-phase rules
+  (`software_audit_fix_rules.md`, about 1,000 tokens) are sent once, as
+  `fix_rules`, with the first response that carries the human's selected items.
+  The receipt and handoff mechanics the server already repeats in each handoff
+  are condensed into one "Audit protocol" section.
+- Audit depth: the prompt adds a "Risk triage" step (a short threat model, then
+  `risk: "high"` or `"standard"` on every receipt) and worked examples of a
+  confirmed finding, a rejected lead, and a Conditional item. On a high-risk
+  file the server rejects an unexplained `"none"` for security, concurrency,
+  resource lifetime, exception handling, or error handling. ISO 8601 severity now
+  follows impact, and an epoch field that the API contract defines is not a
+  finding. `Dockerfile.*`, `*.dockerfile`, and `Containerfile` variants are now
+  in the audit inventory.
+- Audit enforcement: the server forces `risk: "high"` for trust-boundary,
+  data-access, shared-state, PHI, container, nginx, CI, and SQL paths (tests,
+  mocks, and fixtures are exempt), rejects any cited line or file that does not
+  exist, and requires a high-risk `"none"` to cite its guard. The prompt's
+  examples now use the real table columns and link format, and the Conditional
+  example shows an untraceable caller rather than a proven-absent one.
+- Performance from a real run's logs:
+  - Commands: each command's child process is resumed with one `NtResumeProcess`
+    call instead of scanning every thread on the machine (about 80 ms of CPU per
+    command). The documented Tool Help scan remains the fallback. Children still
+    start suspended and never run outside their Windows job. Pipe polling reuses
+    one `PeekNamedPipe` binding.
+  - Editor progress: an update whose only change is its timestamp is not
+    rewritten, and rapid message-only updates to a running task are coalesced
+    into one write at most every 250 ms. Status changes and final states are
+    written at once, and a pending update is written before archiving and when a
+    checkout closes. This avoids most Windows "Access is denied" replace retries
+    while the editor reads `progress.json`. Expired mirrors are pruned at most
+    every 10 minutes instead of on every update.
+  - Git: `create_security_branch` reuses the prechecks `ls-remote` answer for the
+    same branch from the last 2 minutes, and the second pull starts from the
+    first pull's ending commit instead of asking Git again.
 
 Release 1.0.61 keeps one version source and names the report files:
 - Package reviews: the `PACKAGE_REVIEW_REQUIRED` reason and server instructions
@@ -1308,18 +1375,83 @@ creating another run.
 the server scanned code. At consent the server creates an explicitly INCOMPLETE
 Markdown progress draft at the reserved home-directory `output_path`; file
 existence alone never proves that the audit is complete. Progress is persisted
-without overwriting host-written findings. Each handoff returns up to 20
-`next_files`. The host reads only those files and submits their receipts in one
-call. It does not reread the audit prompt, the draft report, or files that
-already have receipts. Candidate findings, with exact lines, go in each receipt's
-assessment. After the last batch the host writes the report once, replacing the
+without overwriting host-written findings. Each handoff returns a batch of
+related `next_files`: files from one folder (a folder with fewer than 4 files
+may continue into the next folder of the same top-level module), at most 25
+files and about 60 KB of source, so each file gets a real checklist pass with
+room to open callers. A single larger file is returned alone. After the host sends
+`progress.generation_preflight_done=true` (it has read every project's generator
+configuration and registered generated outputs), each handoff also returns
+`next_sources`: each batch file's full text as `<line>|<code>`, so the host
+reviews the batch without one read call per file. It still opens callers,
+templates, tests, and configuration outside the batch whenever a candidate's
+evidence needs them.
+Before that, handoffs carry a `generation_preflight` notice instead of source.
+Each batch file is rechecked for generated markers just before it is sent.
+Files that are not UTF-8 text are left out and the host opens them itself. The
+source is returned only; it is never saved in run state.
+
+Generated code is excluded from the inventory and from every prompt by: build,
+cache, and generated directory names (for example `bin`, `obj`, `dist`, `build`,
+`out`, `target`, `generated`, `.next`, `.turbo`, `__snapshots__`); generated
+file names (`*.designer.cs`, `*.g.cs`, `*.AssemblyInfo.cs`, `*_pb2.py`,
+`*.pb.go`, `*_pb.ts`, `*.generated.*`, `*.min.js`, `*.bundle.js`); leading
+comments such as `<auto-generated>`, `@generated`, `Code generated ... DO NOT
+EDIT`, `Autogenerated`, or `Generated by/from`; paths marked
+`linguist-generated` in any `.gitattributes`; and outputs the host registers in
+`generated_exclusions` with generator-configuration evidence.
+
+`DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` in any `.gitlab-ci.yml` (or
+`.gitlab-ci.yaml`) limit GitLab's scanner jobs only. Those paths stay in the
+audit inventory and are reviewed, because no scanner covers them; handwritten
+scripts stay in scope and test files follow the prompt's narrower test-file
+rule. The server still reads the variables, set globally or on a job, in plain
+or `value:` form, and counts the files each one hides from GitLab's scanners. As
+in GitLab, a value is a comma-separated list of globs or file/folder paths, `**`
+crosses folders, and a pattern also matches a file's parent folders. Patterns in
+a nested CI file are relative to that file's folder. Patterns that use a `$`
+variable are skipped, and only explicitly set values apply. A missing, null,
+empty, comma-only, or non-text value matches nothing, and an invalid glob or an
+unreadable CI file is logged and skipped. The patterns and their
+`scanner_skipped_files` counts are kept in `coverage.ci_exclusions` and listed
+in the report's coverage appendix as "skipped by GitLab scanners only, still
+reviewed here".
+
+Every file receipt is structured, and the server rejects one that is not. Its
+`risk` is `"high"` or `"standard"` (see the prompt's "Risk triage"). On a
+high-risk file, a `"none"` for `security`, `concurrency`, `resource_lifetime`,
+`exception_handling`, or `error_handling` must be named in `rejected_leads`
+with the guard that rules it out, and at least one guard must be cited as
+`line N` or `path/File.ext:N`. Every cited line must exist in the checkout. A
+non-test path whose name contains a trust-boundary, data-access, shared-state,
+or PHI word (for example `controller`, `auth`, `repository`, `query`, `client`,
+`worker`, `cache`, `patient`), and every container, nginx, CI, or SQL file, must
+be reviewed at `risk: "high"`; test, mock, and fixture paths are exempt. Its
+`checklist` gives each of the 13 categories (`security`, `performance`,
+`scalability`, `concurrency`, `locking`, `memory_cpu_growth`,
+`resource_lifetime`, `exception_handling`, `error_handling`, `deprecated_api`,
+`iso8601_datetime`, `general_defect`, `language_quality`) as `"none"` or a list
+of `{line, note}` candidates, and each line must exist in the file.
+`rejected_leads` must name at least one category and why its lead was rejected,
+and `phases` lists the review phases the file was examined under. A one-sentence
+assessment alone is refused. A completed phase is accepted only when at least
+one receipt records it, or when `not_applicable_phases` gives the reason it does
+not apply; that reason is printed in the coverage appendix. The server keeps
+every candidate line and returns them all as `candidate_notes` with the handoff
+that follows the last receipt, so the report is written from durable notes
+instead of compacted context. The host does not read the draft report or request
+the whole prompt again, but it rereads prompt sections as it applies them and
+reopens a reviewed file when a newly found caller depends on it.
+After the last batch the host writes the report once, replacing the
 draft, and completes coverage before `report_ready=True`.
 The AI scans the returned `repo_root`, periodically
 calls the same tool with
-`progress={"message": "Reviewing controller/caller", "files": [{"path": "src/Controller.java", "assessment": "<behavior traced>"}], "completed_phases": ["entry_points"]}`,
+`progress={"message": "Reviewing controller/caller", "files": [{"path": "src/Controller.java", "assessment": "<behavior and callers traced>", "checklist": {"security": "none", "performance": [{"line": 42, "note": "<behavior>"}], "...": "none"}, "rejected_leads": "security: <why rejected>", "phases": ["entry_points"]}], "completed_phases": ["entry_points"]}`,
 and writes the exact `output_path`. Inventory paths are in `coverage.files`.
 Complete every first-party inventory file and all five phases: `entry_points`,
-`data_access`, `errors_logs`, `resource_lifetime`, and `ui_siblings`.
+`data_access`, `errors_logs`, `bounded_work`, and `ui_siblings`. Phase names
+are separate from checklist keys (`bounded_work` was named `resource_lifetime`
+in earlier releases; saved audits that use the old name are still accepted).
 The host must recursively discover and review `Dockerfile` and `nginx.conf`
 across every frontend/backend product and nested deployment directory, including
 hidden `.docker` folders. It records discovered paths and deployment consumers

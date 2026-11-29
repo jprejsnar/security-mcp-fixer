@@ -32,6 +32,7 @@ version = { attr = "gitlab_security_mcp.__version__" }
 [tool.setuptools.package-data]
 gitlab_security_mcp = [
     "software_audit_prompt.md",
+    "software_audit_fix_rules.md",
     "editor_progress/*",
 ]
 

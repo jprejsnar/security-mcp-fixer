@@ -320,6 +320,7 @@ _PROGRESS_CHECKING_CORPORATE_DNS = f"Checking corporate DNS for {_CORPORATE_HOST
 _CORPORATE_DNS_ACTION = "Connect to corporate VPN first, then rerun run_prechecks."
 _CORPORATE_DNS_REASON = f"Cannot resolve {_CORPORATE_HOST}. {_CORPORATE_DNS_ACTION}"
 _DEPENDENCY_TREE_TIMEOUT_SECONDS = 120
+_ORIGIN_BRANCH_CHECK_TTL_SECONDS = 120
 _MAX_DEPENDENCY_LOG_BYTES = 8 * 1024 * 1024
 _MAX_PROGRESS_LABEL_LENGTH = 200
 _MAX_PROGRESS_STEP_LENGTH = 500
@@ -576,6 +577,8 @@ class Engine:
         self._product_baseline: dict | None = None
         self._closed = False
         self._reuse_branch_name: str | None = None
+        # (branch, exists on origin, monotonic time) from the prechecks ls-remote.
+        self._origin_branch_check: tuple[str, bool, float] | None = None
 
     def _documentation(self) -> OfficialDocs:
         """Return the injected documentation client or open one on first use."""
@@ -787,11 +790,11 @@ class Engine:
                         "no_changes_attempted": True,
                     },
                 )
-            exists = (
-                branch == name
-                or self.git.branch_exists_locally(name)
-                or self.git.branch_exists_on_origin(name)
-            )
+            self._origin_branch_check = None
+            exists = branch == name or self.git.branch_exists_locally(name)
+            if not exists:
+                exists = self.git.branch_exists_on_origin(name)
+                self._origin_branch_check = (name, exists, monotonic())
             self._reuse_branch_name = name if exists else None
             if exists:
                 review = review_security_artifacts(self.repo_root)
@@ -883,6 +886,7 @@ class Engine:
                     {"status": "PULL_FAILED", "error": str(exc)},
                 )
         results = []
+        end = None
         for number in (1, 2):
             dns_failure = self._check_corporate_dns("PULL_FAILED")
             if dns_failure is not None:
@@ -897,7 +901,8 @@ class Engine:
                             "reason": "Branch changed away from main before the pull finished.",
                         },
                     )
-                start = self.git.head()
+                # The second pull starts where the first ended; nothing ran between.
+                start = end or self.git.head()
                 result = self.git.run(["pull", "--ff-only"], check=False)
                 end = self.git.head()
                 results.append(
@@ -1005,6 +1010,17 @@ class Engine:
         logger.info(_LOG_SKIPPING_POST_PULL_CLEAN_INSTALL_DISCOVERY_MUST)
         return []
 
+    def _branch_on_origin(self, name: str) -> bool:
+        """Reuse this run's recent prechecks ls-remote answer instead of a second network call."""
+        cached = self._origin_branch_check
+        if (
+            cached is not None
+            and cached[0] == name
+            and monotonic() - cached[2] < _ORIGIN_BRANCH_CHECK_TTL_SECONDS
+        ):
+            return cached[1]
+        return self.git.branch_exists_on_origin(name)
+
     @_serialized
     def create_security_branch(self) -> dict:
         """Create today's branch, or reuse it after guarded generated-artifact cleanup."""
@@ -1031,7 +1047,7 @@ class Engine:
         preparation = []
         try:
             local = self.git.branch_exists_locally(name)
-            remote = False if local else self.git.branch_exists_on_origin(name)
+            remote = False if local else self._branch_on_origin(name)
             reused = local or remote
             if reused:
                 if self.git.dirty_lines() or self.git.in_progress_operation():

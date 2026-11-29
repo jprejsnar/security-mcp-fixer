@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import functools
 import hashlib
 import json
 import logging
@@ -156,6 +157,12 @@ _IO_COUNTER_FIELDS = 6
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _PROCESS_SET_QUOTA = 0x0100
+_PROCESS_SUSPEND_RESUME = 0x0800
+_NTSTATUS_MASK = 0xFFFFFFFF
+_LOG_FAST_RESUME_FAILED = (
+    "NtResumeProcess failed for command pid=%s with NTSTATUS 0x%08X; "
+    "resuming its thread from a snapshot instead"
+)
 _PROCESS_TERMINATE = 0x0001
 _TH32CS_SNAPTHREAD = 0x00000004
 _THREAD_SUSPEND_RESUME = 0x0002
@@ -1155,6 +1162,40 @@ def _read_capped(
     ), truncated
 
 
+@functools.cache
+def _nt_resume_process():
+    """Return ntdll's NtResumeProcess, or None when this Windows build lacks it."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    except (AttributeError, OSError):
+        return None
+    resume.argtypes = [wintypes.HANDLE]
+    resume.restype = wintypes.LONG
+    return resume
+
+
+@functools.cache
+def _peek_named_pipe():
+    """Return a PeekNamedPipe binding, configured once instead of on every poll."""
+    import ctypes
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    peek.restype = wintypes.BOOL
+    return peek
+
+
 def _pipe_available(pipe) -> int | None:
     """Probe readable bytes without blocking; return None on Windows EOF."""
     if os.name != "nt":
@@ -1166,17 +1207,7 @@ def _pipe_available(pipe) -> int | None:
     import msvcrt
     from ctypes import wintypes
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    peek = kernel.PeekNamedPipe
-    peek.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.c_void_p,
-    ]
-    peek.restype = wintypes.BOOL
+    peek = _peek_named_pipe()
     available = wintypes.DWORD()
     if not peek(
         msvcrt.get_osfhandle(pipe.fileno()),
@@ -1336,6 +1367,34 @@ class _WindowsJob:
         self._resume(process.pid)
 
     def _resume(self, pid: int) -> None:
+        """Resume the suspended child, using the scan only when the fast call fails."""
+        if not self._resume_process(pid):
+            self._resume_by_thread_scan(pid)
+
+    def _resume_process(self, pid: int) -> bool:
+        """Resume every thread with one call instead of scanning all system threads.
+
+        Scanning Tool Help thread snapshots costs about 80 ms of CPU per command
+        on a workstation with ~10,000 threads. Returns False to use that scan.
+        """
+        resume = _nt_resume_process()
+        if resume is None:
+            return False
+        handle = self._kernel.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+        if not handle:
+            return False
+        try:
+            status = resume(handle)
+        finally:
+            self._kernel.CloseHandle(handle)
+        if status < 0:
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_FAST_RESUME_FAILED, pid, status & _NTSTATUS_MASK
+            )
+            return False
+        return True
+
+    def _resume_by_thread_scan(self, pid: int) -> None:
         """Resume the sole initial thread, releasing snapshot and thread handles."""
         import ctypes
         from ctypes import wintypes

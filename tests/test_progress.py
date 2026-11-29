@@ -154,6 +154,67 @@ def test_progress_is_mirrored_for_editors_that_did_not_open_the_checkout(
     assert len(list(isolated_progress_mirror.glob("*.json"))) == 2
 
 
+_EDITOR_PROGRESS = (".security-mcp", "progress.json")
+
+
+def _messages(root: Path) -> dict[str, str]:
+    """Return each task's message from a checkout's editor progress file."""
+    snapshot = json.loads(root.joinpath(*_EDITOR_PROGRESS).read_text(encoding="utf-8"))
+    return {task["id"]: task["message"] for task in snapshot["tasks"]}
+
+
+def test_rapid_running_updates_are_coalesced_but_status_changes_are_immediate(
+    tmp_path, monkeypatch
+):
+    """Fewer replaces collide with the editor's read; final states are never delayed."""
+    # Arrange
+    monkeypatch.setattr(progress, "_MIN_REWRITE_SECONDS", 60)
+    progress.publish(tmp_path, "job", "Job", "first")
+
+    # Act
+    progress.publish(tmp_path, "job", "Job", "second")
+    deferred = _messages(tmp_path)
+    progress.flush_pending()
+    flushed = _messages(tmp_path)
+    progress.publish(tmp_path, "job", "Job", "third")
+    progress.publish(tmp_path, "job", "Job", "done", status="FINISHED")
+    finished = _messages(tmp_path)
+
+    # Assert
+    assert deferred == {"job": "first"}
+    assert flushed == {"job": "second"}
+    assert finished == {"job": "done"}
+    assert progress._pending == {}
+
+
+def test_unchanged_progress_is_not_rewritten(tmp_path):
+    """A snapshot whose only change is its timestamp is not replaced again."""
+    # Arrange
+    progress.publish(tmp_path, "job", "Job", "same", status="WAITING_FOR_AI")
+    path = tmp_path.joinpath(*_EDITOR_PROGRESS)
+    before = path.read_text(encoding="utf-8")
+
+    # Act
+    progress.publish(tmp_path, "job", "Job", "same", status="WAITING_FOR_AI")
+
+    # Assert
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_closing_a_checkout_writes_its_coalesced_update(tmp_path, monkeypatch):
+    """The last running message is not lost when the engine closes."""
+    # Arrange
+    monkeypatch.setattr(progress, "_MIN_REWRITE_SECONDS", 60)
+    progress.publish(tmp_path, "job", "Job", "first")
+    progress.publish(tmp_path, "job", "Job", "last")
+
+    # Act
+    progress.drop_checkout(tmp_path)
+
+    # Assert
+    assert _messages(tmp_path) == {"job": "last"}
+
+
 def test_expired_progress_mirrors_are_deleted(tmp_path, isolated_progress_mirror):
     """Drop mirrors the editor already ignores so later polls do not grow."""
     # Arrange
@@ -163,6 +224,8 @@ def test_expired_progress_mirrors_are_deleted(tmp_path, isolated_progress_mirror
     expired = progress.mirror_path(old)
     expired_stamp = time.time() - progress._MIRROR_MAX_AGE_SECONDS - 60
     os.utime(expired, (expired_stamp, expired_stamp))
+    # Pruning runs at most once per interval; let this publish be the next one.
+    progress._last_prune = None
 
     # Act
     progress.publish(current, "audit", "Audit", "Reading", completed=0, total=1)

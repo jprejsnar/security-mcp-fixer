@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from importlib.resources import files
 from pathlib import Path
 
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
 from gitlab_security_mcp.manifests import SKIP_DIRS, iter_files
 from gitlab_security_mcp.util import atomic_write_text, checkout_file_id, resolve_inside
+
+logger = logging.getLogger("gitlab_security_mcp")
 
 _RAISE_THE_SOFTWARE_AUDIT_REPORT_MUST_BE_WRITTEN_IN = (
     "The software audit report must be written in the home directory."
@@ -29,6 +36,137 @@ _RAISE_AUDIT_REVIEW_IS_OUTSIDE_THE_INVENTORY = (
 _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND = (
     "Audit review needs the current file hash and an assessment: {}"
 )
+_RAISE_RECEIPT_CHECKLIST = (
+    'Audit receipt for {} must give every checklist category as "none" or a list '
+    "of candidate lines; missing or invalid: {}. A summary sentence is not a review."
+)
+_RAISE_RECEIPT_CANDIDATE = (
+    "Audit receipt for {} has an invalid {} candidate: each needs a line from 1 to "
+    "{} and a note naming the behavior."
+)
+_RAISE_RECEIPT_REJECTED_LEADS = (
+    "Audit receipt for {} needs rejected_leads naming at least one checklist "
+    "category and why its lead was rejected, or why none applied."
+)
+_RAISE_RECEIPT_PHASES = "Audit receipt for {} names an unknown review phase: {}"
+_RAISE_RECEIPT_RISK = (
+    'Audit receipt for {} needs risk "high" or "standard" (see "Risk triage").'
+)
+_RAISE_HIGH_RISK_UNEXPLAINED = (
+    'High-risk receipt for {} gives "none" for {} without naming it in '
+    "rejected_leads with the guard or line that rules it out."
+)
+_RISK_LEVELS = ("high", "standard")
+_HIGH_RISK = "high"
+_RAISE_FORCED_HIGH_RISK = (
+    'Audit receipt for {} must use risk "high": its path names {} (see "Risk triage").'
+)
+_RAISE_UNCITED_GUARD = (
+    'High-risk receipt for {} leaves a deep-review category as "none" without '
+    'citing the guard: name a line in this file ("line 40") or another file '
+    '("Log.cs:12") in rejected_leads.'
+)
+_RAISE_BAD_CITATION = (
+    "Audit receipt for {} cites {}, which is not a line in this checkout. Cite "
+    "only lines you read."
+)
+# Path words that mark trust boundaries, data access, shared state, or PHI.
+HIGH_RISK_WORDS = frozenset(
+    {
+        "auth",
+        "authentication",
+        "authorization",
+        "cache",
+        "client",
+        "clients",
+        "consumer",
+        "consumers",
+        "controller",
+        "controllers",
+        "crypto",
+        "dao",
+        "database",
+        "db",
+        "gateway",
+        "guard",
+        "guards",
+        "handler",
+        "handlers",
+        "interceptor",
+        "job",
+        "jobs",
+        "listener",
+        "listeners",
+        "lock",
+        "login",
+        "middleware",
+        "password",
+        "patient",
+        "phi",
+        "pii",
+        "proxy",
+        "queries",
+        "query",
+        "queue",
+        "queues",
+        "repositories",
+        "repository",
+        "scheduler",
+        "security",
+        "session",
+        "sessions",
+        "sql",
+        "subscriber",
+        "token",
+        "tokens",
+        "upload",
+        "worker",
+        "workers",
+    }
+)
+_PATH_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+_TEST_PATH = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|specs|e2e|mocks?|__mocks__|fixtures?)/|"
+    r"[._-](?:spec|test)s?\.[^/]+$|"
+    r"(?:^|/)test_[^/]+$",
+    re.IGNORECASE,
+)
+# Case-sensitive, so UserServiceTest.java matches but latest.ts does not.
+_TEST_CLASS = re.compile(r"[a-z0-9]Tests?\.[^/.]+$")
+_CI_FILE_NAMES = {".gitlab-ci.yml", ".gitlab-ci.yaml"}
+_SQL_SUFFIX = ".sql"
+_NGINX = "nginx"
+_CONF_SUFFIX = ".conf"
+_LINE_CITATION = re.compile(r"\blines? (\d+)\b", re.IGNORECASE)
+_FILE_CITATION = re.compile(r"([\w./-]+\.[A-Za-z0-9]+):(\d+)\b")
+# On a high-risk file, "none" in these categories must be justified, not assumed.
+DEEP_REVIEW_CATEGORIES = (
+    "security",
+    "concurrency",
+    "resource_lifetime",
+    "exception_handling",
+    "error_handling",
+)
+_RAISE_PHASE_WITHOUT_EVIDENCE = (
+    "Review phase {} cannot be completed: no file receipt records it and no "
+    "not_applicable_phases reason was given."
+)
+CHECKLIST_CATEGORIES = (
+    "security",
+    "performance",
+    "scalability",
+    "concurrency",
+    "locking",
+    "memory_cpu_growth",
+    "resource_lifetime",
+    "exception_handling",
+    "error_handling",
+    "deprecated_api",
+    "iso8601_datetime",
+    "general_defect",
+    "language_quality",
+)
+_NO_CANDIDATE = "none"
 _GENERATED_PREFIX_BYTES = 8192
 
 _CHOICES = {
@@ -41,9 +179,19 @@ REVIEW_PHASES = {
     "entry_points",
     "data_access",
     "errors_logs",
-    "resource_lifetime",
+    "bounded_work",
     "ui_siblings",
 }
+# The bounded_work phase was named like the resource_lifetime checklist key.
+# Audits saved before the rename still carry the old phase name.
+_LEGACY_PHASES = {"resource_lifetime": "bounded_work"}
+
+
+def _phases(names) -> list[str]:
+    """Return phase names with any pre-rename name mapped to its current name."""
+    return [_LEGACY_PHASES.get(name, name) for name in names or []]
+
+
 _SOURCE_SUFFIXES = {
     ".java",
     ".kt",
@@ -101,16 +249,33 @@ _AUDIT_SKIP = SKIP_DIRS | {
     "generated-sources",
     "generated-test-sources",
     "generated-src",
+    "generated-resources",
+    "__snapshots__",
+    "out",
     ".next",
     ".nuxt",
     ".output",
     ".svelte-kit",
+    ".nx",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".docusaurus",
+    ".expo",
+    ".dart_tool",
+    "storybook-static",
+    "bower_components",
+    "jspm_packages",
+    "pods",
+    "deriveddata",
     ".idea",
     ".vscode",
 }
 _GENERATED_NAME = re.compile(
-    r"(?:\.generated\.[^.]+|\.g(?:\.i)?\.cs|\.designer\.cs|"
-    r"_pb2(?:_grpc)?\.py|\.pb\.go|_pb\.(?:js|ts))$",
+    r"(?:[._-]generated\.[^.]+|\.g(?:\.i)?\.cs|\.designer\.cs|"
+    r"\.assemblyinfo\.cs|\.assemblyattributes\.cs|"
+    r"_pb2(?:_grpc)?\.pyi?|\.pb\.(?:go|h|gw\.go)|_pb\.(?:js|ts)|"
+    r"\.(?:min|bundle|chunk)\.(?:js|mjs|cjs|css))$",
     re.IGNORECASE,
 )
 _HEADER_COMMENT = re.compile(
@@ -120,14 +285,35 @@ _HEADER_COMMENT = re.compile(
 )
 _GENERATED_HEADER = re.compile(
     r"^[ \t]*(?://|/\*+|\*|\#|<!--|--)[ \t]*(?:NOTE:[ \t]*)?"
-    r"(?:<auto-generated\b|@generated\b|code generated\b[^\n]*\bdo not edit\b|"
+    r"(?:<auto-generated\b|@generated\b|autogenerated\b|"
+    r"code generated\b[^\n]*\bdo not edit\b|"
+    r"do not (?:edit|modify)\b[^\n]*\bgenerated\b|"
     r"this (?:file|class|code) (?:was |is |has been )?"
-    r"(?:automatically |auto[- ]?)?generated\b|"
-    r"(?:auto[- ]|automatically )?generated by\b)",
+    r"(?:automatically |auto[- ]?|machine[- ]|tool[- ])?generated\b|"
+    r"(?:auto[- ]?|automatically |machine[- ])?generated (?:by|from|with|using)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+_GITATTRIBUTES = ".gitattributes"
+# Dockerfile, Dockerfile.prod, app.dockerfile, and Containerfile variants.
+_CONTAINER_FILE = re.compile(
+    r"(?:dockerfile|containerfile)(?:\.[\w.-]+)?|[\w.-]+\.(?:dockerfile|containerfile)",
+    re.IGNORECASE,
+)
+_LINGUIST_GENERATED = "linguist-generated"
+_ATTRIBUTE_FALSE = "false"
+_CI_FILES = {".gitlab-ci.yml", ".gitlab-ci.yaml"}
+_CI_EXCLUSION_VARIABLES = ("DS_EXCLUDED_PATHS", "SAST_EXCLUDED_PATHS")
+_CI_VARIABLES_KEY = "variables"
+_CI_VALUE_KEY = "value"
+_CI_PATTERN_SEPARATOR = ","
+_CI_VARIABLE_REFERENCE = "$"
+_LOG_CI_EXCLUSIONS_UNREADABLE = (
+    "Audit inventory could not read GitLab CI path exclusions from %s: %s"
+)
+_LOG_CI_PATTERN_INVALID = "Audit inventory skipped invalid pattern %r in %s from %s: %s"
 _LOCKFILES = {
     "package-lock.json",
+    "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "packages.lock.json",
@@ -198,6 +384,15 @@ def append_coverage_appendix(report: Path, coverage: dict) -> None:
         f"Reviewed files: {reviewed} of {total}.\n"
         f"Completed phases: {phases}.\n"
     )
+    for exclusion in coverage.get("ci_exclusions") or []:
+        appendix += (
+            f"Skipped by GitLab scanners only ({exclusion['variable']} in "
+            f"`{exclusion['path']}`), still reviewed here: "
+            f"{', '.join(exclusion['patterns'])} "
+            f"({exclusion.get('scanner_skipped_files', 0)} files).\n"
+        )
+    for phase, reason in sorted((coverage.get("not_applicable_phases") or {}).items()):
+        appendix += f"Phase {phase} not applicable: {reason}\n"
     with report.open("a", encoding="utf-8", newline="") as stream:
         stream.write(appendix)
 
@@ -228,6 +423,78 @@ def _generated_source(path: Path) -> bool:
             return True
         offset = comment.end()
     return False
+
+
+def generated_paths(root: Path, paths: list[str]) -> set[str]:
+    """Return the inventory paths now generated by name, header, or Git attributes."""
+    generated = {
+        relative
+        for relative in paths
+        if (root / relative).is_file() and _generated_source(root / relative)
+    }
+    attribute_files, _ = iter_files(root, excluded_dirs=_AUDIT_SKIP, unbounded=True)
+    return generated | _gitattributes_generated(root, paths, attribute_files)
+
+
+def _attribute_rules(root: Path, attributes: Path) -> list[tuple[str, str, bool]]:
+    """Return (base directory, pattern, generated) rules from one .gitattributes file."""
+    base = attributes.parent.relative_to(root).as_posix()
+    base = "" if base == "." else base
+    rules = []
+    with attributes.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            for attribute in fields[1:]:
+                name, _, value = attribute.partition("=")
+                if name.lstrip("-!") != _LINGUIST_GENERATED:
+                    continue
+                generated = not name.startswith(("-", "!")) and (
+                    value.lower() != _ATTRIBUTE_FALSE
+                )
+                rules.append((base, fields[0], generated))
+    return rules
+
+
+def _attribute_matches(base: str, pattern: str, relative: str) -> bool:
+    """Match one gitattributes pattern relative to its file's directory."""
+    if base:
+        if not relative.startswith(base + "/"):
+            return False
+        relative = relative[len(base) + 1 :]
+    if "/" not in pattern.strip("/"):
+        return fnmatchcase(relative.rsplit("/", 1)[-1], pattern)
+    pattern = pattern.lstrip("/")
+    if pattern.endswith("/**"):
+        return relative.startswith(pattern[:-2]) or fnmatchcase(relative, pattern)
+    return fnmatchcase(relative, pattern)
+
+
+def _gitattributes_generated(
+    root: Path, paths: list[str], files_found: list[Path]
+) -> set[str]:
+    """Return the paths a checkout marks linguist-generated in its .gitattributes files."""
+    rules = [
+        rule
+        for attributes in sorted(
+            (path for path in files_found if path.name == _GITATTRIBUTES),
+            key=lambda path: len(path.relative_to(root).parts),
+        )
+        for rule in _attribute_rules(root, attributes)
+    ]
+    if not rules:
+        return set()
+    generated = set()
+    for relative in paths:
+        marked = False
+        # Later and deeper rules override earlier ones, as in Git.
+        for base, pattern, value in rules:
+            if _attribute_matches(base, pattern, relative):
+                marked = value
+        if marked:
+            generated.add(relative)
+    return generated
 
 
 def _file_sha256(path: Path) -> str:
@@ -269,6 +536,135 @@ def _generated_output_paths(root: Path, exclusions: list[dict]) -> set[Path]:
     return outputs
 
 
+def _doublestar_regex(pattern: str) -> str:
+    """Translate a GitLab analyzer (doublestar) glob into a regular expression."""
+    out = []
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            out.append("(?:.*/)?")
+            index += 3
+            continue
+        if pattern.startswith("**", index):
+            out.append(".*")
+            index += 2
+            continue
+        char = pattern[index]
+        if char == "*":
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        elif char == "[" and (end := pattern.find("]", index + 1)) > index + 1:
+            body = pattern[index + 1 : end]
+            body = "^" + body[1:] if body.startswith(("!", "^")) else body
+            out.append(f"[{body.replace(chr(92), chr(92) * 2)}]")
+            index = end
+        elif char == "{" and (end := pattern.find("}", index + 1)) > index:
+            options = pattern[index + 1 : end].split(_CI_PATTERN_SEPARATOR)
+            out.append(
+                "(?:" + "|".join(_doublestar_regex(option) for option in options) + ")"
+            )
+            index = end
+        else:
+            out.append(re.escape(char))
+        index += 1
+    return "".join(out)
+
+
+def _ci_exclusion_values(data: object) -> list[tuple[str, str]]:
+    """Return (variable, value) pairs set globally or on any job in one CI file."""
+    if not isinstance(data, dict):
+        return []
+    scopes = [data.get(_CI_VARIABLES_KEY)] + [
+        job.get(_CI_VARIABLES_KEY)
+        for key, job in data.items()
+        if key != _CI_VARIABLES_KEY and isinstance(job, dict)
+    ]
+    found = []
+    for variables in scopes:
+        if not isinstance(variables, dict):
+            continue
+        for name in _CI_EXCLUSION_VARIABLES:
+            value = variables.get(name)
+            if isinstance(value, dict):
+                value = value.get(_CI_VALUE_KEY)
+            if isinstance(value, str) and value.strip():
+                found.append((name, value))
+    return found
+
+
+def _ci_pattern_compiles(ci_file: str, variable: str, pattern: str) -> bool:
+    """Return whether a CI glob is usable; an invalid one is skipped with a warning."""
+    try:
+        re.compile(_doublestar_regex(pattern))
+    except re.error as exc:
+        logger.warning(_LOG_CI_PATTERN_INVALID, pattern, variable, ci_file, exc)
+        return False
+    return True
+
+
+def _ci_exclusions(root: Path, files_found: list[Path]) -> list[dict]:
+    """Read DS_EXCLUDED_PATHS and SAST_EXCLUDED_PATHS from every GitLab CI file."""
+    exclusions = []
+    for ci_file in sorted(path for path in files_found if path.name in _CI_FILES):
+        relative = ci_file.relative_to(root).as_posix()
+        try:
+            with ci_file.open(encoding="utf-8") as stream:
+                data = YAML().load(stream)
+        except (OSError, UnicodeDecodeError, YAMLError) as exc:
+            logger.warning(_LOG_CI_EXCLUSIONS_UNREADABLE, relative, exc)
+            continue
+        base = ci_file.parent.relative_to(root).as_posix()
+        for variable, value in _ci_exclusion_values(data):
+            patterns = [
+                pattern.strip().removeprefix("./").strip("/")
+                for pattern in value.split(_CI_PATTERN_SEPARATOR)
+            ]
+            patterns = list(
+                dict.fromkeys(
+                    pattern
+                    for pattern in patterns
+                    if pattern
+                    and _CI_VARIABLE_REFERENCE not in pattern
+                    and _ci_pattern_compiles(relative, variable, pattern)
+                )
+            )
+            entry = {
+                "path": relative,
+                "base": "" if base == "." else base,
+                "variable": variable,
+                "patterns": patterns,
+            }
+            # The same value is often set globally and again on the scanner job.
+            if patterns and entry not in exclusions:
+                exclusions.append(entry)
+    return exclusions
+
+
+def _ci_excluded(paths: list[str], exclusions: list[dict]) -> dict[int, set[str]]:
+    """Return the paths each CI variable hides from GitLab scanners; parents match too."""
+    removed: dict[int, set[str]] = {}
+    for number, exclusion in enumerate(exclusions):
+        expressions = [
+            re.compile(_doublestar_regex(pattern)) for pattern in exclusion["patterns"]
+        ]
+        base = exclusion["base"]
+        for relative in paths:
+            if base and not relative.startswith(base + "/"):
+                continue
+            parts = (
+                relative[len(base) + 1 :].split("/") if base else relative.split("/")
+            )
+            candidates = ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
+            if any(
+                expression.fullmatch(candidate)
+                for expression in expressions
+                for candidate in candidates
+            ):
+                removed.setdefault(number, set()).add(relative)
+    return removed
+
+
 def audit_inventory(
     root: Path, *, generated_exclusions: list[dict] | None = None
 ) -> dict:
@@ -289,21 +685,159 @@ def audit_inventory(
             (".min.js", ".min.css", ".lock")
         ):
             continue
-        if path.suffix.lower() in _SOURCE_SUFFIXES or path.name.lower() in {
-            "dockerfile",
-            "agents.md",
-            ".cursorrules",
-            ".gitattributes",
-        }:
+        if (
+            path.suffix.lower() in _SOURCE_SUFFIXES
+            or path.name.lower()
+            in {
+                "agents.md",
+                ".cursorrules",
+                ".gitattributes",
+            }
+            or _CONTAINER_FILE.fullmatch(path.name)
+        ):
             if not _generated_source(path):
                 paths.append(relative.as_posix())
+    paths = sorted(set(paths) - _gitattributes_generated(root, paths, files))
+    # DS_/SAST_EXCLUDED_PATHS limit GitLab's scanner jobs only. Those paths stay
+    # in this audit, because no scanner covers them; they are reported as such.
+    ci_exclusions = _ci_exclusions(root, files)
+    skipped = _ci_excluded(paths, ci_exclusions)
+    for number, exclusion in enumerate(ci_exclusions):
+        exclusion["scanner_skipped_files"] = len(skipped.get(number, ()))
     return {
-        "files": sorted(paths),
+        "files": paths,
         "truncated": truncated,
         "reviews": {},
         "completed_phases": [],
         "generated_exclusions": exclusions,
+        "ci_exclusions": ci_exclusions,
     }
+
+
+def forced_high_risk(relative: str) -> str | None:
+    """Return why a path must be reviewed at high risk, or None; tests are exempt."""
+    if _TEST_PATH.search(relative) or _TEST_CLASS.search(relative):
+        return None
+    name = relative.rsplit("/", 1)[-1]
+    lowered = name.lower()
+    if _CONTAINER_FILE.fullmatch(name) or lowered in _CI_FILE_NAMES:
+        return name
+    if lowered.endswith(_SQL_SUFFIX):
+        return _SQL_SUFFIX
+    words = {word.lower() for word in _PATH_WORD.findall(relative)}
+    if _NGINX in words and lowered.endswith(_CONF_SUFFIX):
+        return _NGINX
+    matched = sorted(words & HIGH_RISK_WORDS)
+    return ", ".join(matched) if matched else None
+
+
+def _line_count(path: Path) -> int:
+    """Return the number of lines a reviewer could cite in a text file."""
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        return sum(1 for _ in stream)
+
+
+def _check_citations(
+    root: Path, name: str, own_lines: int, text: str, inventory: list[str]
+) -> int:
+    """Reject cited lines that do not exist; return how many citations were found."""
+    found = 0
+    for match in _LINE_CITATION.finditer(text):
+        found += 1
+        if not 1 <= int(match.group(1)) <= own_lines:
+            raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
+    for match in _FILE_CITATION.finditer(text):
+        cited, line = match.group(1).lstrip("./"), int(match.group(2))
+        # Skip host:port and other dotted names that are not source files.
+        if Path(cited).suffix.lower() not in _SOURCE_SUFFIXES and not (
+            _CONTAINER_FILE.fullmatch(cited.rsplit("/", 1)[-1])
+        ):
+            continue
+        found += 1
+        paths = [
+            candidate
+            for candidate in inventory
+            if candidate == cited or candidate.endswith("/" + cited)
+        ]
+        direct = resolve_inside(root, cited)
+        if not paths and direct is not None and direct.is_file():
+            paths = [cited]
+        if not any(1 <= line <= _line_count(root / candidate) for candidate in paths):
+            raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
+    return found
+
+
+def _validate_receipt(
+    root: Path, path: Path, review: dict, inventory: list[str]
+) -> None:
+    """Require a per-category checklist, rejected leads, risk, and known phases."""
+    name = review["path"]
+    checklist = review.get("checklist")
+    if not isinstance(checklist, dict):
+        raise ValueError(
+            _RAISE_RECEIPT_CHECKLIST.format(name, ", ".join(CHECKLIST_CATEGORIES))
+        )
+    invalid = [
+        category
+        for category in CHECKLIST_CATEGORIES
+        if not (
+            checklist.get(category) == _NO_CANDIDATE
+            or (isinstance(checklist.get(category), list) and checklist[category])
+        )
+    ]
+    if invalid:
+        raise ValueError(_RAISE_RECEIPT_CHECKLIST.format(name, ", ".join(invalid)))
+    line_count = _line_count(path)
+    for category in CHECKLIST_CATEGORIES:
+        if checklist[category] == _NO_CANDIDATE:
+            continue
+        for candidate in checklist[category]:
+            line = candidate.get("line") if isinstance(candidate, dict) else None
+            note = candidate.get("note") if isinstance(candidate, dict) else None
+            if (
+                not isinstance(line, int)
+                or isinstance(line, bool)
+                or not 1 <= line <= line_count
+                or not isinstance(note, str)
+                or not note.strip()
+            ):
+                raise ValueError(
+                    _RAISE_RECEIPT_CANDIDATE.format(name, category, line_count)
+                )
+    rejected = str(review.get("rejected_leads") or "").lower()
+    if not any(
+        category in rejected or category.replace("_", " ") in rejected
+        for category in CHECKLIST_CATEGORIES
+    ):
+        raise ValueError(_RAISE_RECEIPT_REJECTED_LEADS.format(name))
+    risk = review.get("risk")
+    if risk not in _RISK_LEVELS:
+        raise ValueError(_RAISE_RECEIPT_RISK.format(name))
+    reason = forced_high_risk(name)
+    if reason is not None and risk != _HIGH_RISK:
+        raise ValueError(_RAISE_FORCED_HIGH_RISK.format(name, reason))
+    citations = _check_citations(
+        root, name, line_count, str(review.get("rejected_leads") or ""), inventory
+    )
+    if risk == _HIGH_RISK:
+        unexplained = [
+            category
+            for category in DEEP_REVIEW_CATEGORIES
+            if checklist[category] == _NO_CANDIDATE
+            and category not in rejected
+            and category.replace("_", " ") not in rejected
+        ]
+        if unexplained:
+            raise ValueError(
+                _RAISE_HIGH_RISK_UNEXPLAINED.format(name, ", ".join(unexplained))
+            )
+        if not citations and any(
+            checklist[category] == _NO_CANDIDATE for category in DEEP_REVIEW_CATEGORIES
+        ):
+            raise ValueError(_RAISE_UNCITED_GUARD.format(name))
+    unknown = set(_phases(review.get("phases"))) - REVIEW_PHASES
+    if unknown:
+        raise ValueError(_RAISE_RECEIPT_PHASES.format(name, ", ".join(sorted(unknown))))
 
 
 def record_audit_coverage(
@@ -313,9 +847,22 @@ def record_audit_coverage(
     phases: list[str],
     *,
     generated_exclusions: list[dict] | None = None,
+    not_applicable_phases: dict[str, str] | None = None,
 ) -> dict:
     """Validate host attestations against actual files and their current content."""
-    if not set(phases) <= REVIEW_PHASES:
+    phases = _phases(phases)
+    not_applicable = {
+        _LEGACY_PHASES.get(phase, phase): reason
+        for phase, reason in {
+            **(coverage.get("not_applicable_phases") or {}),
+            **{
+                phase: reason.strip()
+                for phase, reason in (not_applicable_phases or {}).items()
+                if reason.strip()
+            },
+        }.items()
+    }
+    if not set(phases) | set(not_applicable) <= REVIEW_PHASES:
         raise ValueError(_RAISE_UNKNOWN_AUDIT_REVIEW_PHASE)
     exclusions = {
         item["path"]: item for item in coverage.get("generated_exclusions", [])
@@ -327,6 +874,8 @@ def record_audit_coverage(
         "files": current["files"],
         "truncated": current["truncated"],
         "generated_exclusions": current["generated_exclusions"],
+        "ci_exclusions": current["ci_exclusions"],
+        "not_applicable_phases": not_applicable,
         "reviews": {
             key: value
             for key, value in coverage["reviews"].items()
@@ -353,11 +902,36 @@ def record_audit_coverage(
                     review["path"]
                 )
             )
-        updated["reviews"][review["path"]] = {**review, "sha256": digest}
+        _validate_receipt(root, path, review, updated["files"])
+        updated["reviews"][review["path"]] = {
+            **review,
+            "phases": _phases(review.get("phases")),
+            "sha256": digest,
+        }
+    # A phase is complete only with file evidence or an explicit reason it does not apply.
+    recorded = {
+        phase
+        for review in updated["reviews"].values()
+        for phase in _phases(review.get("phases"))
+    }
+    for phase in phases:
+        if phase not in recorded and phase not in not_applicable:
+            raise ValueError(_RAISE_PHASE_WITHOUT_EVIDENCE.format(phase))
     updated["completed_phases"] = sorted(
-        set(coverage["completed_phases"]) | set(phases)
+        set(_phases(coverage["completed_phases"])) | set(phases) | set(not_applicable)
     )
     return updated
+
+
+def audit_candidate_notes(coverage: dict) -> list[dict]:
+    """Return every receipt's candidate lines so the report is built from durable notes."""
+    return [
+        {"path": path, "category": category, **candidate}
+        for path, review in sorted((coverage.get("reviews") or {}).items())
+        for category in CHECKLIST_CATEGORIES
+        if isinstance((review.get("checklist") or {}).get(category), list)
+        for candidate in review["checklist"][category]
+    ]
 
 
 def audit_coverage_gaps(root: Path, coverage: dict) -> dict:
@@ -375,7 +949,9 @@ def audit_coverage_gaps(root: Path, coverage: dict) -> dict:
         "remaining_files": missing,
         "total_files": len(current["files"]),
         "reviewed_files": len(current["files"]) - len(missing),
-        "remaining_phases": sorted(REVIEW_PHASES - set(coverage["completed_phases"]))
+        "remaining_phases": sorted(
+            REVIEW_PHASES - set(_phases(coverage["completed_phases"]))
+        )
         if current["files"]
         else [],
         "truncated": current["truncated"] or coverage["truncated"],
@@ -429,6 +1005,19 @@ def audit_format_issues(text: str) -> list[str]:
 
 
 _AUDIT_PROMPT_TEXT: str | None = None
+_AUDIT_FIX_RULES_TEXT: str | None = None
+
+
+def audit_fix_rules() -> str:
+    """Return the fix-phase rules, sent only once a human has selected audit items."""
+    global _AUDIT_FIX_RULES_TEXT
+    if _AUDIT_FIX_RULES_TEXT is None:
+        _AUDIT_FIX_RULES_TEXT = (
+            files("gitlab_security_mcp")
+            .joinpath("software_audit_fix_rules.md")
+            .read_text(encoding="utf-8")
+        )
+    return _AUDIT_FIX_RULES_TEXT
 
 
 def audit_prompt() -> str:

@@ -16,9 +16,12 @@ from mcp.types import ClientCapabilities
 from gitlab_security_mcp import server, workflow
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.software_audit import (
+    CHECKLIST_CATEGORIES,
     REQUIRED_REPORT_SECTIONS,
     REVIEW_PHASES,
+    append_coverage_appendix,
     audit_coverage_gaps,
+    audit_fix_rules,
     audit_format_issues,
     audit_inventory,
     audit_items,
@@ -28,6 +31,26 @@ from gitlab_security_mcp.software_audit import (
     render_audit_prompt,
 )
 from gitlab_security_mcp.util import checkout_file_id
+
+_NOT_APPLICABLE = {
+    phase: "The fixture checkout has no file for this phase."
+    for phase in sorted(REVIEW_PHASES)
+}
+
+
+def _receipt(
+    path, assessment="Read the file and traced its callers.", phases=(), **extra
+):
+    """Return a structured per-file receipt: every checklist category, leads, phases."""
+    return {
+        "path": path,
+        "assessment": assessment,
+        "checklist": {category: "none" for category in CHECKLIST_CATEGORIES},
+        "rejected_leads": "security: no external input reaches a sink in this file.",
+        "risk": "standard",
+        "phases": list(phases),
+        **extra,
+    }
 
 
 def _compliant_report(selectable: str) -> str:
@@ -300,11 +323,11 @@ def test_native_audit_fix_checklist_hands_back_checked_items_without_reopening(
             progress={
                 "message": "Read the implemented app path.",
                 "files": [
-                    {
-                        "path": "app.java",
-                        "sha256": hashlib.sha256(b"class App {}").hexdigest(),
-                        "assessment": "Read the application entry.",
-                    }
+                    _receipt(
+                        "app.java",
+                        "Read the application entry.",
+                        sha256=hashlib.sha256(b"class App {}").hexdigest(),
+                    )
                 ],
             },
         )
@@ -324,11 +347,12 @@ def test_native_audit_fix_checklist_hands_back_checked_items_without_reopening(
             progress={
                 "message": "Finished the remaining implementation and five phases.",
                 "files": [
-                    {
-                        "path": "other.java",
-                        "sha256": hashlib.sha256(b"class Other {}").hexdigest(),
-                        "assessment": "Read the remaining implementation.",
-                    }
+                    _receipt(
+                        "other.java",
+                        "Read the remaining implementation.",
+                        phases=REVIEW_PHASES,
+                        sha256=hashlib.sha256(b"class Other {}").hexdigest(),
+                    )
                 ],
                 "completed_phases": list(REVIEW_PHASES),
             },
@@ -417,7 +441,7 @@ def test_ordered_audit_consent_report_checkboxes_and_recorded_fix_report(
             str(engine.repo_root),
             progress={
                 "message": "All five review phases completed.",
-                "completed_phases": list(REVIEW_PHASES),
+                "not_applicable_phases": _NOT_APPLICABLE,
             },
         )
         selected = await server.choose_software_audit_action(
@@ -570,6 +594,7 @@ def test_render_audit_prompt_fills_the_date_and_revision():
 
     # Act
     text = render_audit_prompt(moment, "security-fixes-2026-11-18 abc123")
+    rules = " ".join(audit_fix_rules().split())
 
     # Assert
     assert "{{CURRENT_DATE}}" not in text
@@ -578,22 +603,83 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "abc123" in text
     assert "Do **not** apply the fix" in text
     assert "Fixing human-selected items" in text
-    assert "show the human one unchecked box per false positive" in text
-    assert "what defect the change corrects and why" in text
+    # Fix-phase rules are sent with the selection, not carried through the review.
+    assert "## Fixing human-selected items" not in text
+    assert "## Usage notes" in text and "Paste this prompt" not in text
+    assert "show the human one unchecked box per false positive" in rules
+    assert "what defect the change corrects and why" in rules
+    assert "Do not call `submit_false_positive_approvals` from this audit job" in rules
+    assert "the check is a command that exercises the changed line" in rules
+    assert "complete_security_run(code_results=" in rules
     assert "## Language contracts" in text
     assert "Do not ask for that Yes/No consent again" in text
-    assert "Do not call `submit_false_positive_approvals` from this audit job" in text
     assert "## File and line links" in text
     assert "#L12" in text
     assert "## Evidence required before a finding" in text
-    assert "## Review order" in text
+    assert "## Review phases" in text
     assert "### 8. Unfinished work" in text
     assert "## Build dependencies and official documentation" in text
-    assert text.index("## Build dependencies") < text.index("## Review order")
+    assert text.index("## Build dependencies") < text.index("## Review phases")
     flat = " ".join(text.split())
-    assert "Never compact, paraphrase, shorten, or drop this prompt's own" in flat
+    # Every receipt key the server requires is defined by a checklist item.
+    for key in CHECKLIST_CATEGORIES:
+        assert f"(`{key}`" in text or f"part of `{key}`" in text
+    assert "| ID | Severity | Issue Type |" in text
+    assert "use `Conditional` as the severity in section 7" in flat
+    assert "The server serves batches folder by folder, not in phase order." in flat
+    assert "The server rejects text that names no receipt key." in flat
+    assert "including the test or template showing intended behavior" not in flat
+    assert (
+        "Never compact, paraphrase, or drop this prompt's evidence requirements" in flat
+    )
+    assert "A passing test does not disprove a defect, in any category." in flat
+    assert "limit GitLab's scanner jobs only" in flat
+    assert "Open any caller, template, test, or configuration outside the batch" in flat
+    assert "Reread any section of this prompt" in flat
+    assert "Do not read publisher documentation up front" in flat
+    assert "`rejected_leads`" in text and "`candidate_notes`" in text
+    assert "Do not review those CI-excluded" not in flat
+    assert "review from it instead of opening" not in flat
     assert "include_audit_details=True" in text
     assert "### 9. Investigated and rejected" in text
+    # No stale, colliding, repeated, duplicated, or irrelevant rules.
+    assert "in review order" not in flat
+    assert set(REVIEW_PHASES).isdisjoint(CHECKLIST_CATEGORIES)
+    assert flat.count("Review every") == 1
+    assert "Audit categories to cover" not in text
+    assert "Python 3.11" not in text
+    assert "## Risk triage" in text and "## Examples" in text
+    assert text.index("## Risk triage") < text.index("## Per-file review checklist")
+    assert "When unsure, choose `high`." in flat
+    assert "an epoch field that the API schema or message contract defines" in flat
+    assert "`Dockerfile.*`, `*.dockerfile`, `Containerfile`" in text
+    # Examples follow the report's own table and link rules.
+    assert "](...#L" not in text
+    assert "| R03 | Medium | ISO 8601 date-time |" in text
+    assert "| S02 | Conditional | Security |" in text
+    assert "If the code proves no caller exists, the lead belongs in section 9" in flat
+    assert "The server also forces `high`" in flat
+
+
+def test_pre_rename_phase_name_is_still_accepted(tmp_path):
+    """Audits saved before bounded_work was renamed keep their recorded phase."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    coverage = {**audit_inventory(tmp_path), "completed_phases": ["resource_lifetime"]}
+
+    # Act
+    updated = record_audit_coverage(
+        tmp_path,
+        coverage,
+        [_receipt("app.py", phases=["resource_lifetime"])],
+        ["resource_lifetime"],
+    )
+    gaps = audit_coverage_gaps(tmp_path, updated)
+
+    # Assert
+    assert updated["completed_phases"] == ["bounded_work"]
+    assert updated["reviews"]["app.py"]["phases"] == ["bounded_work"]
+    assert "bounded_work" not in gaps["remaining_phases"]
 
 
 def test_audit_start_prints_the_exact_prompt_to_the_console(tmp_path, monkeypatch):
@@ -694,7 +780,7 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
             "remaining_phases": [
                 "data_access",
                 "errors_logs",
-                "resource_lifetime",
+                "bounded_work",
                 "ui_siblings",
             ],
             "truncated": False,
@@ -714,16 +800,16 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
     assert "audit_prompt" not in resumed
     assert "coverage" not in resumed
     assert resumed["continue_review"] is True
-    assert resumed["next_files"] == remaining[:20]
-    assert "Read only the paths in next_files" in resumed["next_action"]
-    assert "Do not reread audit_prompt, the output_path draft" in resumed["next_action"]
+    assert resumed["next_files"] == remaining[: server._AUDIT_BATCH_MAX_FILES]
+    assert "Review the related files in next_files" in resumed["next_action"]
+    assert "Do not request audit_prompt again" in resumed["next_action"]
     assert "write output_path once" in resumed["next_action"]
     assert resumed["remaining_file_count"] == len(remaining)
     assert set(resumed["remaining_phases"]) == REVIEW_PHASES - {"entry_points"}
     assert resumed["context_recovery_tool"] == "get_run_status"
     if status == "AUDIT_INCOMPLETE":
         gaps = resumed["coverage_gaps"]
-        assert gaps["remaining_files"] == remaining[:20]
+        assert gaps["remaining_files"] == remaining[: server._AUDIT_BATCH_MAX_FILES]
         assert gaps["remaining_file_count"] == len(remaining)
         assert gaps["remaining_files_truncated"] is True
     assert recovered["software_audit"] == engine.state.software_audit == original
@@ -734,8 +820,288 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
     assert "include_audit_details=True" in compact["full_details"]
     assert len(json.dumps(default_status)) < 5000
     size = len(json.dumps(resumed, separators=(",", ":")))
-    assert size < 5000
+    batch_size = len(json.dumps(resumed["next_files"], separators=(",", ":")))
+    assert size < 5000 + 2 * batch_size
     assert size < len(json.dumps(original, separators=(",", ":"))) * 0.1
+
+
+def test_audit_batches_are_sized_by_source_bytes(tmp_path, monkeypatch):
+    """Small files share a large batch; a big file is returned alone."""
+    # Arrange
+    monkeypatch.setattr(server, "_AUDIT_BATCH_MAX_BYTES", 1000)
+    monkeypatch.setattr(server, "_AUDIT_BATCH_MAX_FILES", 5)
+    for name, size in [("a.py", 100), ("b.py", 100), ("big.py", 5000), ("c.py", 1)]:
+        (tmp_path / name).write_text("x" * size, encoding="utf-8")
+    small = [f"s{index}.py" for index in range(7)]
+    for name in small:
+        (tmp_path / name).write_text("x", encoding="utf-8")
+
+    # Act
+    first = server._audit_batch(tmp_path, ["a.py", "b.py", "big.py", "c.py"])
+    alone = server._audit_batch(tmp_path, ["big.py", "c.py"])
+    capped = server._audit_batch(tmp_path, small)
+
+    # Assert
+    assert first == ["a.py", "b.py"]
+    assert alone == ["big.py"]
+    assert capped == small[:5]
+
+
+def test_audit_batches_keep_related_files_together(tmp_path):
+    """A batch stays in one folder; a small folder may join the next in its module."""
+    # Arrange
+    paths = [
+        "api/a/One.java",
+        "api/a/Two.java",
+        "api/b/Three.java",
+        "web/Four.ts",
+        *[f"svc/x/F{index}.java" for index in range(5)],
+        "svc/y/G.java",
+    ]
+    for name in paths:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x", encoding="utf-8")
+
+    # Act
+    small_folders = server._audit_batch(tmp_path, paths)
+    full_folder = server._audit_batch(tmp_path, paths[4:])
+
+    # Assert
+    assert small_folders == ["api/a/One.java", "api/a/Two.java", "api/b/Three.java"]
+    assert full_folder == paths[4:9]
+
+
+def test_audit_batch_sources_are_numbered_and_skip_unreadable_files(tmp_path):
+    """The host reviews numbered text; a non-UTF-8 file is left for the host to open."""
+    # Arrange
+    (tmp_path / "a.py").write_text("first\nsecond\n", encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00")
+
+    # Act
+    handoff = server._audit_batch_handoff(
+        tmp_path, ["a.py", "bin.dat", "gone.py"], preflight_done=True
+    )
+
+    # Assert
+    assert handoff["next_files"] == ["a.py", "bin.dat", "gone.py"]
+    assert handoff["next_sources"] == {"a.py": "1|first\n2|second"}
+
+
+def test_audit_batch_source_waits_for_preflight_and_skips_generated_files(tmp_path):
+    """No source is sent before the preflight, and generated files are never sent."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "client.py").write_text(
+        "# Code generated by openapi. DO NOT EDIT.\nx = 2\n", encoding="utf-8"
+    )
+
+    # Act
+    before = server._audit_batch_handoff(
+        tmp_path, ["app.py", "client.py"], preflight_done=False
+    )
+    after = server._audit_batch_handoff(
+        tmp_path, ["app.py", "client.py"], preflight_done=True
+    )
+
+    # Assert
+    assert "next_sources" not in before
+    assert "generation_preflight_done=true" in before["generation_preflight"]
+    assert after["next_files"] == ["app.py"]
+    assert after["next_sources"] == {"app.py": "1|x = 1"}
+
+
+@pytest.mark.parametrize(
+    ("relative", "text"),
+    [
+        ("src/Api.AssemblyInfo.cs", "class A {}"),
+        ("src/client_generated.ts", "export {}"),
+        ("src/app.bundle.js", "x()"),
+        ("src/out/app.js", "x()"),
+        ("src/thrift.java", "// Autogenerated by Thrift Compiler\nclass T {}"),
+        ("src/Parser.java", "// Generated from Expr.g4 by ANTLR 4.13\nclass P {}"),
+        ("src/model.ts", "/* DO NOT EDIT: generated by tooling */\nexport {}"),
+        ("src/schema.py", "# This file is machine-generated\nx = 1"),
+    ],
+)
+def test_audit_inventory_excludes_more_generated_sources(tmp_path, relative, text):
+    """Common generator names, folders, and headers never reach the audit prompt."""
+    # Arrange
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    (tmp_path / "src" / "Handwritten.java").write_text("class H {}", encoding="utf-8")
+
+    # Act
+    inventory = audit_inventory(tmp_path)
+
+    # Assert
+    assert inventory["files"] == ["src/Handwritten.java"]
+
+
+def test_audit_inventory_excludes_linguist_generated_attributes(tmp_path):
+    """Paths .gitattributes marks linguist-generated are excluded; unset rules keep them."""
+    # Arrange
+    (tmp_path / ".gitattributes").write_text(
+        "api/** linguist-generated=true\n*.gen.ts linguist-generated\n",
+        encoding="utf-8",
+    )
+    api = tmp_path / "api"
+    api.mkdir()
+    (api / "Client.java").write_text("class C {}", encoding="utf-8")
+    (api / "Keep.java").write_text("class K {}", encoding="utf-8")
+    (api / ".gitattributes").write_text(
+        "Keep.java -linguist-generated\n", encoding="utf-8"
+    )
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "types.gen.ts").write_text("export {}", encoding="utf-8")
+    (tmp_path / "web" / "app.ts").write_text("export {}", encoding="utf-8")
+
+    # Act
+    inventory = audit_inventory(tmp_path)
+
+    # Assert
+    # Git's api/** rule also covers api/.gitattributes.
+    assert inventory["files"] == [
+        ".gitattributes",
+        "api/Keep.java",
+        "web/app.ts",
+    ]
+
+
+def test_gitlab_ci_scanner_exclusions_stay_in_the_audit(tmp_path, caplog):
+    """DS_EXCLUDED_PATHS and SAST_EXCLUDED_PATHS are reported but never hide files."""
+    # Arrange
+    (tmp_path / ".gitlab-ci.yml").write_text(
+        "include:\n  - template: Jobs/SAST.gitlab-ci.yml\n"
+        "variables:\n"
+        '  SAST_EXCLUDED_PATHS: "docs, **/*.spec.ts, scripts/tool.py, $EXTRA"\n'
+        "dependency_scanning:\n"
+        "  variables:\n"
+        "    DS_EXCLUDED_PATHS:\n"
+        "      value: e2e/**\n"
+        "      description: Skip end-to-end suites\n"
+        "sast:\n"
+        "  variables:\n"
+        '    SAST_EXCLUDED_PATHS: "docs, **/*.spec.ts, scripts/tool.py, docs"\n'
+        "build:\n  script: [!reference [.setup, script]]\n",
+        encoding="utf-8",
+    )
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / ".gitlab-ci.yml").write_text(
+        "variables:\n  SAST_EXCLUDED_PATHS: fixtures\n", encoding="utf-8"
+    )
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / ".gitlab-ci.yml").write_text("variables: [\n", encoding="utf-8")
+    for relative in [
+        "docs/guide/setup.py",
+        "web/app.spec.ts",
+        "web/app.ts",
+        "scripts/tool.py",
+        "scripts/keep.py",
+        "e2e/login/flow.ts",
+        "service/fixtures/data.json",
+        "service/main.py",
+        "fixtures/root.json",
+    ]:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+
+    # Act
+    inventory = audit_inventory(tmp_path)
+
+    # Assert
+    # Scanner-only variables never remove handwritten files from the audit.
+    assert inventory["files"] == [
+        ".gitlab-ci.yml",
+        "broken/.gitlab-ci.yml",
+        "docs/guide/setup.py",
+        "e2e/login/flow.ts",
+        "fixtures/root.json",
+        "scripts/keep.py",
+        "scripts/tool.py",
+        "service/.gitlab-ci.yml",
+        "service/fixtures/data.json",
+        "service/main.py",
+        "web/app.spec.ts",
+        "web/app.ts",
+    ]
+    assert [
+        (
+            item["path"],
+            item["variable"],
+            item["patterns"],
+            item["scanner_skipped_files"],
+        )
+        for item in inventory["ci_exclusions"]
+    ] == [
+        (
+            ".gitlab-ci.yml",
+            "SAST_EXCLUDED_PATHS",
+            ["docs", "**/*.spec.ts", "scripts/tool.py"],
+            3,
+        ),
+        (".gitlab-ci.yml", "DS_EXCLUDED_PATHS", ["e2e/**"], 1),
+        ("service/.gitlab-ci.yml", "SAST_EXCLUDED_PATHS", ["fixtures"], 1),
+    ]
+    assert "broken/.gitlab-ci.yml" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "ci_text",
+    [
+        "",
+        "# comments only\n",
+        "- top\n- level\n",
+        "variables:\n",
+        "variables: [a, b]\n",
+        "variables:\n  SAST_EXCLUDED_PATHS:\n  DS_EXCLUDED_PATHS: ~\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: ''\n  DS_EXCLUDED_PATHS: '   '\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: ' , ,, '\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: 5\n  DS_EXCLUDED_PATHS: true\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: [a, b]\n",
+        "variables:\n  SAST_EXCLUDED_PATHS:\n    value:\n",
+        "variables:\n  DS_EXCLUDED_PATHS:\n    description: no value\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: !reference [.base, variables, P]\n",
+        "sast:\n",
+        "sast:\n  variables:\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: a\n  SAST_EXCLUDED_PATHS: b\n",
+        "variables:\n  SAST_EXCLUDED_PATHS: '/, $EXTRA, src/[z-a]*'\n",
+    ],
+)
+def test_missing_null_or_empty_ci_exclusions_change_nothing(tmp_path, ci_text):
+    """Absent, null, empty, non-text, or invalid CI exclusion values never fail the inventory."""
+    # Arrange
+    (tmp_path / ".gitlab-ci.yml").write_text(ci_text, encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Act
+    inventory = audit_inventory(tmp_path)
+
+    # Assert
+    assert inventory["files"] == [".gitlab-ci.yml", "app.py"]
+    assert inventory["ci_exclusions"] == []
+
+
+def test_audit_consent_withholds_source_until_the_generation_preflight(
+    tmp_path, monkeypatch
+):
+    """The consent response lists the first batch but sends no source yet."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    (engine.repo_root / "app.java").write_text("class App {}", encoding="utf-8")
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+
+    # Act
+    result = server._software_audit_result(engine, "generate_report")
+
+    # Assert
+    assert result["next_files"] == ["app.java"]
+    assert "next_sources" not in result
+    assert "generation_preflight" in result
+    assert "generation_preflight" not in engine.state.software_audit
 
 
 @pytest.mark.parametrize("status", ["FIX_FROM_AUDIT_REPORT", "ERROR", "DONE"])
@@ -752,6 +1118,8 @@ def test_repeated_audit_polls_do_not_resend_saved_receipts(
         "output_path": str(tmp_path / "audit.md"),
         "report_complete": True,
         "audit_prompt": render_audit_prompt(datetime.now(UTC), "abc123"),
+        # The one-time fix rules were already sent with the selection.
+        "fix_rules_delivered": True,
         "selected_items": [
             {"id": "R01", "severity": "High", "location": "a:1", "problem": "x"}
         ],
@@ -781,10 +1149,42 @@ def test_repeated_audit_polls_do_not_resend_saved_receipts(
     for poll in polls:
         assert poll["status"] == status
         assert "coverage" not in poll and "audit_prompt" not in poll
+        assert "fix_rules" not in poll
         assert poll["coverage_summary"]["reviewed_files"] == 495
         assert poll["selected_items"] == saved["selected_items"]
         assert len(json.dumps(poll)) < 3000
     assert engine.state.software_audit == saved
+
+
+def test_fix_rules_are_sent_once_with_the_selected_items(tmp_path, monkeypatch):
+    """The review prompt omits fix rules; the first selection response carries them."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    engine.record_software_audit(
+        {
+            "status": "FIX_FROM_AUDIT_REPORT",
+            "choice": "fix_from_report",
+            "selected_items": [
+                {"id": "R01", "severity": "Low", "location": "a:1", "problem": "x"}
+            ],
+        }
+    )
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+
+    # Act
+    first, second = (
+        asyncio.run(
+            server.choose_software_audit_action(_context(), str(engine.repo_root))
+        )
+        for _ in range(2)
+    )
+
+    # Assert
+    assert first["fix_rules"] == audit_fix_rules()
+    assert "fix_rules" not in second
+    assert "fix_rules_delivered" not in second
+    assert engine.state.software_audit["fix_rules_delivered"] is True
 
 
 def test_first_audit_response_keeps_the_prompt_and_later_reads_omit_it(
@@ -940,12 +1340,13 @@ def test_first_progress_receipt_delivers_the_prompt_once(tmp_path, monkeypatch):
             str(engine.repo_root),
             progress={
                 "message": "Read the application entry.",
+                "generation_preflight_done": True,
                 "files": [
-                    {
-                        "path": "app.java",
-                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                        "assessment": "Read the application entry.",
-                    }
+                    _receipt(
+                        "app.java",
+                        "Read the application entry.",
+                        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                    )
                 ],
             },
         )
@@ -961,9 +1362,11 @@ def test_first_progress_receipt_delivers_the_prompt_once(tmp_path, monkeypatch):
     assert first["audit_prompt"] == prompt
     assert "app.java" in first["coverage"]["files"]
     assert first["next_files"] == ["other.java"]
+    assert first["next_sources"] == {"other.java": "1|class Other {}"}
+    assert "next_sources" not in engine.state.software_audit
     assert "included in this response" in first["next_action"]
     assert "audit_prompt" not in second and "coverage" not in second
-    assert "Do not reread audit_prompt" in second["next_action"]
+    assert "Do not request audit_prompt again" in second["next_action"]
     assert engine.state.software_audit["prompt_delivered"] is True
 
 
@@ -998,11 +1401,11 @@ def test_failed_progress_delivery_save_can_be_retried(tmp_path, monkeypatch):
                 progress={
                     "message": "Read the application entry.",
                     "files": [
-                        {
-                            "path": "app.java",
-                            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                            "assessment": "Read the application entry.",
-                        }
+                        _receipt(
+                            "app.java",
+                            "Read the application entry.",
+                            sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                        )
                     ],
                 },
             )
@@ -1033,7 +1436,7 @@ def test_audit_receipt_hash_is_computed_by_the_server(tmp_path):
     updated = record_audit_coverage(
         root,
         coverage,
-        [{"path": "app.java", "assessment": "Read the application entry."}],
+        [_receipt("app.java", "Read the application entry.")],
         [],
     )
 
@@ -1042,6 +1445,263 @@ def test_audit_receipt_hash_is_computed_by_the_server(tmp_path):
         updated["reviews"]["app.java"]["sha256"]
         == hashlib.sha256(source.read_bytes()).hexdigest()
     )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"checklist": None}, "every checklist category"),
+        ({"checklist": {"security": "none"}}, "performance"),
+        ({"checklist_extra": {"performance": []}}, "performance"),
+        (
+            {"checklist_extra": {"locking": [{"line": 3, "note": "held across I/O"}]}},
+            "line from 1 to 2",
+        ),
+        (
+            {"checklist_extra": {"locking": [{"line": 1, "note": " "}]}},
+            "invalid locking candidate",
+        ),
+        ({"rejected_leads": "Looked fine."}, "rejected_leads"),
+        ({"risk": None}, 'needs risk "high" or "standard"'),
+        (
+            {"risk": "high"},
+            'gives "none" for concurrency, resource_lifetime, exception_handling, error_handling',
+        ),
+        ({"phases": ["guesswork"]}, "unknown review phase"),
+    ],
+)
+def test_summary_only_or_malformed_receipts_are_rejected(tmp_path, change, message):
+    """A one-line assessment is not a review; every category needs a verdict."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipt = _receipt("app.py")
+    if "checklist_extra" in change:
+        receipt["checklist"].update(change.pop("checklist_extra"))
+    receipt.update(change)
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert message in str(raised.value)
+
+
+def test_high_risk_receipt_accepts_explained_none_or_candidates(tmp_path):
+    """A deep-review "none" on a high-risk file passes once its guard is named."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipt = _receipt(
+        "app.py",
+        risk="high",
+        rejected_leads=(
+            "security: input is validated at line 1. concurrency: no shared state. "
+            "exception_handling: the only call cannot raise. error_handling: no I/O."
+        ),
+    )
+    receipt["checklist"]["resource_lifetime"] = [
+        {"line": 2, "note": "file opened without a with block."}
+    ]
+
+    # Act
+    updated = record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert updated["reviews"]["app.py"]["risk"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("src/api/UserController.java", "controller"),
+        ("src/auth/login.service.ts", "auth, login"),
+        ("db/schema.sql", ".sql"),
+        ("deploy/Dockerfile.prod", "Dockerfile.prod"),
+        ("frontend/.docker/nginx.conf", "nginx"),
+        ("src/report/Formatter.java", None),
+        ("src/api/UserControllerTest.java", None),
+        ("src/core/mocks/mock_queries.json", None),
+        ("src/latest.ts", None),
+    ],
+)
+def test_high_risk_paths_are_forced_and_tests_are_exempt(path, reason):
+    """Trust-boundary, data, and deployment paths cannot be marked standard."""
+    # Arrange
+    from gitlab_security_mcp.software_audit import forced_high_risk
+
+    # Act
+    result = forced_high_risk(path)
+
+    # Assert
+    assert result == reason
+
+
+@pytest.mark.parametrize(
+    ("risk", "leads", "message"),
+    [
+        ("standard", "security: no input.", 'must use risk "high"'),
+        (
+            "high",
+            "security, concurrency, resource_lifetime, exception_handling, "
+            "error_handling: nothing here.",
+            "without citing the guard",
+        ),
+        (
+            "high",
+            "security, concurrency, resource_lifetime, exception_handling, "
+            "error_handling: guarded at line 9.",
+            "cites line 9",
+        ),
+        (
+            "high",
+            "security, concurrency, resource_lifetime, exception_handling, "
+            "error_handling: guarded by Missing.java:3.",
+            "cites Missing.java:3",
+        ),
+    ],
+)
+def test_high_risk_receipts_need_real_guard_citations(tmp_path, risk, leads, message):
+    """A deep-review none must cite a guard line that exists in the checkout."""
+    # Arrange
+    (tmp_path / "AuthService.java").write_text("class A {\n}\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipt = _receipt("AuthService.java", risk=risk, rejected_leads=leads)
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert message in str(raised.value)
+
+
+def test_guard_citations_in_other_files_and_host_ports_are_accepted(tmp_path):
+    """A cited guard in another file passes; a host:port is not a file citation."""
+    # Arrange
+    (tmp_path / "AuthService.java").write_text("class A {\n}\n", encoding="utf-8")
+    (tmp_path / "log").mkdir()
+    (tmp_path / "log" / "Sanitizer.java").write_text("a\nb\nc\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipt = _receipt(
+        "AuthService.java",
+        risk="high",
+        rejected_leads=(
+            "security, concurrency, resource_lifetime, exception_handling, "
+            "error_handling: redacted by Sanitizer.java:3 before api.example.com:443."
+        ),
+    )
+
+    # Act
+    updated = record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert updated["reviews"]["AuthService.java"]["risk"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [
+        ("Dockerfile", True),
+        ("Dockerfile.prod", True),
+        ("api.dockerfile", True),
+        ("Containerfile", True),
+        ("dockerfile-notes.txt", False),
+    ],
+)
+def test_container_file_variants_are_inventoried(tmp_path, name, kept):
+    """Dockerfile variants are reviewed, not just a file named exactly Dockerfile."""
+    # Arrange
+    (tmp_path / name).write_text("FROM alpine:3\n", encoding="utf-8")
+
+    # Act
+    inventory = audit_inventory(tmp_path)
+
+    # Assert
+    assert (name in inventory["files"]) is kept
+
+
+def test_phase_needs_a_recording_receipt_or_a_reason(tmp_path):
+    """Phases are accepted from per-file evidence, never as a bare list of names."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+
+    # Act
+    with pytest.raises(ValueError, match="data_access cannot be completed"):
+        record_audit_coverage(tmp_path, coverage, [_receipt("app.py")], ["data_access"])
+    updated = record_audit_coverage(
+        tmp_path,
+        coverage,
+        [_receipt("app.py", phases=["entry_points"])],
+        ["entry_points"],
+        not_applicable_phases={"ui_siblings": "No UI in this checkout."},
+    )
+
+    # Assert
+    assert updated["completed_phases"] == ["entry_points", "ui_siblings"]
+    assert updated["not_applicable_phases"] == {
+        "ui_siblings": "No UI in this checkout."
+    }
+
+
+def test_last_handoff_returns_every_candidate_line(tmp_path):
+    """The report is built from server-held notes, not from compacted context."""
+    # Arrange
+    (tmp_path / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipt = _receipt("app.py")
+    receipt["checklist"]["iso8601_datetime"] = [
+        {"line": 2, "note": "startFrom uses a space-separated timestamp."}
+    ]
+    coverage = record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Act
+    handoff = server._audit_review_handoff(
+        tmp_path, {"status": "AUDIT_IN_PROGRESS"}, coverage
+    )
+
+    # Assert
+    assert handoff["remaining_file_count"] == 0
+    assert handoff["candidate_notes"] == [
+        {
+            "path": "app.py",
+            "category": "iso8601_datetime",
+            "line": 2,
+            "note": "startFrom uses a space-separated timestamp.",
+        }
+    ]
+
+
+def test_coverage_appendix_reports_scanner_only_paths_and_phase_reasons(tmp_path):
+    """The appendix shows what GitLab scanners skip and why a phase did not apply."""
+    # Arrange
+    report = tmp_path / "report.md"
+    report.write_text("# Report\n", encoding="utf-8")
+    coverage = {
+        "files": ["a.py"],
+        "reviews": {"a.py": {}},
+        "completed_phases": ["ui_siblings"],
+        "not_applicable_phases": {"ui_siblings": "No UI in this checkout."},
+        "ci_exclusions": [
+            {
+                "path": ".gitlab-ci.yml",
+                "variable": "SAST_EXCLUDED_PATHS",
+                "patterns": ["spec"],
+                "scanner_skipped_files": 2,
+            }
+        ],
+    }
+
+    # Act
+    append_coverage_appendix(report, coverage)
+
+    # Assert
+    text = report.read_text(encoding="utf-8")
+    assert "Skipped by GitLab scanners only (SAST_EXCLUDED_PATHS" in text
+    assert "still reviewed here: spec (2 files)" in text
+    assert "Phase ui_siblings not applicable: No UI in this checkout." in text
 
 
 def test_early_report_ready_delivers_the_prompt_once(tmp_path, monkeypatch):
@@ -1075,7 +1735,7 @@ def test_early_report_ready_delivers_the_prompt_once(tmp_path, monkeypatch):
     assert first["next_files"] == ["app.java"]
     assert "included in this response" in first["next_action"]
     assert "audit_prompt" not in second and "coverage" not in second
-    assert "Do not reread audit_prompt" in second["next_action"]
+    assert "Do not request audit_prompt again" in second["next_action"]
     assert engine.state.software_audit["prompt_delivered"] is True
 
 
@@ -1098,11 +1758,12 @@ def test_progress_draft_is_persisted_but_cannot_be_accepted_as_a_finished_report
             progress={
                 "message": "Read the entry and caller.",
                 "files": [
-                    {
-                        "path": "app.java",
-                        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                        "assessment": "Read implemented behavior and callers.",
-                    }
+                    _receipt(
+                        "app.java",
+                        "Read implemented behavior and callers.",
+                        phases=REVIEW_PHASES,
+                        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                    )
                 ],
                 "completed_phases": sorted(REVIEW_PHASES),
             },
@@ -2031,11 +2692,11 @@ def test_project_generated_outputs_are_excluded_with_current_config_evidence(
             tmp_path,
             updated,
             [
-                {
-                    "path": "backend/custom-client/Api.java",
-                    "sha256": hashlib.sha256(generated.read_bytes()).hexdigest(),
-                    "assessment": "Must not accept a generated-source receipt.",
-                }
+                _receipt(
+                    "backend/custom-client/Api.java",
+                    "Must not accept a generated-source receipt.",
+                    sha256=hashlib.sha256(generated.read_bytes()).hexdigest(),
+                )
             ],
             [],
         )
@@ -2172,11 +2833,16 @@ def test_generated_source_is_removed_from_coverage_and_rejected_as_a_receipt(tmp
     source = tmp_path / "Client.java"
     source.write_text("class Client {}", encoding="utf-8")
     coverage = audit_inventory(tmp_path)
-    receipt = {
-        "path": "Client.java",
-        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-        "assessment": "Read implementation and caller.",
-    }
+    receipt = _receipt(
+        "Client.java",
+        "Read implementation and caller.",
+        risk="high",
+        rejected_leads=(
+            "security, concurrency, resource_lifetime, exception_handling, "
+            "error_handling: the class at line 1 is empty."
+        ),
+        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
     coverage = record_audit_coverage(tmp_path, coverage, [receipt], [])
     source.write_text("// @generated\nclass Client {}", encoding="utf-8")
 
@@ -2208,11 +2874,17 @@ def test_partial_review_is_rejected_but_one_evidenced_finding_is_allowed(
 
     def receipt(name):
         """Bind each test assessment to the actual fixture source content."""
-        return {
-            "path": name,
-            "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest(),
-            "assessment": "Read implementation and callers; evaluated the applicable audit categories.",
-        }
+        return _receipt(
+            name,
+            "Read implementation and callers; evaluated the applicable audit categories.",
+            phases=REVIEW_PHASES if name == "Repository.java" else ["entry_points"],
+            risk="high",
+            rejected_leads=(
+                "security, concurrency, resource_lifetime, exception_handling, "
+                "error_handling: the class at line 1 has no members, input, or I/O."
+            ),
+            sha256=hashlib.sha256((root / name).read_bytes()).hexdigest(),
+        )
 
     async def exercise():
         """Reject the partial report, then accept the same finding after the review completes."""
@@ -2291,11 +2963,12 @@ def test_changed_files_invalidate_a_completed_review(tmp_path, monkeypatch):
             progress={
                 "message": "Read service and callers",
                 "files": [
-                    {
-                        "path": source.name,
-                        "sha256": hashlib.sha256(b"class Service {}").hexdigest(),
-                        "assessment": "Reviewed implementation and integration contracts.",
-                    }
+                    _receipt(
+                        source.name,
+                        "Reviewed implementation and integration contracts.",
+                        phases=REVIEW_PHASES,
+                        sha256=hashlib.sha256(b"class Service {}").hexdigest(),
+                    )
                 ],
                 "completed_phases": sorted(REVIEW_PHASES),
             },

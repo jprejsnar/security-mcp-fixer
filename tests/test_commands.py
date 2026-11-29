@@ -426,6 +426,41 @@ def test_job_resume_failure_closes_job_and_child_handles(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows job ownership")
+@pytest.mark.parametrize("status", [0, -1073741823])
+def test_job_resume_uses_one_call_and_falls_back_to_the_thread_scan(
+    monkeypatch, caplog, status
+):
+    """A failed NtResumeProcess falls back to the documented scan with a warning."""
+    # Arrange
+    from gitlab_security_mcp import commands
+
+    calls = []
+    scanned = []
+    monkeypatch.setattr(
+        commands,
+        "_nt_resume_process",
+        lambda: lambda handle: calls.append(handle) or status,
+    )
+    monkeypatch.setattr(
+        commands._WindowsJob,
+        "_resume_by_thread_scan",
+        lambda job, pid: scanned.append(pid),
+    )
+    job = commands._WindowsJob()
+
+    # Act
+    try:
+        job._resume(os.getpid())
+    finally:
+        job.close()
+
+    # Assert
+    assert len(calls) == 1
+    assert scanned == ([] if status == 0 else [os.getpid()])
+    assert ("NtResumeProcess failed" in caplog.text) is (status != 0)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job ownership")
 def test_job_assignment_denial_reaps_suspended_child_and_releases_handles(
     tmp_path, monkeypatch
 ):

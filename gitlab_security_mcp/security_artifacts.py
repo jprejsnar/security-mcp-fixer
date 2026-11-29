@@ -12,6 +12,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from gitlab_security_mcp.progress import flush_pending
 from gitlab_security_mcp.report import REMEDIATION_REPORT_STEM, UNRESOLVED_REPORT_NAME
 from gitlab_security_mcp.util import checkout_file_id, server_log_snapshot
 
@@ -403,6 +404,8 @@ def archive_run_logs(
     late logs into the same ZIP without losing already archived members.
     """
     root = repo_root / ".security-mcp"
+    # A coalesced progress write landing mid-archive would change a hashed file.
+    flush_pending()
     snapshot = _archive_snapshot(repo_root)
     audit_info = None
     if audit_report is not None:

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 
 from gitlab_security_mcp import __version__
 from gitlab_security_mcp.util import atomic_write_text, environment_secrets, redact
+
+logger = logging.getLogger("gitlab_security_mcp")
 
 _RAISE_PROGRESS_NEEDS_VALID_PAIRED_COMPLETION_COUNTS = (
     "Progress needs valid paired completion counts."
@@ -22,9 +26,19 @@ _MAX_MESSAGE_LENGTH = 1000
 _MAX_FINISHED_TASKS = 10
 # The editor ignores mirrors older than this and must not keep stating them.
 _MIRROR_MAX_AGE_SECONDS = 12 * 60 * 60
+_MIRROR_PRUNE_INTERVAL_SECONDS = 10 * 60
+# The editor re-reads the file on every change; a Windows replace that lands
+# during that read is refused. Running-message updates are coalesced instead.
+_MIN_REWRITE_SECONDS = 0.25
+_RUNNING = "RUNNING"
+_TIMESTAMP_FIELDS = ("updated_at",)
+_LOG_DEFERRED_PROGRESS_WRITE_FAILED = "Deferred editor progress write failed for %s"
 
 _lock = threading.Lock()
 _tasks: dict[Path, dict[str, dict]] = {}
+_written: dict[Path, tuple[float, str]] = {}
+_pending: dict[Path, threading.Timer] = {}
+_last_prune: float | None = None
 ACTIVE = {"RUNNING", "WAITING_FOR_HUMAN", "WAITING_FOR_AI"}
 
 
@@ -53,9 +67,18 @@ def editor_repo_root(root: Path) -> str:
 
 
 def drop_checkout(root: Path) -> None:
-    """Forget one checkout's in-memory progress after its engine closes."""
+    """Write any coalesced update, then forget one checkout's in-memory progress."""
+    with _lock:
+        timer = _pending.pop(root, None)
+    if timer is not None:
+        timer.cancel()
+        _flush_now(root)
     with _lock:
         _tasks.pop(root, None)
+        _written.pop(root, None)
+        timer = _pending.pop(root, None)
+    if timer is not None:
+        timer.cancel()
 
 
 def mirror_path(root: Path) -> Path:
@@ -85,6 +108,7 @@ def publish(
     ):
         raise ValueError(_RAISE_PROGRESS_NEEDS_VALID_PAIRED_COMPLETION_COUNTS)
     now = datetime.now(UTC).isoformat()
+    prune = False
     with _lock:
         tasks = _tasks.setdefault(root, {})
         previous = tasks.get(task_id) or {}
@@ -111,23 +135,100 @@ def publish(
         )
         for key in finished[:-_MAX_FINISHED_TASKS]:
             del tasks[key]
-        text = json.dumps(
-            {
-                "server_version": __version__,
-                "pid": os.getpid(),
-                "repo_root": editor_repo_root(root),
-                "updated_at": now,
-                "tasks": list(tasks.values()),
-            },
-            ensure_ascii=False,
-        )
-        path = root / ".security-mcp" / "progress.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, text)
-        mirror = mirror_path(root)
-        mirror.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(mirror, text)
-    _prune_expired_mirrors()
+        urgent = status != _RUNNING or previous.get("status") != status
+        if _write_or_defer(root, urgent=urgent):
+            prune = _prune_due()
+    if prune:
+        _prune_expired_mirrors()
+
+
+def _write_or_defer(root: Path, *, urgent: bool) -> bool:
+    """Write now, skip an unchanged snapshot, or coalesce a rapid running update.
+
+    The caller holds ``_lock``. Returns whether a file was written.
+    """
+    tasks = list(_tasks[root].values())
+    body = json.dumps(
+        [
+            {key: value for key, value in task.items() if key not in _TIMESTAMP_FIELDS}
+            for task in tasks
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    last_time, last_body = _written.get(root, (None, None))
+    if body == last_body:
+        return False
+    now = monotonic()
+    if not urgent and last_time is not None and now - last_time < _MIN_REWRITE_SECONDS:
+        if root not in _pending:
+            timer = threading.Timer(
+                _MIN_REWRITE_SECONDS - (now - last_time), _flush, (root,)
+            )
+            timer.daemon = True
+            _pending[root] = timer
+            timer.start()
+        return False
+    timer = _pending.pop(root, None)
+    if timer is not None:
+        timer.cancel()
+    stamp = datetime.now(UTC).isoformat()
+    text = json.dumps(
+        {
+            "server_version": __version__,
+            "pid": os.getpid(),
+            "repo_root": editor_repo_root(root),
+            "updated_at": stamp,
+            "tasks": tasks,
+        },
+        ensure_ascii=False,
+    )
+    path = root / ".security-mcp" / "progress.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, text)
+    mirror = mirror_path(root)
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(mirror, text)
+    _written[root] = (monotonic(), body)
+    return True
+
+
+def _flush(root: Path) -> None:
+    """Write the newest coalesced snapshot on the timer thread."""
+    with _lock:
+        _pending.pop(root, None)
+    _flush_now(root)
+
+
+def _flush_now(root: Path) -> None:
+    """Write a checkout's current snapshot; a timer or shutdown failure is logged."""
+    try:
+        with _lock:
+            if root in _tasks:
+                _write_or_defer(root, urgent=True)
+    except OSError:
+        logger.warning(_LOG_DEFERRED_PROGRESS_WRITE_FAILED, root, exc_info=True)
+
+
+def flush_pending() -> None:
+    """Write every coalesced snapshot now; used before archiving."""
+    with _lock:
+        roots = list(_pending)
+        timers = [_pending.pop(root) for root in roots]
+    for timer in timers:
+        timer.cancel()
+    for root in roots:
+        _flush_now(root)
+
+
+def _prune_due() -> bool:
+    """Return whether the mirror folder is due for pruning; caller holds ``_lock``."""
+    global _last_prune
+    now = monotonic()
+    if _last_prune is not None and now - _last_prune < _MIRROR_PRUNE_INTERVAL_SECONDS:
+        return False
+    _last_prune = now
+    return True
 
 
 def _prune_expired_mirrors() -> None:

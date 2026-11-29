@@ -99,6 +99,35 @@ def test_default_status_omits_repeated_workflow_evidence(
     assert engine.state.workflow == original
 
 
+@pytest.mark.parametrize(("age", "queried"), [(0, False), (10_000, True)])
+def test_branch_creation_reuses_a_recent_prechecks_remote_lookup(
+    tmp_path, age, queried
+):
+    """A second ls-remote for the same branch within the same run is skipped."""
+    # Arrange
+    from time import monotonic
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.git_ops import branch_name_for
+
+    engine = Engine(tmp_path, gitlab=Mock(), advisory=Mock())
+    name = branch_name_for(engine.today)
+    engine.state.status = "PULLS_SUCCEEDED"
+    engine._origin_branch_check = (name, False, monotonic() - age)
+    engine.git = Mock()
+    engine.git.branch_exists_locally.return_value = False
+    engine.git.branch_exists_on_origin.return_value = False
+    engine.git.current_branch.return_value = name
+
+    # Act
+    result = engine.create_security_branch()
+
+    # Assert
+    assert result["status"] == "BRANCH_CREATED"
+    assert engine.git.branch_exists_on_origin.called is queried
+    engine.git.run.assert_called_once_with(["checkout", "-b", name])
+
+
 @pytest.mark.parametrize("failed_check", [1, 2, 3])
 def test_dns_loss_blocks_pulls_or_pnpm_preparation(
     tmp_path, corporate_dns, failed_check, caplog
