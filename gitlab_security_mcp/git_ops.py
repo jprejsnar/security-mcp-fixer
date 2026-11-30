@@ -7,7 +7,11 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from gitlab_security_mcp.commands import CommandResult, CommandRunner
+from gitlab_security_mcp.commands import (
+    ABORT_STASH_PATHSPEC,
+    CommandResult,
+    CommandRunner,
+)
 
 _RAISE_REMOTE_CONTAINS_CONTROL_CHARACTERS = "Remote contains control characters"
 _RAISE_INVALID_TRUSTED_GITLAB_API_URL = "Invalid trusted GitLab API URL"
@@ -247,6 +251,41 @@ class GitOps:
         if result.exit_code != 0 or result.truncated:
             raise RuntimeError(_RAISE_COULD_NOT_VERIFY_THE_SECURITY_BRANCH_ON_ORIGIN)
         return bool(result.stdout.strip())
+
+    def changed_paths(self) -> dict[str, bool]:
+        """Map each changed path outside ``.security-mcp`` to whether it is untracked."""
+        changed: dict[str, bool] = {}
+        for line in self.dirty_lines():
+            untracked = line.startswith("?? ")
+            for path in _porcelain_paths(line):
+                if path and not is_metadata_path(path):
+                    changed[path] = untracked
+        return changed
+
+    def stash_aborted_run(self, message: str) -> None:
+        """Move every change outside ``.security-mcp`` into one named, recoverable stash."""
+        self._git(
+            [
+                "stash",
+                "push",
+                "--include-untracked",
+                "--message",
+                message,
+                *ABORT_STASH_PATHSPEC,
+            ]
+        )
+
+    def restore_from_head(self, path: str) -> None:
+        """Put one tracked file back to its committed content, in index and worktree."""
+        self._git(["restore", "--source=HEAD", "--staged", "--worktree", "--", path])
+
+    def checkout_main(self) -> None:
+        """Switch a clean checkout back to main."""
+        self._git(["checkout", "main"])
+
+    def delete_merged_branch(self, name: str) -> bool:
+        """Delete a security branch only when Git agrees it is fully merged."""
+        return self._git(["branch", "-d", name], check=False).exit_code == 0
 
     def staged_names(self) -> list[str]:
         """Return staged paths. A git failure raises instead of reporting an empty index."""

@@ -127,6 +127,11 @@ def _patch_launch(monkeypatch, process):
         "gitlab_security_mcp.desktop_approval.asyncio.create_subprocess_exec",
         launch,
     )
+    # The scripted pid is not a real process, so it must not be put in a job.
+    monkeypatch.setattr(
+        "gitlab_security_mcp.desktop_approval.contain_for_lifetime",
+        lambda _process: None,
+    )
 
 
 def _completed(returncode, stdout, stderr=""):
@@ -346,7 +351,7 @@ def test_successful_sync_windows_log_foreground_diagnostics(
         payloads.append(json.loads(kwargs["input"]))
         return _completed(SUCCESS_CODE, json.dumps(response), DIAGNOSTIC)
 
-    monkeypatch.setattr("gitlab_security_mcp.desktop_approval.subprocess.run", run)
+    monkeypatch.setattr("gitlab_security_mcp.desktop_approval.run_for_lifetime", run)
 
     # Act
     if checkboxes:
@@ -377,7 +382,7 @@ def test_choice_and_checkbox_helpers_require_a_readable_response(monkeypatch):
         """Return the next scripted PowerShell result."""
         return results.pop(0)
 
-    monkeypatch.setattr("gitlab_security_mcp.desktop_approval.subprocess.run", run)
+    monkeypatch.setattr("gitlab_security_mcp.desktop_approval.run_for_lifetime", run)
 
     # Act
     with pytest.raises(RuntimeError):
@@ -399,7 +404,7 @@ def test_choice_and_checkbox_helpers_require_a_readable_response(monkeypatch):
         return checkbox_results.pop(0)
 
     monkeypatch.setattr(
-        "gitlab_security_mcp.desktop_approval.subprocess.run", run_boxes
+        "gitlab_security_mcp.desktop_approval.run_for_lifetime", run_boxes
     )
     with pytest.raises(RuntimeError):
         ask_checkboxes(

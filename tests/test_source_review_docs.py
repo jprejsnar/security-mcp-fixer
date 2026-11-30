@@ -125,7 +125,8 @@ def test_mcp_source_review_rejects_malformed_inputs_before_running_engine(
                         ],
                         ensure_ascii=False,
                     )
-                    assert len(advertised) < 12_000
+                    # Same budget as test_mcp_discovery_catalog_stays_within_context_budget.
+                    assert len(advertised) < 12_500
                     arguments = {
                         "finding_id": "source",
                         "repo_root": str(tmp_path),

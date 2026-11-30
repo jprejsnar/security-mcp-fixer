@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
-from urllib.parse import quote
 
 from gitlab_security_mcp.gitlab_client import dismissal_is_confirmed
 from gitlab_security_mcp.software_audit import project_file_name
@@ -67,9 +65,12 @@ def _audit_location_cell(root: Path, report_dir: Path, location: str) -> str:
     """Link an audit location to its checkout file from the unresolved report.
 
     Audit reports link relative to the home-directory audit report, so their
-    targets break here; rebuild the link from the label's path and line. A
+    targets break here; rebuild the link from the label's path and line. The
+    link is an absolute file URI because the same Markdown is shown in the AI
+    chat, where a relative link has no base folder and cannot be opened. A
     location that does not name an existing checkout file stays plain text.
     """
+    del report_dir
     linked = _MARKDOWN_LINK.fullmatch(location.strip())
     label = linked.group(1) if linked else location.strip()
     parsed = _PATH_LINE.fullmatch(label)
@@ -78,8 +79,7 @@ def _audit_location_cell(root: Path, report_dir: Path, location: str) -> str:
     target = (root / parsed.group("path")).resolve()
     if not target.is_file() or not target.is_relative_to(root.resolve()):
         return _table_cell(label)
-    relative = Path(os.path.relpath(target, report_dir.resolve())).as_posix()
-    return f"[{_table_cell(label)}]({quote(relative)}#L{parsed.group('line')})"
+    return f"[{_table_cell(label)}]({target.as_uri()}#L{parsed.group('line')})"
 
 
 def _unselected_audit_section(root: Path, state: RunState) -> list[str]:
@@ -476,7 +476,9 @@ def write_unresolved_report(root: Path, state: RunState) -> dict:
     if state.workflow.get("blocked"):
         lines.extend(["", f"Run blocker: {_table_cell(state.workflow['blocked'])}"])
     if state.report_path:
-        lines.extend(["", f"[Full security report]({Path(state.report_path).name})"])
+        # Absolute, like the line links, so it also opens from the AI chat.
+        full = Path(state.report_path).resolve()
+        lines.extend(["", f"[Full security report]({full.as_uri()})"])
     path = (
         root
         / ".security-mcp"

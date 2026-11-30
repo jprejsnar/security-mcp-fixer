@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import codecs
+import contextlib
 import functools
 import hashlib
 import json
@@ -228,8 +230,49 @@ def _security_branch(name: str) -> bool:
     return bool(_SECURITY_BRANCH.fullmatch(name))
 
 
+# Interrupted-run recovery needs three exact Git forms that the general list
+# forbids: stash an aborted run's edits (never this server's metadata), put one
+# file back to HEAD when a resumed job restarts, and delete the run's own branch
+# only when it is fully merged.
+_ABORT_STASH_MESSAGE = re.compile(
+    r"^gitlab-security-mcp aborted run \d{4}-\d{2}-\d{2}T\d{6}Z$"
+)
+ABORT_STASH_PATHSPEC = ["--", ".", ":(exclude).security-mcp"]
+_RESTORE_FROM_HEAD = ["restore", "--source=HEAD", "--staged", "--worktree", "--"]
+_PATHSPEC_MAGIC = ":"
+_PATHSPEC_GLOB_CHARS = "*?["
+
+
+def _restorable_path(path: str) -> bool:
+    """Accept one literal checkout-relative file, never metadata or pathspec magic."""
+    parts = Path(path).parts
+    return (
+        bool(parts)
+        and not Path(path).is_absolute()
+        and not path.startswith(("-", _PATHSPEC_MAGIC))
+        and not any(char in path for char in _PATHSPEC_GLOB_CHARS)
+        and ".." not in parts
+        and parts[0] != ".security-mcp"
+    )
+
+
+def _recovery_git(args: list[str]) -> bool:
+    """Allow only the recovery forms described above."""
+    if args[:4] == ["stash", "push", "--include-untracked", "--message"]:
+        return (
+            len(args) == 5 + len(ABORT_STASH_PATHSPEC)
+            and bool(_ABORT_STASH_MESSAGE.fullmatch(args[4]))
+            and args[5:] == ABORT_STASH_PATHSPEC
+        )
+    if args[: len(_RESTORE_FROM_HEAD)] == _RESTORE_FROM_HEAD:
+        return len(args) == len(_RESTORE_FROM_HEAD) + 1 and _restorable_path(args[-1])
+    return len(args) == 3 and args[:2] == ["branch", "-d"] and _security_branch(args[2])
+
+
 def _git_ok(args: list[str]) -> bool:
     """Allow exact Git operations without staging or publishing changes."""
+    if args and _recovery_git(args):
+        return True
     if not args or args[0] in FORBIDDEN_GIT:
         return False
     command, rest = args[0], args[1:]
@@ -1524,3 +1567,152 @@ def resolve_tool(name: str, which) -> str | None:
     if os.name == "nt":
         return which(f"{name}.cmd") or which(f"{name}.bat") or which(f"{name}.exe")
     return None
+
+
+# One kill-on-close job lives as long as this server. MCP defines no shutdown
+# message: a stdio client closes stdin, then terminates the server, and on
+# Windows that termination runs no Python cleanup. Windows closes the job
+# handle when the server dies, which ends every helper window and child in it.
+_lifetime_job: _WindowsJob | None = None
+_lifetime_job_failed = False
+_lifetime_lock = threading.Lock()
+_lifetime_children: set[subprocess.Popen] = set()
+_LOG_LIFETIME_JOB_UNAVAILABLE = (
+    "Could not create the server-lifetime process job; helper processes may "
+    "outlive a forced server stop: %s"
+)
+_LOG_LIFETIME_ATTACH_FAILED = (
+    "Could not tie helper pid=%s to the server lifetime; it runs uncontained: %s"
+)
+_LOG_LIFETIME_CHILD_STOPPED = "Stopping helper pid=%s left running at server exit"
+_LOG_LIFETIME_RESUME_FAILED = (
+    "Could not start suspended helper pid=%s after it failed to join the server "
+    "lifetime job; it was killed: %s"
+)
+_LOG_LIFETIME_TIMEOUT = "Helper %s timed out after %s seconds; it was killed"
+
+
+def _server_lifetime_job() -> _WindowsJob | None:
+    """Return the shared kill-on-close job, creating it on first use."""
+    global _lifetime_job, _lifetime_job_failed
+    if os.name != "nt":
+        return None
+    with _lifetime_lock:
+        if _lifetime_job is None and not _lifetime_job_failed:
+            try:
+                _lifetime_job = _WindowsJob()
+            except OSError as exc:
+                _lifetime_job_failed = True
+                logging.getLogger(_LOGGER_NAME).warning(
+                    _LOG_LIFETIME_JOB_UNAVAILABLE, exc, exc_info=exc
+                )
+        return _lifetime_job
+
+
+def lifetime_creationflags(flags: int = 0) -> int:
+    """Return creation flags that start a helper suspended when a job will own it."""
+    if _server_lifetime_job() is None:
+        return flags
+    return flags | _CREATE_SUSPENDED
+
+
+def contain_for_lifetime(process: object) -> None:
+    """Tie a helper started with lifetime_creationflags to this server's life.
+
+    The process is assigned to the job, then resumed. If assignment fails it is
+    still resumed, so the helper works; a warning says it is not contained.
+    """
+    job = _server_lifetime_job()
+    if job is None:
+        return
+    pid = process.pid
+    try:
+        job.attach(process)
+    except (OSError, RuntimeError) as exc:
+        logging.getLogger(_LOGGER_NAME).warning(
+            _LOG_LIFETIME_ATTACH_FAILED, pid, exc, exc_info=exc
+        )
+        try:
+            job._resume(pid)
+        except (OSError, RuntimeError) as resume_failure:
+            # A helper that cannot run must not stay suspended forever.
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_LIFETIME_RESUME_FAILED, pid, resume_failure, exc_info=True
+            )
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            raise
+
+
+def run_for_lifetime(
+    args: list[str],
+    *,
+    input: str | None = None,
+    timeout: float | None = None,
+    check: bool = False,
+    capture_output: bool = True,
+    text: bool = True,
+    encoding: str = "utf-8",
+    errors: str = "replace",
+    shell: bool = False,
+    creationflags: int = 0,
+    **options,
+) -> subprocess.CompletedProcess[str]:
+    """Run a short helper with ``subprocess.run`` arguments and results.
+
+    The helper dies with this server even after a forced stop on Windows, and a
+    normal exit stops one that is still running. A timeout kills it and raises
+    ``subprocess.TimeoutExpired``; ``check`` raises ``CalledProcessError``.
+    Output is always captured as text, and a shell is never used.
+    """
+    del capture_output, text, shell
+    process = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding=encoding,
+        errors=errors,
+        shell=False,
+        creationflags=lifetime_creationflags(creationflags),
+        **options,
+    )
+    with _lifetime_lock:
+        _lifetime_children.add(process)
+    try:
+        contain_for_lifetime(process)
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_LIFETIME_TIMEOUT, tool_name(args[0]), timeout
+            )
+            process.kill()
+            process.communicate()
+            raise
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        with _lifetime_lock:
+            _lifetime_children.discard(process)
+    completed = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+    if check:
+        completed.check_returncode()
+    return completed
+
+
+def _stop_lifetime_children() -> None:
+    """Kill helpers still running when the interpreter exits normally."""
+    with _lifetime_lock:
+        running = [child for child in _lifetime_children if child.poll() is None]
+    for child in running:
+        logging.getLogger(_LOGGER_NAME).info(_LOG_LIFETIME_CHILD_STOPPED, child.pid)
+        with contextlib.suppress(OSError):
+            child.kill()
+
+
+atexit.register(_stop_lifetime_children)

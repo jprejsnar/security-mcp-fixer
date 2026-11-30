@@ -1499,9 +1499,11 @@ def test_windows_progress_console_is_isolated_and_cleaned_up(monkeypatch, capsys
 
     process = Mock(stdin=io.StringIO())
     launch = Mock(return_value=process)
+    contain = Mock()
     monkeypatch.setattr(server.sys, "platform", "win32")
     monkeypatch.setenv("PROGRESS_CONSOLE", "on")
     monkeypatch.setattr(server.subprocess, "Popen", launch)
+    monkeypatch.setattr(server, "contain_for_lifetime", contain)
 
     # Act
     console = server._open_progress_console()
@@ -1514,7 +1516,10 @@ def test_windows_progress_console_is_isolated_and_cleaned_up(monkeypatch, capsys
     assert "waiting for tool calls" in output
     assert launch.call_args.kwargs["stdout"] == server.subprocess.DEVNULL
     assert launch.call_args.kwargs["stderr"] == server.subprocess.DEVNULL
-    assert launch.call_args.kwargs["creationflags"] == 0x10
+    assert launch.call_args.kwargs["creationflags"] == (
+        server.lifetime_creationflags(0x10)
+    )
+    contain.assert_called_once_with(process)
     assert process.stdin.closed
     process.wait.assert_called_once_with(timeout=2)
     assert capsys.readouterr().out == ""
@@ -3972,7 +3977,7 @@ def test_unresolved_report_lists_declined_audit_findings_with_location_and_probl
 
 
 def test_unresolved_report_links_audit_locations_to_checkout_files(tmp_path):
-    """Bare and audit-relative locations become links that work from the report folder."""
+    """Links open the checkout file from the report file and from the AI chat."""
     # Arrange
     from gitlab_security_mcp.report import write_unresolved_report
     from gitlab_security_mcp.state import RunState
@@ -3980,6 +3985,7 @@ def test_unresolved_report_links_audit_locations_to_checkout_files(tmp_path):
     source = tmp_path / "src" / "My Auth.java"
     source.parent.mkdir()
     source.write_text("class Auth {}\n", encoding="utf-8")
+    target = source.resolve().as_uri()
     items = [
         {
             "id": "F1",
@@ -4006,13 +4012,27 @@ def test_unresolved_report_links_audit_locations_to_checkout_files(tmp_path):
     markdown = write_unresolved_report(tmp_path, state)["final_summary_markdown"]
 
     # Assert
-    assert (
-        "| F1 | High | [src/My Auth.java:3](../../src/My%20Auth.java#L3) |" in markdown
-    )
-    assert (
-        "| F2 | Low | [src/My Auth.java:9](../../src/My%20Auth.java#L9) |" in markdown
-    )
+    assert target.startswith("file:///") and "My%20Auth.java" in target
+    assert f"| F1 | High | [src/My Auth.java:3]({target}#L3) |" in markdown
+    assert f"| F2 | Low | [src/My Auth.java:9]({target}#L9) |" in markdown
+    assert "../" not in markdown
     assert "| F3 | Low | src/Missing.java:1 |" in markdown
+
+
+def test_unresolved_report_links_the_full_report_by_absolute_uri(tmp_path):
+    """The full-report link must open from the AI chat, not only the report folder."""
+    # Arrange
+    from gitlab_security_mcp.report import write_unresolved_report
+    from gitlab_security_mcp.state import RunState
+
+    full = tmp_path / ".security-mcp" / "reports" / "p-security-remediation.md"
+    state = RunState(report_path=str(full))
+
+    # Act
+    markdown = write_unresolved_report(tmp_path, state)["final_summary_markdown"]
+
+    # Assert
+    assert f"[Full security report]({full.resolve().as_uri()})" in markdown
 
 
 def test_blocked_package_never_shows_its_rejected_floor_as_the_target(tmp_path):
@@ -4131,6 +4151,7 @@ def test_tools_are_registered():
         "complete_security_run",
         "choose_software_audit_action",
         "get_run_status",
+        "resolve_interrupted_run",
     }
 
 
@@ -4151,7 +4172,8 @@ def test_mcp_discovery_catalog_stays_within_context_budget():
         ensure_ascii=False,
     )
     # Assert
-    assert len(catalog) < 12_000
+    # 12,500 leaves room for the interrupted-run tool (about 530 characters).
+    assert len(catalog) < 12_500
 
 
 def test_tool_schema_compaction_preserves_validation_and_explicit_titles():

@@ -85,6 +85,7 @@ from gitlab_security_mcp.qualification import (
 )
 from gitlab_security_mcp.remediate import Plan, apply_plan, plan_remediation
 from gitlab_security_mcp.report import write_report
+from gitlab_security_mcp.run_recovery import release_run
 from gitlab_security_mcp.security_artifacts import review_security_artifacts
 from gitlab_security_mcp.source_findings import (
     assess_source,
@@ -322,6 +323,9 @@ _CORPORATE_DNS_REASON = f"Cannot resolve {_CORPORATE_HOST}. {_CORPORATE_DNS_ACTI
 _DEPENDENCY_TREE_TIMEOUT_SECONDS = 120
 _ORIGIN_BRANCH_CHECK_TTL_SECONDS = 120
 _RELEASE_CATALOG_TTL_SECONDS = 15 * 60
+_LOG_RELEASE_CATALOG_REUSED = (
+    "Reused the %s release catalog for %s read %s seconds ago; no download"
+)
 _MAX_DEPENDENCY_LOG_BYTES = 8 * 1024 * 1024
 _MAX_PROGRESS_LABEL_LENGTH = 200
 _MAX_PROGRESS_STEP_LENGTH = 500
@@ -591,6 +595,9 @@ class Engine:
         now = monotonic()
         cached = self._release_catalogs.get(key)
         if cached is not None and now - cached[1] < _RELEASE_CATALOG_TTL_SECONDS:
+            logger.info(
+                _LOG_RELEASE_CATALOG_REUSED, ecosystem, package, round(now - cached[1])
+            )
             return deepcopy(cached[0])
         catalog = release_catalog(ecosystem, package, log_path=self.http_log_path)
         self._release_catalogs = {
@@ -680,6 +687,7 @@ class Engine:
                                 self._alpine.close()
             finally:
                 drop_checkout(self.repo_root)
+                release_run(self.repo_root)
 
     @classmethod
     def from_env(cls, repo_root: str | None = None) -> Engine:

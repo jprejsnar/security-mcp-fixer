@@ -6,6 +6,7 @@ import logging
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
+from gitlab_security_mcp import run_recovery
 from gitlab_security_mcp.progress import publish
 
 if TYPE_CHECKING:
@@ -50,6 +51,9 @@ _JOB_ORDER_MESSAGE = (
 def start(engine: Engine) -> None:
     """Create one sequential run; disk receipts are never loaded as permission."""
     with engine._lock:
+        # A new run replaces any earlier checkpoint and owns the checkout.
+        run_recovery.clear_checkpoint(engine.repo_root)
+        run_recovery.claim_run(engine.repo_root)
         engine.state.workflow = {
             "current": 1,
             "jobs": [
@@ -105,6 +109,12 @@ def advance(engine: Engine, *, status: str = "FINISHED", message: str = "") -> N
             workflow["current"] += 1
             workflow["jobs"][workflow["current"] - 1]["status"] = "RUNNING"
         engine._remember()
+        # Each finished job is a resume point; a finished run leaves none.
+        if workflow["jobs"][-1]["status"] in {"RUNNING", "PENDING"}:
+            run_recovery.write_checkpoint(engine)
+        else:
+            run_recovery.clear_checkpoint(engine.repo_root)
+            run_recovery.release_run(engine.repo_root)
         activity(engine, message or "Starting next job.")
 
 

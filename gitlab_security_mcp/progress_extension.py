@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gitlab_security_mcp import __version__
+from gitlab_security_mcp.commands import run_for_lifetime
 from gitlab_security_mcp.util import read_bounded
 
 logger = logging.getLogger("gitlab_security_mcp")
@@ -57,6 +58,16 @@ _LOG_EXTENSION_LIST_EXIT = "Listing the editor's installed extensions exited %s"
 _LOG_INSTALLED_THE_PROGRESS_EXTENSION_INTO = "Installed the progress extension into %s"
 _LOG_PROGRESS_EXTENSION_INSTALL_EXITED = "Progress extension install exited %s: %s"
 _LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS = "Could not identify the editor process"
+_MAC_APP_SUFFIX = ".app"
+_GIT_DIRECTORY = ".git"
+_LOG_LEFT_EDITOR_DIRECTORY = (
+    "Server was started inside the editor installation %s; working directory "
+    "moved to %s so an editor update can replace that folder"
+)
+_LOG_COULD_NOT_LEAVE_EDITOR_DIRECTORY = (
+    "Server was started inside the editor installation %s and could not leave "
+    "it; an editor update may report the folder as in use"
+)
 _LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION = (
     "Could not install the progress extension"
 )
@@ -202,12 +213,12 @@ def editor_command(
 def install_progress_extension() -> None:
     """Install the progress extension into the editor that owns this process.
 
-    A unit test and an explicit off switch do not install anything. Failure
-    is logged and does not stop the MCP server.
+    The server also leaves the editor's installation folder if it was started
+    there, so an editor update can replace that folder. A unit test does
+    nothing, and the explicit off switch skips only the install. Failure is
+    logged and does not stop the MCP server.
     """
     if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    if os.environ.get(_INSTALL_SWITCH, "on").lower() in _DISABLED:
         return
     try:
         if sys.platform == "win32":
@@ -221,10 +232,48 @@ def install_progress_extension() -> None:
     if command is None:
         logger.warning(_NO_EDITOR_CLI_MESSAGE)
         return
+    leave_editor_directory(Path(command[0]))
+    if os.environ.get(_INSTALL_SWITCH, "on").lower() in _DISABLED:
+        return
     try:
         _install_with_command(command)
     except Exception:
         logger.warning(_LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION, exc_info=True)
+
+
+def editor_install_root(image: Path) -> Path:
+    """Return the folder an editor update replaces: the .app bundle or the exe's folder."""
+    for parent in image.parents:
+        if parent.suffix.lower() == _MAC_APP_SUFFIX:
+            return parent
+    return image.parent
+
+
+def leave_editor_directory(image: Path, cwd: Path | None = None) -> Path | None:
+    """Move this process out of the editor's installation folder, if it is inside.
+
+    On Windows a process's working directory cannot be deleted or renamed, so a
+    server started there would block the editor update. The new directory is
+    that folder's parent, which keeps Git checkout discovery unchanged because
+    the installation folder holds no checkout. Returns the new directory.
+    """
+    current = (cwd or Path.cwd()).resolve()
+    root = editor_install_root(image.resolve())
+    if not current.is_relative_to(root):
+        return None
+    if any(
+        (folder / _GIT_DIRECTORY).exists()
+        for folder in (current, *current.parents)
+        if folder.is_relative_to(root)
+    ):
+        return None
+    try:
+        os.chdir(root.parent)
+    except OSError:
+        logger.warning(_LOG_COULD_NOT_LEAVE_EDITOR_DIRECTORY, root, exc_info=True)
+        return None
+    logger.info(_LOG_LEFT_EDITOR_DIRECTORY, root, root.parent)
+    return root.parent
 
 
 @contextmanager
@@ -321,7 +370,7 @@ def _install_with_command(command: list[str]) -> None:
         vsix = Path(directory) / "gitlab-security-progress.vsix"
         write_vsix(vsix)
         try:
-            completed = subprocess.run(
+            completed = run_for_lifetime(
                 [*command, "--install-extension", str(vsix), "--force"],
                 check=False,
                 shell=False,
@@ -359,7 +408,7 @@ def _installed_version(
 ) -> str | None:
     """Ask the editor which version of this extension is installed, if any."""
     try:
-        completed = subprocess.run(
+        completed = run_for_lifetime(
             [*command, "--list-extensions", "--show-versions"],
             check=False,
             shell=False,
@@ -388,7 +437,7 @@ def _posix_process_tree() -> tuple[dict[int, tuple[int, str]], dict[int, Path]]:
     proc = Path("/proc")
     if proc.is_dir():
         return _linux_process_tree(proc)
-    completed = subprocess.run(
+    completed = run_for_lifetime(
         ["ps", "-axww", "-o", "pid=,ppid=,command="],
         check=False,
         shell=False,

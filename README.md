@@ -49,8 +49,10 @@ This is one chat request, not a terminal command. The workflow runs these
    Confirmed software-audit findings that were not selected for an AI fix are
    listed under **Software audit findings not fixed** with severity, location
    and problem, sorted by severity, and a link to the audit report. Each location
-   that names an existing checkout file links to that file and line from the
-   report's folder.
+   that names an existing checkout file links to that file and line with an
+   absolute `file:///...#L<line>` URI, as does the full-report link, so the links
+   open from the report file, its preview, and the same Markdown shown in the AI
+   chat, where a relative link has no base folder.
    All generated evidence and the redacted server log are then zipped under
    `~/softwareSecurityAuditReports/`. Only checkout log copies are removed.
    Reports and inspection state stay available and are also in the ZIP.
@@ -2178,6 +2180,61 @@ successful parent exit, rather than surviving to retain pipes or file locks.
 Cancellation and partial reader startup also terminate and reap the owned
 process tree and release its pipes, logs and job handle. Containment failures
 are explicit errors, not an uncontained fallback.
+
+MCP defines no shutdown request. A stdio client closes the server's stdin, then
+sends `SIGTERM`, then `SIGKILL`; on Windows a forced stop is `TerminateProcess`,
+which runs no Python cleanup. So helper processes the server starts outside the
+command runner — the approval and choice windows, the Windows progress console,
+and the editor CLI that lists and installs the progress extension — start
+suspended and join one server-lifetime kill-on-close job. Windows closes that
+job when the server dies for any reason and ends those helpers, so no window or
+editor CLI is left running to hold files during an editor update. If the job
+cannot be created or a helper cannot join it, a warning names the helper and it
+still runs. A normal exit also stops any short helper still running. On macOS
+and Linux, `SIGTERM` runs the same cleanup as Ctrl+C: engines close, owned
+windows and the console close, and HTTP clients are released; `SIGKILL` cannot
+be handled by any process.
+If the editor started the server with its working directory inside the editor's
+own installation folder (for example a window with no folder open), the server
+moves to that folder's parent and logs the move, because Windows cannot replace
+a folder that is a process's working directory. The installation folder holds no
+Git checkout, so checkout discovery is unchanged. VS Code starts MCP servers in
+the workspace folder by default, so this applies only to that edge case.
+
+### Interrupted runs (IDE shutdown or crash)
+
+A run owns its checkout through an operating-system lock on
+`.security-mcp/resume/owner.lock`. The OS releases that lock when the server
+process ends for any reason, so the next server can tell an interrupted run from
+one still active in another editor window, which is never offered for
+recovery. Each time a job finishes, the server saves
+`.security-mcp/resume/checkpoint.json`: the complete run state and the content
+of every changed checkout file. A finished run, an aborted run, or a new run
+removes it. A checkpoint whose changed files exceed 64 MiB keeps no content; that
+run can be aborted but not resumed.
+
+When the IDE restarts, a native Windows window asks **Continue**, **Abort**, or
+**Decide later**. Until the user decides, every tool call except
+`get_run_status` returns `PRIOR_RUN_INTERRUPTED`, and the AI asks the user and
+calls `resolve_interrupted_run(action="continue"|"abort")`.
+
+- **Continue** is refused if the branch or HEAD moved since the interruption.
+  Otherwise it restores the checkpoint: files the half-done job changed go back
+  to the end of the previous job (tracked files through
+  `git restore --source=HEAD`, new files removed), and that job restarts with its
+  earlier jobs and human approvals kept. During the software audit, saved
+  receipts and a finished report are kept; selected audit fixes are chosen
+  again. The audit prompt, fix rules and report guide are sent again, because
+  the new AI session does not have them. The result names `next_tool`.
+- **Abort** moves every change outside `.security-mcp` into one git stash named
+  `gitlab-security-mcp aborted run <YYYY-MM-DDTHHMMSSZ>`, switches to `main`,
+  deletes the run's own security branch only when `git branch -d` accepts it,
+  and resets the run state. The checkout is then ready for
+  `run gitlab-security on this repo`. Restore the edits with `git stash pop`.
+
+These are the only Git forms recovery adds to the allowlist: that exact stash
+command, a one-file literal `restore` from `HEAD` outside `.security-mcp`, and
+`branch -d` of a dated security branch.
 Child processes do not receive `GITLAB_TOKEN`,
 `GITLAB_PERSONAL_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `NVD_API_KEY`.
 Other environment variables, including a private-registry token the build

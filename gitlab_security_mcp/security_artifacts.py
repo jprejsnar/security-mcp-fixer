@@ -60,6 +60,9 @@ _ARCHIVE_GENERATED_NAMES = {
     "no-tests-v1.init.gradle",
 }
 _REPORTS_DIRECTORY = "reports"
+_LOG_STALE_REPORTS_SKIPPED = (
+    "Left %s report(s) from an earlier run out of the log archive: %s"
+)
 _AUDIT_REPORT_DIRECTORY = "software-audit"
 _RAISE_UNSAFE_AUDIT_REPORT = "The software audit report is not an ordinary file"
 _LOG_STARTING_A_CLEAN_REUSED_BRANCH_AFTER_PRIOR = "Starting a clean reused branch after %s prior log errors; removing only generated untracked artifacts."
@@ -358,7 +361,7 @@ def _is_unresolved_report(relative: Path) -> bool:
 
 
 def _archive_snapshot(
-    repo_root: Path, reports: set[str] | None = None
+    repo_root: Path, reports: set[str] | None = None, *, log_stale: bool = False
 ) -> dict[Path, tuple[int, int, int]]:
     """Include generated evidence and all logs, but not user policies or unknown files.
 
@@ -367,6 +370,7 @@ def _archive_snapshot(
     """
     root = repo_root / ".security-mcp"
     selected = {}
+    stale = []
     for path, info in sorted(_snapshot(root).items()):
         relative = path.relative_to(root)
         if (
@@ -375,6 +379,7 @@ def _archive_snapshot(
             and relative.parts[0] == _REPORTS_DIRECTORY
             and relative.name not in reports
         ):
+            stale.append(relative.name)
             continue
         if (
             _generated(relative.as_posix())
@@ -383,6 +388,8 @@ def _archive_snapshot(
             or relative.as_posix() in _ARCHIVE_GENERATED_NAMES
         ):
             selected[path] = info
+    if stale and log_stale:
+        logger.info(_LOG_STALE_REPORTS_SKIPPED, len(stale), ", ".join(stale))
     return selected
 
 
@@ -425,7 +432,7 @@ def archive_run_logs(
     root = repo_root / ".security-mcp"
     # A coalesced progress write landing mid-archive would change a hashed file.
     flush_pending()
-    snapshot = _archive_snapshot(repo_root, reports)
+    snapshot = _archive_snapshot(repo_root, reports, log_stale=True)
     audit_info = None
     if audit_report is not None:
         if not _ordinary_file(audit_report):

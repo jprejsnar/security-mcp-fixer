@@ -1138,6 +1138,149 @@ def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
     assert "secret-checkout" not in caplog.text
 
 
+def test_lifetime_helper_returns_output_and_enforces_check_and_timeout():
+    """The contained runner behaves like subprocess.run for the server's helpers."""
+    # Arrange
+    import subprocess
+    import sys
+
+    from gitlab_security_mcp.commands import run_for_lifetime
+
+    echo = [sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"]
+    failing = [sys.executable, "-c", "raise SystemExit(3)"]
+    slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    # Act
+    completed = run_for_lifetime(echo, input="ok", timeout=30)
+
+    # Assert
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "OK"
+    with pytest.raises(subprocess.CalledProcessError):
+        run_for_lifetime(failing, check=True, timeout=30)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_for_lifetime(slow, timeout=0.5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
+def test_helpers_die_when_the_server_is_force_killed():
+    """TerminateProcess runs no Python cleanup, so the job must end the helper."""
+    # Arrange
+    import subprocess
+    import sys
+    import time
+
+    owner = (
+        "import subprocess, sys, time\n"
+        "from gitlab_security_mcp.commands import (\n"
+        "    contain_for_lifetime, lifetime_creationflags)\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+        "    creationflags=lifetime_creationflags())\n"
+        "contain_for_lifetime(helper)\n"
+        "print(helper.pid, flush=True)\n"
+        "time.sleep(120)\n"
+    )
+    server = subprocess.Popen(
+        [sys.executable, "-c", owner],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    helper_pid = int(server.stdout.readline())
+
+    # Act
+    server.kill()
+    server.wait(timeout=30)
+    server.stdout.close()
+    deadline = time.monotonic() + 10
+    alive = True
+    while alive and time.monotonic() < deadline:
+        alive = (
+            str(helper_pid)
+            in subprocess.run(
+                ["tasklist", "/FI", f"PID eq {helper_pid}", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            ).stdout
+        )
+        if alive:
+            time.sleep(0.2)
+
+    # Assert
+    assert not alive
+
+
+@pytest.mark.parametrize(
+    ("args", "allowed"),
+    [
+        (
+            [
+                "stash",
+                "push",
+                "--include-untracked",
+                "--message",
+                "gitlab-security-mcp aborted run 2026-11-30T153000Z",
+                "--",
+                ".",
+                ":(exclude).security-mcp",
+            ],
+            True,
+        ),
+        (["stash", "push", "--include-untracked"], False),
+        (
+            [
+                "stash",
+                "push",
+                "--include-untracked",
+                "--message",
+                "anything",
+                "--",
+                ".",
+                ":(exclude).security-mcp",
+            ],
+            False,
+        ),
+        (["restore", "--source=HEAD", "--staged", "--worktree", "--", "a.txt"], True),
+        (["restore", "--source=HEAD", "--staged", "--worktree", "--", "*.txt"], False),
+        (
+            [
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                ".security-mcp/run-state.json",
+            ],
+            False,
+        ),
+        (["restore", "--source=HEAD", "--staged", "--worktree", "--", "../x"], False),
+        (["branch", "-d", "security-fixes-2026-11-30"], True),
+        (["branch", "-D", "security-fixes-2026-11-30"], False),
+        (["branch", "-d", "main"], False),
+    ],
+)
+def test_recovery_git_forms_are_exact(tmp_path, args, allowed):
+    """Recovery may stash, restore one literal file, and safely delete its branch only."""
+    # Arrange
+    argv = ["git", *args]
+
+    # Act
+    if allowed:
+        assert_allowed(argv, tmp_path)
+        refused = False
+    else:
+        with pytest.raises(PermissionError):
+            assert_allowed(argv, tmp_path)
+        refused = True
+
+    # Assert
+    assert refused is not allowed
+
+
 def test_repeated_identical_tool_catalog_is_not_charged_again(caplog, monkeypatch):
     """A host that lists tools before every call must not inflate the token log."""
     # Arrange

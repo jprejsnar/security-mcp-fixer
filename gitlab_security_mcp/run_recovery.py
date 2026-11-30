@@ -1,0 +1,603 @@
+"""Detect a run interrupted by an IDE shutdown or crash, then resume or abort it.
+
+A run claims an operating-system file lock for as long as its server process
+owns it. The OS releases that lock when the process ends for any reason, so a
+later server that can take the lock while a checkpoint exists knows the run
+was interrupted rather than still active in another editor window.
+
+When a job finishes, the server saves a checkpoint: the complete in-memory run
+state plus the exact content of every changed checkout file. Resuming puts the
+checkout back to that checkpoint, which undoes only the half-done job's edits,
+and restarts that job. Aborting moves every change into one named git stash,
+returns to main, deletes the run's own merged branch, and resets the run state.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import sys
+import threading
+from dataclasses import fields
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from gitlab_security_mcp import __version__
+from gitlab_security_mcp.git_ops import is_metadata_path
+from gitlab_security_mcp.progress import publish
+from gitlab_security_mcp.state import RunState
+from gitlab_security_mcp.util import (
+    GIT_OPERATION_FAILURES,
+    atomic_write_text,
+    log_unexpected,
+)
+
+if TYPE_CHECKING:
+    from gitlab_security_mcp.engine import Engine
+
+logger = logging.getLogger("gitlab_security_mcp")
+
+RESUME_DIRECTORY = Path(".security-mcp") / "resume"
+_CHECKPOINT_NAME = "checkpoint.json"
+_OWNER_LOCK_NAME = "owner.lock"
+_CHECKPOINT_FORMAT = 1
+_LOCK_BYTES = 1
+# A checkpoint that would copy more changed-file content than this is saved
+# without it; that run can still be aborted but not resumed.
+MAX_CHECKPOINT_FILE_BYTES = 64 * 1024 * 1024
+_MAIN_BRANCH = "main"
+_ABORT_STASH_MESSAGE = "gitlab-security-mcp aborted run {}"
+_WORKFLOW_TASK = "workflow"
+_JOB_LABEL = "Job {}/{}: {}"
+_AUDIT_JOB = 6
+_DOWNLOAD_JOB = 2
+_DONE_JOB_STATUSES = {"FINISHED", "SKIPPED", "FAILED"}
+_AUDIT_REVIEW_STATUSES = {
+    "GENERATE_AUDIT_REPORT",
+    "AUDIT_IN_PROGRESS",
+    "AUDIT_INCOMPLETE",
+}
+_AUDIT_REPORT_STATUSES = {
+    "AUDIT_REPORT_GENERATED",
+    "SELECTION_REQUIRED",
+    "FIX_FROM_AUDIT_REPORT",
+    "ITEMS_REQUIRED",
+}
+# Delivery markers describe what the previous AI session already holds.
+_AUDIT_DELIVERY_KEYS = (
+    "prompt_delivered",
+    "fix_rules_delivered",
+    "report_guide_delivered",
+    "candidate_notes_sha256",
+)
+_AUDIT_FIX_KEYS = ("selected_items", "report_hash", "choice")
+_NEXT_TOOL = {
+    _DOWNLOAD_JOB: "list_security_findings",
+    _AUDIT_JOB: "choose_software_audit_action",
+}
+_DEFAULT_NEXT_TOOL = "complete_security_run"
+_RESUMED_JOB_MESSAGE = (
+    "Resumed after the IDE closed or crashed; this job restarts from its beginning."
+)
+_RESUMED_MESSAGE = (
+    "The interrupted run was resumed at job {job} ({label}). Files the half-done "
+    "job changed were put back to the end of the previous job, and that job "
+    "restarts. Call {tool} with this repo_root to continue. Earlier jobs and "
+    "their human approvals are kept."
+)
+_ABORTED_MESSAGE = (
+    "The interrupted run was aborted and the checkout is clean on {branch}. Say "
+    "'run gitlab-security on this repo' to start a new run."
+)
+_STASHED_MESSAGE = (
+    " The prior run's file changes were saved in the git stash '{stash}'; "
+    "use 'git stash list' and 'git stash pop' to recover them."
+)
+_ASK_MESSAGE = (
+    "A gitlab-security run on this checkout was interrupted at job {job} "
+    "({label}), probably because the IDE closed or crashed. Ask the user whether "
+    "to continue that run or abort it, in one question, and do not call any "
+    "other tool first. Then call resolve_interrupted_run(action='continue' or "
+    "'abort', repo_root=...). Continue restarts only the interrupted job; abort "
+    "stashes the run's edits and leaves a clean checkout on main."
+)
+_RAISE_CHECKOUT_MOVED = (
+    "The checkout changed after the interruption (branch {branch}, HEAD {head}; "
+    "the run was on {saved_branch} at {saved_head}). Resume is refused so no "
+    "newer work is overwritten; abort the run instead."
+)
+_RAISE_GIT_OPERATION = (
+    "A git {operation} is in progress. Finish or abort it, then try again."
+)
+_RAISE_NOT_RESTORABLE = (
+    "The checkpoint did not keep file contents because they exceeded the size "
+    "limit, so the run cannot be resumed; abort it instead."
+)
+_RAISE_UNSAFE_PATH = "Refusing to restore a path outside the checkout: {}"
+_LOG_CHECKPOINT_FAILED = (
+    "Could not save the interrupted-run checkpoint for %s; resume will use the "
+    "previous checkpoint: %s"
+)
+_LOG_CHECKPOINT_UNREADABLE = "Ignoring an unreadable interrupted-run checkpoint %s: %s"
+_LOG_CHECKPOINT_TOO_LARGE = (
+    "Changed files under %s exceed %s bytes; this checkpoint can be aborted but "
+    "not resumed"
+)
+_LOG_OWNER_LOCK_FAILED = "Could not claim the run-owner lock for %s: %s"
+_LOG_RUN_ACTIVE_ELSEWHERE = (
+    "A run on %s is owned by another live server process; not prompting"
+)
+_LOG_CHECKPOINT_SAVED = (
+    "Saved interrupted-run checkpoint for %s at job %s (%s changed file(s), "
+    "restorable=%s)"
+)
+_LOG_CHECKPOINT_CLEAR_FAILED = (
+    "Could not remove the interrupted-run checkpoint for %s; a later server may "
+    "offer to resume a finished run: %s"
+)
+_LOG_INTERRUPTED_FOUND = (
+    "Interrupted run found on %s at job %s (%s); saved %s; waiting for the "
+    "user's continue or abort decision"
+)
+_LOG_RESUME_BLOCKED = "interrupted-run resume on {}"
+_LOG_ABORT_BLOCKED = "interrupted-run abort on {}"
+_LOG_RECOVERY_PUBLISH_FAILED = (
+    "Could not publish the interrupted-run outcome for %s to the progress view: %s"
+)
+_LOG_NO_CHECKPOINT = "No interrupted-run checkpoint for %s; %s refused"
+_LOG_RESUME_UNDONE = "Resume on %s put %s file(s) back to the last finished job: %s"
+_LOG_RESUMED = "Resumed interrupted run on %s at job %s; restored %s file(s)"
+_LOG_ABORTED = "Aborted interrupted run on %s; stash=%s branch_deleted=%s"
+_LOG_BRANCH_KEPT = "Kept security branch %s because Git reports unmerged work on it"
+
+_owned: dict[Path, int] = {}
+_owned_lock = threading.Lock()
+
+
+def _resume_directory(root: Path) -> Path:
+    """Return the checkout's recovery folder."""
+    return root / RESUME_DIRECTORY
+
+
+def _lock(handle: int) -> None:
+    """Take an exclusive lock without waiting; raise OSError when another holds it."""
+    os.lseek(handle, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, _LOCK_BYTES)
+        return
+    import fcntl
+
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(handle: int) -> None:
+    """Release a lock this process holds."""
+    os.lseek(handle, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, _LOCK_BYTES)
+        return
+    import fcntl
+
+    fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def claim_run(root: Path) -> bool:
+    """Own this checkout's run until release or process exit.
+
+    Returns False when another live server process owns it. The OS drops the
+    lock when this process ends, including a forced kill.
+    """
+    root = root.resolve()
+    with _owned_lock:
+        if root in _owned:
+            return True
+        directory = _resume_directory(root)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            handle = os.open(directory / _OWNER_LOCK_NAME, os.O_CREAT | os.O_RDWR)
+        except OSError as exc:
+            logger.warning(_LOG_OWNER_LOCK_FAILED, root, exc, exc_info=exc)
+            return False
+        try:
+            _lock(handle)
+        except OSError:
+            os.close(handle)
+            return False
+        _owned[root] = handle
+        return True
+
+
+def release_run(root: Path) -> None:
+    """Give up ownership of this checkout's run, if this process holds it."""
+    with _owned_lock:
+        handle = _owned.pop(root.resolve(), None)
+    if handle is None:
+        return
+    try:
+        _unlock(handle)
+    except OSError as exc:
+        logger.warning(_LOG_OWNER_LOCK_FAILED, root, exc, exc_info=exc)
+    finally:
+        os.close(handle)
+
+
+def owns_run(root: Path) -> bool:
+    """Return whether this process currently owns the checkout's run."""
+    with _owned_lock:
+        return root.resolve() in _owned
+
+
+def _json_default(value: object) -> object:
+    """Encode the few non-JSON values the run state can hold."""
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, set | frozenset | tuple):
+        return list(value)
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(type(value).__name__)
+
+
+def _changed_file_contents(engine: Engine) -> tuple[dict[str, str | None], bool]:
+    """Copy every changed checkout file; None marks a deleted tracked file."""
+    contents: dict[str, str | None] = {}
+    total = 0
+    for path in engine.git.changed_paths():
+        target = engine.repo_root / path
+        if not target.is_file():
+            contents[path] = None
+            continue
+        data = target.read_bytes()
+        total += len(data)
+        if total > MAX_CHECKPOINT_FILE_BYTES:
+            logger.warning(
+                _LOG_CHECKPOINT_TOO_LARGE, engine.repo_root, MAX_CHECKPOINT_FILE_BYTES
+            )
+            return {}, False
+        contents[path] = base64.b64encode(data).decode("ascii")
+    return contents, True
+
+
+def write_checkpoint(engine: Engine) -> None:
+    """Save the state and changed files at a job boundary. Failure keeps the last one."""
+    try:
+        files, restorable = _changed_file_contents(engine)
+        checkpoint = {
+            "format": _CHECKPOINT_FORMAT,
+            "server_version": __version__,
+            "saved_at": datetime.now(UTC).isoformat(),
+            "state": {
+                item.name: getattr(engine.state, item.name) for item in fields(RunState)
+            },
+            "engine": {
+                "run_day": engine._run_day,
+                "reuse_branch_name": engine._reuse_branch_name,
+                "product_baseline": engine._product_baseline,
+            },
+            "git": {
+                "branch": engine.git.current_branch(),
+                "head": engine.git.head(),
+                "files": files,
+                "restorable": restorable,
+            },
+        }
+        text = json.dumps(checkpoint, default=_json_default, ensure_ascii=False)
+        directory = _resume_directory(engine.repo_root)
+        directory.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(directory / _CHECKPOINT_NAME, text)
+        logger.info(
+            _LOG_CHECKPOINT_SAVED,
+            engine.repo_root,
+            (engine.state.workflow or {}).get("current"),
+            len(files),
+            restorable,
+        )
+    except (*GIT_OPERATION_FAILURES, TypeError) as exc:
+        logger.warning(_LOG_CHECKPOINT_FAILED, engine.repo_root, exc, exc_info=exc)
+
+
+def clear_checkpoint(root: Path) -> None:
+    """Forget the checkpoint of a run that finished, was aborted, or was replaced.
+
+    A failure is logged, not raised, so it cannot fail the job that just ended.
+    """
+    try:
+        (_resume_directory(root) / _CHECKPOINT_NAME).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(_LOG_CHECKPOINT_CLEAR_FAILED, root, exc, exc_info=exc)
+
+
+def _read_checkpoint(root: Path) -> dict | None:
+    """Return the saved checkpoint, or None when there is none or it is unusable."""
+    path = _resume_directory(root) / _CHECKPOINT_NAME
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning(_LOG_CHECKPOINT_UNREADABLE, path, exc, exc_info=exc)
+        return None
+    if not isinstance(data, dict) or data.get("format") != _CHECKPOINT_FORMAT:
+        found = data.get("format") if isinstance(data, dict) else type(data).__name__
+        logger.warning(_LOG_CHECKPOINT_UNREADABLE, path, f"format {found}")
+        return None
+    return data
+
+
+def _job(checkpoint: dict) -> tuple[int, str]:
+    """Return the interrupted job number and label."""
+    workflow = checkpoint["state"].get("workflow") or {}
+    number = int(workflow.get("current") or _DOWNLOAD_JOB)
+    jobs = workflow.get("jobs") or []
+    label = jobs[number - 1]["label"] if len(jobs) >= number else str(number)
+    return number, label
+
+
+def interrupted_run(root: Path) -> dict | None:
+    """Describe an interrupted run on this checkout, or None.
+
+    None also covers a run this process owns and a run another live server
+    process owns, so an active editor window is never asked about its run.
+    """
+    root = root.resolve()
+    if owns_run(root):
+        return None
+    checkpoint = _read_checkpoint(root)
+    if checkpoint is None:
+        return None
+    if not claim_run(root):
+        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
+        return None
+    release_run(root)
+    number, label = _job(checkpoint)
+    logger.info(_LOG_INTERRUPTED_FOUND, root, number, label, checkpoint.get("saved_at"))
+    return {
+        "status": "PRIOR_RUN_INTERRUPTED",
+        "repo_root": str(root),
+        "interrupted_job": number,
+        "job": label,
+        "saved_at": checkpoint.get("saved_at"),
+        "branch": checkpoint["git"].get("branch"),
+        "resumable": bool(checkpoint["git"].get("restorable")),
+        "choices": ["continue", "abort"],
+        "next_tool": "resolve_interrupted_run",
+        "message": _ASK_MESSAGE.format(job=number, label=label),
+    }
+
+
+def _safe_target(root: Path, relative: str) -> Path:
+    """Resolve a checkout-relative file, refusing metadata and escapes."""
+    target = (root / relative).resolve()
+    if not target.is_relative_to(root) or is_metadata_path(relative):
+        raise ValueError(_RAISE_UNSAFE_PATH.format(relative))
+    return target
+
+
+def _restore_files(engine: Engine, saved: dict[str, str | None]) -> list[str]:
+    """Put the checkout back to the checkpoint and return the paths undone."""
+    root = engine.repo_root.resolve()
+    undone = []
+    for path, untracked in engine.git.changed_paths().items():
+        if path in saved:
+            continue
+        undone.append(path)
+        if untracked:
+            _safe_target(root, path).unlink(missing_ok=True)
+        else:
+            engine.git.restore_from_head(path)
+    for path, encoded in saved.items():
+        target = _safe_target(root, path)
+        if encoded is None:
+            target.unlink(missing_ok=True)
+            continue
+        data = base64.b64decode(encoded)
+        if target.is_file() and target.read_bytes() == data:
+            continue
+        undone.append(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return sorted(set(undone))
+
+
+def _resumed_audit(root: Path, saved: dict, current_job: int) -> dict:
+    """Keep the latest audit receipts and report, and resend what a new AI lacks.
+
+    Audit review is read-only, so its receipts are taken from the newer
+    inspection file. Selected audit fixes restart, so the human chooses again.
+    """
+    audit = dict(saved)
+    if current_job == _AUDIT_JOB:
+        try:
+            latest = (
+                json.loads(
+                    (root / ".security-mcp" / "run-state.json").read_text(
+                        encoding="utf-8"
+                    )
+                ).get("software_audit")
+                or {}
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(_LOG_CHECKPOINT_UNREADABLE, root, exc, exc_info=exc)
+            latest = {}
+        status = latest.get("status")
+        if status in _AUDIT_REVIEW_STATUSES:
+            audit = dict(latest)
+        elif status in _AUDIT_REPORT_STATUSES and latest.get("report_complete"):
+            audit = {
+                key: value
+                for key, value in latest.items()
+                if key not in _AUDIT_FIX_KEYS
+            }
+            audit["status"] = "AUDIT_REPORT_GENERATED"
+    for key in _AUDIT_DELIVERY_KEYS:
+        audit.pop(key, None)
+    return audit
+
+
+def resume_run(engine: Engine) -> dict[str, Any]:
+    """Continue an interrupted run at the job it was in."""
+    root = engine.repo_root.resolve()
+    checkpoint = _read_checkpoint(root)
+    if checkpoint is None:
+        logger.info(_LOG_NO_CHECKPOINT, root, "resume")
+        return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
+    if not claim_run(root):
+        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
+        return {"status": "RUN_ACTIVE_ELSEWHERE", "repo_root": str(root)}
+    try:
+        saved_git = checkpoint["git"]
+        if not saved_git.get("restorable"):
+            raise ValueError(_RAISE_NOT_RESTORABLE)
+        operation = engine.git.in_progress_operation()
+        if operation:
+            raise ValueError(_RAISE_GIT_OPERATION.format(operation=operation))
+        branch, head = engine.git.current_branch(), engine.git.head()
+        if branch != saved_git["branch"] or head != saved_git["head"]:
+            raise ValueError(
+                _RAISE_CHECKOUT_MOVED.format(
+                    branch=branch or "detached",
+                    head=head,
+                    saved_branch=saved_git["branch"],
+                    saved_head=saved_git["head"],
+                )
+            )
+        with engine._lock:
+            undone = _restore_files(engine, saved_git["files"])
+            known = {item.name for item in fields(RunState)}
+            state = RunState(
+                **{
+                    key: value
+                    for key, value in checkpoint["state"].items()
+                    if key in known and key != "server_version"
+                }
+            )
+            number, label = _job(checkpoint)
+            state.software_audit = _resumed_audit(root, state.software_audit, number)
+            jobs = state.workflow.get("jobs") or []
+            if len(jobs) >= number:
+                jobs[number - 1].update(status="RUNNING", message=_RESUMED_JOB_MESSAGE)
+            extras = checkpoint.get("engine") or {}
+            run_day = extras.get("run_day")
+            engine.state = state
+            engine._run_day = date.fromisoformat(run_day) if run_day else None
+            engine._reuse_branch_name = extras.get("reuse_branch_name")
+            engine._product_baseline = extras.get("product_baseline")
+            engine._fix_selection_snapshot = None
+            engine._source_documentation_key = object()
+            engine._remember()
+    except (*GIT_OPERATION_FAILURES, KeyError, TypeError) as exc:
+        log_unexpected(exc, _LOG_RESUME_BLOCKED.format(root))
+        release_run(root)
+        return {
+            "status": "RESUME_BLOCKED",
+            "repo_root": str(root),
+            "reason": str(exc),
+            "next_tool": "resolve_interrupted_run",
+            "message": "Offer the user to abort the interrupted run instead.",
+        }
+    tool = _NEXT_TOOL.get(number, _DEFAULT_NEXT_TOOL)
+    _publish(engine, number, label, _RESUMED_JOB_MESSAGE, "RUNNING")
+    logger.info(_LOG_RESUMED, root, number, len(saved_git["files"]))
+    if undone:
+        logger.info(_LOG_RESUME_UNDONE, root, len(undone), ", ".join(undone))
+    return {
+        "status": "RUN_RESUMED",
+        "repo_root": str(root),
+        "current_job": number,
+        "job": label,
+        "next_tool": tool,
+        "undone_files": undone,
+        "message": _RESUMED_MESSAGE.format(job=number, label=label, tool=tool),
+    }
+
+
+def abort_run(engine: Engine) -> dict[str, Any]:
+    """Stash the interrupted run's edits, return to main, and reset the run."""
+    root = engine.repo_root.resolve()
+    checkpoint = _read_checkpoint(root)
+    if not claim_run(root):
+        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
+        return {"status": "RUN_ACTIVE_ELSEWHERE", "repo_root": str(root)}
+    try:
+        operation = engine.git.in_progress_operation()
+        if operation:
+            raise ValueError(_RAISE_GIT_OPERATION.format(operation=operation))
+        stash = None
+        if engine.git.changed_paths():
+            stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
+            stash = _ABORT_STASH_MESSAGE.format(stamp)
+            engine.git.stash_aborted_run(stash)
+        saved_state = (checkpoint or {}).get("state") or {}
+        run_branch = saved_state.get("branch_name")
+        created = not ((checkpoint or {}).get("engine") or {}).get("reuse_branch_name")
+        branch = engine.git.current_branch()
+        if run_branch and branch == run_branch:
+            engine.git.checkout_main()
+            branch = _MAIN_BRANCH
+        deleted = False
+        if run_branch and created and branch != run_branch:
+            deleted = engine.git.delete_merged_branch(run_branch)
+            if not deleted:
+                logger.info(_LOG_BRANCH_KEPT, run_branch)
+        with engine._lock:
+            engine.state = RunState()
+            engine._run_day = None
+            engine._reuse_branch_name = None
+            engine._product_baseline = None
+            engine._fix_selection_snapshot = None
+            engine._remember()
+        clear_checkpoint(root)
+    except GIT_OPERATION_FAILURES as exc:
+        log_unexpected(exc, _LOG_ABORT_BLOCKED.format(root))
+        release_run(root)
+        return {
+            "status": "ABORT_BLOCKED",
+            "repo_root": str(root),
+            "reason": str(exc),
+        }
+    release_run(root)
+    message = _ABORTED_MESSAGE.format(branch=branch or _MAIN_BRANCH)
+    if stash:
+        message += _STASHED_MESSAGE.format(stash=stash)
+    _publish(engine, 1, "Prior run aborted", message, "FINISHED")
+    logger.info(_LOG_ABORTED, root, stash, deleted)
+    return {
+        "status": "PRIOR_RUN_ABORTED",
+        "repo_root": str(root),
+        "stash": stash,
+        "branch": branch,
+        "branch_deleted": deleted,
+        "message": message,
+    }
+
+
+def _publish(engine: Engine, number: int, label: str, message: str, status: str):
+    """Show the recovery outcome in the editor progress view."""
+    from gitlab_security_mcp.workflow import JOB_COUNT
+
+    jobs = (engine.state.workflow or {}).get("jobs")
+    finished = sum(job["status"] in _DONE_JOB_STATUSES for job in jobs or [])
+    try:
+        publish(
+            engine.repo_root,
+            _WORKFLOW_TASK,
+            _JOB_LABEL.format(number, JOB_COUNT, label),
+            message,
+            status=status,
+            completed=finished,
+            total=JOB_COUNT,
+            unit="jobs finished",
+            jobs=jobs,
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            _LOG_RECOVERY_PUBLISH_FAILED, engine.repo_root, exc, exc_info=exc
+        )

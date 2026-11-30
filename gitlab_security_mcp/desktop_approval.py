@@ -11,6 +11,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from gitlab_security_mcp.commands import (
+    contain_for_lifetime,
+    lifetime_creationflags,
+    run_for_lifetime,
+)
+
 _RAISE_THE_SOFTWARE_AUDIT_CHOICE_WINDOW_EXITED_WITH_CODE = (
     "The software-audit choice window exited with code {}: {}"
 )
@@ -451,7 +457,7 @@ def _run_powershell_json(
     diagnostics: str,
 ) -> object:
     """Run one window script and return the last JSON value it wrote."""
-    completed = subprocess.run(
+    completed = run_for_lifetime(
         _powershell_launch(script),
         input=json.dumps(payload, ensure_ascii=True),
         capture_output=True,
@@ -514,8 +520,9 @@ async def open_dialog(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=lifetime_creationflags(subprocess.CREATE_NO_WINDOW),
     )
+    contain_for_lifetime(process)
     dialog = DesktopApproval(process)
     logger.info(
         _LOG_STARTING_APPROVAL_WINDOW,
@@ -599,8 +606,9 @@ async def open_choice(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=lifetime_creationflags(subprocess.CREATE_NO_WINDOW),
     )
+    contain_for_lifetime(process)
     dialog = DesktopApproval(process, frozenset(item["id"] for item in choices))
     return await _show_ready_window(
         process,

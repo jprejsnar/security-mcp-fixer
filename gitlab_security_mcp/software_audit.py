@@ -319,6 +319,10 @@ _LOG_GITIGNORE_UNAVAILABLE = (
     "Could not apply .gitignore to the software audit inventory under %s; "
     "no file was excluded on that basis: %s"
 )
+_LOG_GITIGNORE_EXCLUDED = (
+    "Excluded %s untracked file(s) that .gitignore ignores from the software "
+    "audit under %s"
+)
 _gitignore_lock = threading.Lock()
 _gitignore_cache: dict[tuple, frozenset[str]] = {}
 # Dockerfile, Dockerfile.prod, app.dockerfile, and Containerfile variants.
@@ -528,6 +532,8 @@ def _gitignored(root: Path, paths: list[str], files: list[Path]) -> set[str]:
                 ignored = frozenset(
                     name for name in result.stdout.split("\0") if name
                 ) & frozenset(paths)
+                if ignored:
+                    logger.info(_LOG_GITIGNORE_EXCLUDED, len(ignored), root)
             else:
                 logger.warning(
                     _LOG_GITIGNORE_UNAVAILABLE,

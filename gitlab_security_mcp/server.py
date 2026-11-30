@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -45,10 +46,18 @@ from mcp.types import (
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, Field, WithJsonSchema, create_model
 
-from gitlab_security_mcp import __version__, desktop_approval, workflow
+from gitlab_security_mcp import __version__, desktop_approval, run_recovery, workflow
 from gitlab_security_mcp.ai_source_review import SourceEvidence, cited_lines
-from gitlab_security_mcp.commands import progress_sink
-from gitlab_security_mcp.engine import NOT_FALSE_POSITIVE, Engine
+from gitlab_security_mcp.commands import (
+    contain_for_lifetime,
+    lifetime_creationflags,
+    progress_sink,
+)
+from gitlab_security_mcp.engine import (
+    NOT_FALSE_POSITIVE,
+    Engine,
+    _workspace_checkout,
+)
 from gitlab_security_mcp.progress import publish as publish_editor_progress
 from gitlab_security_mcp.progress_extension import (
     install_progress_extension,
@@ -174,6 +183,10 @@ INSTRUCTIONS = """
 Local-only GitLab security remediation. One checkout per run. Pass the same
 absolute repo_root when more than one checkout is active. ${workspaceFolder}
 is not a path. Do not construct a separate Engine or resume from saved JSON.
+If any tool returns PRIOR_RUN_INTERRUPTED, a run was cut off when the IDE
+closed or crashed: ask the user once whether to continue or abort it, then call
+resolve_interrupted_run with that answer. After RUN_RESUMED call its next_tool;
+after PRIOR_RUN_ABORTED the user can start a new run.
 A request to run gitlab-security on this repo uses seven sequential jobs:
 1. Pre-checks: run_prechecks, pull_main_twice, create_security_branch.
 2. Download: list_security_findings.
@@ -641,13 +654,14 @@ def _open_progress_console() -> _ProgressConsole | None:
             encoding="utf-8",
             errors="replace",
             shell=False,
-            creationflags=getattr(
-                subprocess, "CREATE_NEW_CONSOLE", _CREATE_NEW_CONSOLE
+            creationflags=lifetime_creationflags(
+                getattr(subprocess, "CREATE_NEW_CONSOLE", _CREATE_NEW_CONSOLE)
             ),
         )
     except OSError as exc:
         logger.warning(_LOG_PROGRESS_CONSOLE_OPEN_FAILED, exc, exc_info=True)
         return None
+    contain_for_lifetime(process)
     console = _ProgressConsole(process)
     console.write("GitLab Security Progress: waiting for tool calls.")
     return console
@@ -1148,6 +1162,22 @@ async def _progress_middleware(
         return listed
     if context.method != "tools/call":
         return await call_next(context)
+    params = getattr(context, "params", None) or {}
+    notice = await asyncio.to_thread(
+        _recovery_notice, params.get("name"), params.get("arguments")
+    )
+    if notice is not None:
+        # An interrupted run needs the human's decision before any other tool runs.
+        recovery = CallToolResult(
+            content=[TextContent(text=json.dumps(notice, ensure_ascii=False))],
+            structured_content=notice,
+        )
+        log_ai_tokens(
+            str(params.get("name") or "tools/call"),
+            recovery,
+            arguments=params.get("arguments"),
+        )
+        return recovery
     global _progress_calls, _progress_console_enabled
     with _progress_console_lock:
         _progress_calls += 1
@@ -1403,6 +1433,138 @@ def _engine_for(repo_root: str | None) -> Engine:
                 return existing
         _engines[created.repo_root] = created
         return created
+
+
+_RECOVERY_EXEMPT_TOOLS = {"resolve_interrupted_run", "get_run_status"}
+_RECOVERY_ACTIONS = {"continue", "abort"}
+_RECOVERY_THREAD = "interrupted-run-recovery"
+_RECOVERY_WINDOW_TITLE = "GitLab security run was interrupted"
+_RECOVERY_WINDOW_MESSAGE = (
+    "A gitlab-security run on {root} stopped at job {job} ({label}) when the IDE "
+    "closed or crashed. Continue restarts only that job and keeps earlier jobs "
+    "and approvals. Abort saves the run's edits in a git stash and leaves a "
+    "clean checkout on main."
+)
+_RECOVERY_CHOICES = (
+    {"id": "continue", "label": "Continue the interrupted run"},
+    {"id": "abort", "label": "Abort it and clean the checkout"},
+    {"id": "later", "label": "Decide later (the AI will ask)"},
+)
+_RAISE_UNKNOWN_RECOVERY_ACTION = "action must be 'continue' or 'abort'"
+_LOG_RECOVERY_WINDOW_FAILED = "Interrupted-run recovery window failed for %s"
+_LOG_RECOVERY_DECISION = "Interrupted run on %s: %s chose %s; outcome %s"
+_LOG_RECOVERY_WINDOW_DEFERRED = (
+    "Interrupted-run window on %s closed with %s; the AI will ask on the next request"
+)
+_LOG_RECOVERY_HELD_TOOL = (
+    "Held tool %s on %s until the user decides about the interrupted run"
+)
+_LOG_RECOVERY_NOTICE_DELIVERED = "Reported the resumed run on %s to tool %s"
+_RECOVERY_CHECK = "interrupted-run check before tool {}"
+_SOURCE_WINDOW = "the startup window"
+_SOURCE_TOOL = "resolve_interrupted_run"
+_NO_INTERRUPTED_RUN = {
+    "status": "NO_INTERRUPTED_RUN",
+    "message": "No interrupted run needs a decision on this checkout.",
+}
+# A choice made in the startup window is reported once to the next tool call,
+# so the AI learns the run resumed instead of starting a new one.
+_resume_notices: dict[Path, dict[str, Any]] = {}
+_resume_notices_lock = threading.Lock()
+
+
+def _resolve_recovery(
+    repo_root: str | None, action: str, source: str = _SOURCE_TOOL
+) -> dict[str, Any]:
+    """Apply the human's continue or abort decision to one checkout."""
+    if action not in _RECOVERY_ACTIONS:
+        raise ValueError(_RAISE_UNKNOWN_RECOVERY_ACTION)
+    selected = _engine_for(repo_root)
+    with _resume_notices_lock:
+        _resume_notices.pop(selected.repo_root, None)
+    if run_recovery.interrupted_run(selected.repo_root) is None:
+        result = {**_NO_INTERRUPTED_RUN, "repo_root": str(selected.repo_root)}
+    elif action == "continue":
+        result = run_recovery.resume_run(selected)
+    else:
+        result = run_recovery.abort_run(selected)
+    logger.info(
+        _LOG_RECOVERY_DECISION, selected.repo_root, source, action, result["status"]
+    )
+    return result
+
+
+def _recovery_root(arguments: object) -> Path | None:
+    """Name the checkout a tool call targets, without creating an engine."""
+    root = arguments.get("repo_root") if isinstance(arguments, dict) else None
+    if isinstance(root, str) and root and "${" not in root:
+        return Path(root).expanduser().resolve()
+    with _registry_lock:
+        if len(_engines) == 1:
+            return next(iter(_engines))
+    return _workspace_checkout()
+
+
+def _recovery_notice(name: object, arguments: object) -> dict[str, Any] | None:
+    """Return a decision the AI must act on before this tool runs, if any.
+
+    A failure of this check is logged and lets the tool run, so recovery can
+    never block normal work.
+    """
+    if name in _RECOVERY_EXEMPT_TOOLS:
+        return None
+    try:
+        root = _recovery_root(arguments)
+        if root is None:
+            return None
+        with _resume_notices_lock:
+            notice = _resume_notices.pop(root, None)
+        if notice is not None:
+            logger.info(_LOG_RECOVERY_NOTICE_DELIVERED, root, name)
+            return notice
+        notice = run_recovery.interrupted_run(root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        log_unexpected(exc, _RECOVERY_CHECK.format(name))
+        return None
+    if notice is not None:
+        logger.info(_LOG_RECOVERY_HELD_TOOL, name, root)
+    return notice
+
+
+def _offer_recovery_window() -> None:
+    """Ask in a native window, at server start, about an interrupted run here.
+
+    Runs on a daemon thread so the MCP handshake is never blocked. Without a
+    Windows desktop the AI asks on the next request instead.
+    """
+    root = _workspace_checkout()
+    try:
+        if root is None or not desktop_approval.available():
+            return
+        info = run_recovery.interrupted_run(root)
+        if info is None:
+            return
+        choices = [
+            choice
+            for choice in _RECOVERY_CHOICES
+            if info["resumable"] or choice["id"] != "continue"
+        ]
+        action = desktop_approval.ask_choice(
+            _RECOVERY_WINDOW_TITLE,
+            _RECOVERY_WINDOW_MESSAGE.format(
+                root=root, job=info["interrupted_job"], label=info["job"]
+            ),
+            choices,
+        )
+        if action not in _RECOVERY_ACTIONS:
+            logger.info(_LOG_RECOVERY_WINDOW_DEFERRED, root, action)
+            return
+        result = _resolve_recovery(str(root), action, _SOURCE_WINDOW)
+        if result["status"] == "RUN_RESUMED":
+            with _resume_notices_lock:
+                _resume_notices[root] = result
+    except Exception:
+        logger.exception(_LOG_RECOVERY_WINDOW_FAILED, root)
 
 
 _FINDING_INDEX_NOTE = (
@@ -5196,6 +5358,33 @@ def get_run_status(
 
 
 _PROGRESS_INSTALL_THREAD = "progress-extension-install"
+_LOG_SERVER_INTERRUPTED = (
+    "Server stopped by SIGTERM or Ctrl+C; closing engines, windows and the console"
+)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Resolve interrupted run",
+        read_only_hint=False,
+        destructive_hint=True,
+        open_world_hint=False,
+    )
+)
+def resolve_interrupted_run(
+    action: Literal["continue", "abort"], repo_root: str | None = None
+) -> dict[str, Any]:
+    """Apply the user's continue/abort answer to PRIOR_RUN_INTERRUPTED."""
+    try:
+        return _resolve_recovery(repo_root, action)
+    except Exception as exc:
+        logger.exception(_LOG_TOOL_FAILED, "resolve_interrupted_run")
+        return {
+            "status": "ERROR",
+            "stage": "resolve_interrupted_run",
+            "error": str(exc),
+            "server_cwd": os.getcwd(),
+        }
 
 
 def main() -> None:
@@ -5209,8 +5398,22 @@ def main() -> None:
         name=_PROGRESS_INSTALL_THREAD,
         daemon=True,
     ).start()
+    # Ask about a run the last IDE session left unfinished, without blocking MCP.
+    threading.Thread(
+        target=_offer_recovery_window,
+        name=_RECOVERY_THREAD,
+        daemon=True,
+    ).start()
+    # MCP has no shutdown message. A stdio client closes stdin, then sends
+    # SIGTERM; run the same cleanup as Ctrl+C instead of dying mid-write. On
+    # Windows termination cannot be caught, so the server-lifetime job object
+    # ends helper windows and children instead.
+    if os.name != "nt":
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         mcp.run(transport="stdio")
+    except KeyboardInterrupt:
+        logger.info(_LOG_SERVER_INTERRUPTED)
     finally:
         try:
             _close_engine()
