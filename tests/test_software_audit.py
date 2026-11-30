@@ -1587,6 +1587,8 @@ def test_high_risk_receipt_accepts_explained_none_or_candidates(tmp_path):
         ("src/api/UserControllerTest.java", None),
         ("src/core/mocks/mock_queries.json", None),
         ("src/latest.ts", None),
+        ("src/features/patient-activities/list.component.ts", "patient"),
+        ("src/features/patient-activities/list.component.scss", None),
     ],
 )
 def test_high_risk_paths_are_forced_and_tests_are_exempt(path, reason):
@@ -1843,6 +1845,8 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
         )
     )
     unexplained = _receipt("b.py", risk="high")
+    malformed = _receipt("c.py")
+    malformed["checklist"]["iso8601_datetime"] = "startFrom has no offset."
 
     # Act
     result = asyncio.run(
@@ -1851,7 +1855,7 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
             str(engine.repo_root),
             progress={
                 "message": "batch",
-                "files": [_receipt("a.py"), unexplained],
+                "files": [_receipt("a.py"), unexplained, malformed],
                 "completed_phases": ["data_access"],
             },
         )
@@ -1861,15 +1865,65 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
     assert result["status"] == "ERROR"
     assert [item.get("path") for item in result["rejected_receipts"]] == [
         "b.py",
+        "c.py",
         None,
     ]
-    assert result["rejected_receipts"][1]["phase"] == "data_access"
+    assert "iso8601_datetime" in result["rejected_receipts"][1]["reason"]
+    assert result["rejected_receipts"][2]["phase"] == "data_access"
     assert "next_sources" not in result and "next_files" not in result
     assert "resend only" in result["message"]
     saved = engine.state.software_audit["coverage"]
     assert set(saved["reviews"]) == {"a.py"}
     assert "data_access" not in saved["completed_phases"]
     assert result["progress"]["reviewed_files"] == 1
+
+
+def test_report_guide_is_sent_once_and_notes_only_when_changed(tmp_path, monkeypatch):
+    """A resume after the last batch must not resend the unchanged report material."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    (engine.repo_root / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+    _record_human_audit(engine)
+    root = str(engine.repo_root)
+
+    def progress(receipt):
+        """Submit one receipt through the tool."""
+        return asyncio.run(
+            server.choose_software_audit_action(
+                _context(),
+                root,
+                progress={
+                    "message": "batch",
+                    "generation_preflight_done": True,
+                    "files": [receipt],
+                },
+            )
+        )
+
+    changed = _receipt("app.py")
+    changed["checklist"]["general_defect"] = [{"line": 2, "note": "y is unused."}]
+
+    # Act
+    final = progress(_receipt("app.py"))
+    resumed = asyncio.run(server.choose_software_audit_action(_context(), root))
+    updated = progress(changed)
+
+    # Assert
+    assert final["report_guide"].startswith("## Severity")
+    assert final["candidate_notes"] == []
+    assert "report_guide" not in resumed and "candidate_notes" not in resumed
+    assert "already in context" in resumed["report_notes"]
+    assert "report_guide" not in updated
+    assert updated["candidate_notes"] == [
+        {
+            "path": "app.py",
+            "category": "general_defect",
+            "line": 2,
+            "note": "y is unused.",
+        }
+    ]
 
 
 def test_coverage_appendix_reports_scanner_only_paths_and_phase_reasons(tmp_path):

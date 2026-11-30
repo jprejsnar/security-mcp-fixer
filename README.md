@@ -779,7 +779,10 @@ These are character counts, **not billed token measurements**. Each tool call,
 `AI tokens` line. It estimates tokens at 4 characters each and splits that
 estimate across the areas a later change can shrink: instructions, tool catalog,
 audit prompt, fix rules, numbered source, cited source, progress, reports, and
-the remaining result. `billed_tokens` and `reasoning_tokens` are null because
+the remaining result. A host such as VS Code may run `tools/list` before every
+call; the catalog is charged on the first listing of each distinct catalog, and
+an identical repeat is logged as `tool_catalog_repeat` with zero tokens, so run
+totals reflect new host-facing text. `billed_tokens` and `reasoning_tokens` are null because
 this server does not receive the host model's prompt, completion, cache, or
 reasoning usage. Actual token and
 cost savings depend on the host, model, caching and workload. Required source
@@ -1454,7 +1457,9 @@ with the guard that rules it out, and at least one guard must be cited as
 non-test path whose name contains a trust-boundary, data-access, shared-state,
 or PHI word (for example `controller`, `auth`, `repository`, `query`, `client`,
 `worker`, `cache`, `patient`), and every container, nginx, CI, or SQL file, must
-be reviewed at `risk: "high"`; test, mock, and fixture paths are exempt. Its
+be reviewed at `risk: "high"`; test, mock, and fixture paths are exempt, and a
+path word does not force a stylesheet (`.css`, `.scss`, `.sass`, `.less`). A
+malformed checklist value rejects only that receipt. Its
 `checklist` gives each of the 13 categories (`security`, `performance`,
 `scalability`, `concurrency`, `locking`, `memory_cpu_growth`,
 `resource_lifetime`, `exception_handling`, `error_handling`, `deprecated_api`,
@@ -1474,7 +1479,9 @@ that follows the last receipt, so the report is written from durable notes
 instead of compacted context. That handoff also returns `report_guide`: the
 prompt's Severity, Examples, File and line links, and Output format sections, so
 a host whose context was compacted during a long review does not recover the
-whole prompt to write the report. After each accepted receipt batch the
+whole prompt to write the report. The guide is sent once per scan, and
+`candidate_notes` are resent only when they changed; a later resume or
+`AUDIT_INCOMPLETE` handoff says `report_notes` instead. After each accepted receipt batch the
 handoff sends a short `next_action` and a `generated_exclusion_count`; the full
 action and the exclusion list return on the first source batch, every resume,
 and the final handoff. `get_run_status(include_audit_details=True)` returns the
@@ -3666,7 +3673,10 @@ logs instead of silently publishing an incomplete archive.
 Fresh reused-branch cleanup retains logs until this final archive, including
 commands already run during prechecks, pulls, and branch preparation.
 Reports, run state, progress, the no-tests helper, and lint evidence stay in the repo
-and are included in the ZIP. The optional report is included under `software-audit/`
+and are included in the ZIP. Only this run's report files are archived: an
+unresolved or remediation report left by an earlier run, branch date, or the
+older unprefixed `unresolved-remediation.md` name stays in the checkout but is
+not shipped as this run's result. The optional report is included under `software-audit/`
 and its original is retained. User policies and unknown files are excluded.
 Archive retries reuse the same name and preserve earlier
 members. Automated tests write archives only into disposable test directories,

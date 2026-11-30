@@ -265,6 +265,46 @@ def test_archive_includes_the_server_diagnostic_log(
         assert zipped.read("server.log").decode("utf-8") == server_log
 
 
+def test_archive_skips_reports_left_by_an_earlier_run(
+    tmp_path, monkeypatch, server_spool
+):
+    """A stale report in the checkout must not be shipped as this run's result."""
+    # Arrange
+    import zipfile
+    from datetime import UTC, datetime
+
+    from gitlab_security_mcp.security_artifacts import archive_run_logs
+
+    reports = tmp_path / ".security-mcp" / "reports"
+    reports.mkdir(parents=True)
+    current = {
+        "svc-unresolved-remediation.md",
+        "svc-security-remediation-report-security-fixes-2026-11-30.md",
+    }
+    stale = {
+        "unresolved-remediation.md",
+        "svc-security-remediation-report-security-fixes-2026-11-29.md",
+    }
+    for name in current | stale:
+        (reports / name).write_text("# report\n", encoding="utf-8")
+    server_spool.write_bytes(b"server\n")
+
+    # Act
+    result = archive_run_logs(
+        tmp_path, "svc", datetime(2026, 11, 30, tzinfo=UTC), reports=current
+    )
+
+    # Assert
+    with zipfile.ZipFile(result["path"]) as zipped:
+        archived = {
+            name.removeprefix("reports/")
+            for name in zipped.namelist()
+            if name.startswith("reports/")
+        }
+    assert archived == current
+    assert all((reports / name).exists() for name in stale)
+
+
 def test_archive_retries_merge_all_nested_logs_into_one_zip(
     tmp_path, monkeypatch, server_spool
 ):

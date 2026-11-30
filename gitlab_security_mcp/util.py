@@ -82,6 +82,13 @@ _LOG_COULD_NOT_WRITE_TASK_PERFORMANCE_LOG = "Could not write task performance lo
 _LOG_COULD_NOT_WRITE_CONCURRENCY_LOG = "Could not write concurrency log: %s"
 _LOG_AI_TOKENS = "AI tokens %s"
 _LOG_COULD_NOT_WRITE_AI_TOKEN_LOG = "Could not write AI token log: %s"
+_TOOLS_LIST_TASK = "tools/list"
+_REASON_CATALOG_REPEAT = (
+    "Same catalog as an earlier tools/list in this process; the host already "
+    "holds it, so this listing adds no catalog tokens."
+)
+_catalog_lock = threading.Lock()
+_logged_catalogs: set[str] = set()
 _CHARS_PER_ESTIMATED_TOKEN = 4
 _AI_TOKEN_ESTIMATE = "characters_divided_by_4"
 _AI_TOKEN_REASONING = (
@@ -95,8 +102,8 @@ _REASON_INSTRUCTIONS = (
     "by moving repeated procedure text into the tool that needs it."
 )
 _REASON_CATALOG = (
-    "Advertised tool names, descriptions, and schemas. A repeated tools/list "
-    "costs the host again unless the host caches the catalog."
+    "Advertised tool names, descriptions, and schemas, logged once per distinct "
+    "catalog. The host sends them with its model requests, so keep them short."
 )
 _REASON_PROGRESS = (
     "Progress transcript prepended to the tool result. It repeats lines the "
@@ -808,14 +815,22 @@ def _merge_token_areas(areas: list[dict]) -> list[dict]:
     return [merged[name] for name in order]
 
 
-def log_ai_tokens(task: str, payload: object, *, arguments: object = None) -> None:
+def log_ai_tokens(
+    task: str,
+    payload: object,
+    *,
+    arguments: object = None,
+    areas: list[dict] | None = None,
+) -> None:
     """Log estimated host tokens for one task, split by area.
 
     The line has counts and fixed reasons only. It does not copy the payload,
-    and it does not claim the host model's billed or reasoning usage.
+    and it does not claim the host model's billed or reasoning usage. A caller
+    that already classified the payload passes ``areas``.
     """
     try:
-        areas = _merge_token_areas(_token_areas(task, payload))
+        if areas is None:
+            areas = _merge_token_areas(_token_areas(task, payload))
         if arguments is not None:
             areas = _merge_token_areas(
                 [
@@ -842,6 +857,36 @@ def log_ai_tokens(task: str, payload: object, *, arguments: object = None) -> No
         logger.info(_LOG_AI_TOKENS, json.dumps(record, ensure_ascii=True))
     except Exception as exc:
         logger.warning(_LOG_COULD_NOT_WRITE_AI_TOKEN_LOG, exc, exc_info=exc)
+
+
+def log_tool_catalog(payload: object) -> None:
+    """Log the tool catalog's size once per distinct catalog in this process.
+
+    Some hosts, including VS Code, list tools before every call. The host holds
+    the catalog after the first listing, so an identical repeat is logged as a
+    zero-token repeat instead of charging the whole catalog again.
+    """
+    try:
+        digest = hashlib.sha256(
+            json.dumps(
+                _json_ready(payload), sort_keys=True, ensure_ascii=False, default=str
+            ).encode("utf-8")
+        ).hexdigest()
+    except (TypeError, ValueError) as exc:
+        logger.warning(_LOG_COULD_NOT_WRITE_AI_TOKEN_LOG, exc, exc_info=exc)
+        log_ai_tokens(_TOOLS_LIST_TASK, payload)
+        return
+    with _catalog_lock:
+        repeat = digest in _logged_catalogs
+        _logged_catalogs.add(digest)
+    if repeat:
+        log_ai_tokens(
+            _TOOLS_LIST_TASK,
+            None,
+            areas=[_token_area("tool_catalog_repeat", 0, _REASON_CATALOG_REPEAT)],
+        )
+    else:
+        log_ai_tokens(_TOOLS_LIST_TASK, payload)
 
 
 def _request_bytes(response: httpx.Response | None) -> int | None:

@@ -1138,6 +1138,34 @@ def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
     assert "secret-checkout" not in caplog.text
 
 
+def test_repeated_identical_tool_catalog_is_not_charged_again(caplog, monkeypatch):
+    """A host that lists tools before every call must not inflate the token log."""
+    # Arrange
+    from gitlab_security_mcp import util
+
+    monkeypatch.setattr(util, "_logged_catalogs", set())
+    catalog = [{"name": "run_prechecks", "description": "abcd" * 50}]
+    changed = [{"name": "run_prechecks", "description": "efgh" * 50}]
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        util.log_tool_catalog(catalog)
+        util.log_tool_catalog(catalog)
+        util.log_tool_catalog(changed)
+    records = [
+        json.loads(record.message.removeprefix("AI tokens "))
+        for record in caplog.records
+        if record.message.startswith("AI tokens ")
+    ]
+
+    # Assert
+    assert [record["task"] for record in records] == ["tools/list"] * 3
+    assert records[0]["estimated_tokens"] > 0
+    assert records[1]["estimated_tokens"] == 0
+    assert records[1]["areas"][0]["area"] == "tool_catalog_repeat"
+    assert records[2]["estimated_tokens"] == records[0]["estimated_tokens"]
+
+
 def test_task_performance_logs_cpu_memory_time_and_gc(caplog):
     """Record wall time, process CPU, working set and collection counts."""
     # Arrange

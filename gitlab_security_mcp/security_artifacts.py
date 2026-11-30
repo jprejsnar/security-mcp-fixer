@@ -357,17 +357,33 @@ def _is_unresolved_report(relative: Path) -> bool:
     )
 
 
-def _archive_snapshot(repo_root: Path) -> dict[Path, tuple[int, int, int]]:
-    """Include generated evidence and all logs, but not user policies or unknown files."""
+def _archive_snapshot(
+    repo_root: Path, reports: set[str] | None = None
+) -> dict[Path, tuple[int, int, int]]:
+    """Include generated evidence and all logs, but not user policies or unknown files.
+
+    With ``reports``, only those report names are archived; a report left by an
+    earlier run, branch, or naming scheme stays in the checkout but out of the ZIP.
+    """
     root = repo_root / ".security-mcp"
-    return {
-        path: info
-        for path, info in sorted(_snapshot(root).items())
-        if _generated(path.relative_to(root).as_posix())
-        or path.suffix.lower() in _LOG_SUFFIXES
-        or _is_unresolved_report(path.relative_to(root))
-        or path.relative_to(root).as_posix() in _ARCHIVE_GENERATED_NAMES
-    }
+    selected = {}
+    for path, info in sorted(_snapshot(root).items()):
+        relative = path.relative_to(root)
+        if (
+            reports is not None
+            and len(relative.parts) == 2
+            and relative.parts[0] == _REPORTS_DIRECTORY
+            and relative.name not in reports
+        ):
+            continue
+        if (
+            _generated(relative.as_posix())
+            or path.suffix.lower() in _LOG_SUFFIXES
+            or _is_unresolved_report(relative)
+            or relative.as_posix() in _ARCHIVE_GENERATED_NAMES
+        ):
+            selected[path] = info
+    return selected
 
 
 def _logs_only(
@@ -392,11 +408,14 @@ def archive_run_logs(
     when: datetime,
     *,
     audit_report: Path | None = None,
+    reports: set[str] | None = None,
 ) -> dict:
     """Zip generated evidence and server diagnostics, then remove checkout logs only.
 
     Reports, run state, progress, the no-tests helper, and lint evidence are
-    archived and stay in the checkout. User policies are not generated evidence. The
+    archived and stay in the checkout. ``reports`` names this run's report
+    files; other files in the reports folder are earlier runs' and are skipped.
+    User policies are not generated evidence. The
     server log is the redacted stderr text for this process. The archive name
     uses an ISO 8601 basic timestamp because a colon is not a legal Windows
     file name. A checkout token keeps another repository with the same project
@@ -406,7 +425,7 @@ def archive_run_logs(
     root = repo_root / ".security-mcp"
     # A coalesced progress write landing mid-archive would change a hashed file.
     flush_pending()
-    snapshot = _archive_snapshot(repo_root)
+    snapshot = _archive_snapshot(repo_root, reports)
     audit_info = None
     if audit_report is not None:
         if not _ordinary_file(audit_report):
@@ -470,7 +489,7 @@ def archive_run_logs(
                         remaining -= len(chunk)
             if audit_report is not None:
                 archive.write(audit_report, arcname=audit_member)
-        if _logs_only(_archive_snapshot(repo_root)) != _logs_only(snapshot):
+        if _logs_only(_archive_snapshot(repo_root, reports)) != _logs_only(snapshot):
             raise ValueError(_RAISE_LOGS_CHANGED_DURING_ARCHIVE)
         if audit_report is not None:
             info = audit_report.lstat()

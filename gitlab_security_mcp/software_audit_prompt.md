@@ -129,7 +129,8 @@ When unsure, choose `high`. A file that a high-risk caller depends on for a
 security or failure decision is high-risk too. The server also forces `high` for
 any non-test path whose name contains a trust-boundary, data-access, shared-state,
 or PHI word (for example `controller`, `auth`, `repository`, `query`, `client`,
-`worker`, `cache`, `patient`) and for container, nginx, CI, and SQL files.
+`worker`, `cache`, `patient`) and for container, nginx, CI, and SQL files. A path
+word does not force stylesheets (`.css`, `.scss`, `.sass`, `.less`).
 
 Every line you cite in `rejected_leads`, as `line 40` in this file or
 `path/File.cs:12` in another, must exist; the server rejects a citation to a

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from time import gmtime, monotonic
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from mcp.server import MCPServer
@@ -43,7 +43,7 @@ from mcp.types import (
     ToolAnnotations,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, WithJsonSchema, create_model
 
 from gitlab_security_mcp import __version__, desktop_approval, workflow
 from gitlab_security_mcp.ai_source_review import SourceEvidence, cited_lines
@@ -55,6 +55,7 @@ from gitlab_security_mcp.progress_extension import (
     reload_required_version,
 )
 from gitlab_security_mcp.report import (
+    current_report_names,
     has_unresolved_package_updates,
     write_unresolved_report,
 )
@@ -89,6 +90,7 @@ from gitlab_security_mcp.util import (
     diagnostic_line,
     environment_secrets,
     log_ai_tokens,
+    log_tool_catalog,
     log_unexpected,
     logged_lock,
     redact,
@@ -1142,7 +1144,7 @@ async def _progress_middleware(
     """Deliver live text bars to the active MCP request without crossing checkouts."""
     if context.method == "tools/list":
         listed = await call_next(context)
-        log_ai_tokens("tools/list", listed)
+        log_tool_catalog(listed)
         return listed
     if context.method != "tools/call":
         return await call_next(context)
@@ -3205,7 +3207,11 @@ async def _continue_workflow(
             datetime.fromisoformat(archive_at),
         )
         audit_report = state.software_audit.get("output_path")
-        archive_kwargs = {"audit_report": Path(audit_report)} if audit_report else {}
+        archive_kwargs: dict[str, Any] = {
+            "reports": current_report_names(selected.repo_root, state)
+        }
+        if audit_report:
+            archive_kwargs["audit_report"] = Path(audit_report)
         try:
             result["log_archive"] = await asyncio.to_thread(
                 archive_run_logs, *archive_args, **archive_kwargs
@@ -3346,7 +3352,26 @@ class AuditCandidateLine(BaseModel):
 class AuditFileReceipt(AuditReviewedFile):
     """A per-file review: every checklist category, rejected leads, and phases."""
 
-    checklist: dict[str, Literal["none"] | list[AuditCandidateLine]] = Field(
+    # The advertised schema is strict, but a malformed category value is checked
+    # per receipt by record_audit_coverage, so one bad receipt does not discard
+    # every other receipt in the same call.
+    checklist: dict[
+        str,
+        Annotated[
+            Any,
+            WithJsonSchema(
+                {
+                    "anyOf": [
+                        {"const": "none"},
+                        {
+                            "type": "array",
+                            "items": AuditCandidateLine.model_json_schema(),
+                        },
+                    ]
+                }
+            ),
+        ],
+    ] = Field(
         description=(
             "Every category in "
             + ", ".join(CHECKLIST_CATEGORIES)
@@ -3836,6 +3861,8 @@ def _compact_audit(audit: dict[str, Any]) -> dict[str, Any]:
             "coverage_gaps",
             "prompt_delivered",
             _FIX_RULES_DELIVERED,
+            _REPORT_GUIDE_DELIVERED,
+            _CANDIDATE_NOTES_SHA256,
         }
     }
     coverage = audit.get("coverage") or {}
@@ -3919,9 +3946,58 @@ def _first_prompt_delivery(engine: Engine, response: dict[str, Any]) -> dict[str
     """Attach the saved prompt and inventory once, on the first host-visible result."""
     saved = engine.state.software_audit
     if not _prompt_pending(saved):
-        return response
+        return _deliver_report_notes_once(engine, response)
     _mark_prompt_delivered(engine)
-    return _include_saved_prompt(response, saved)
+    return _deliver_report_notes_once(engine, _include_saved_prompt(response, saved))
+
+
+_REPORT_GUIDE_DELIVERED = "report_guide_delivered"
+_CANDIDATE_NOTES_SHA256 = "candidate_notes_sha256"
+_REPORT_NOTES_ALREADY_SENT = (
+    "Use the report_guide and candidate_notes already in context; they were sent "
+    "earlier and have not changed. Only after context loss call "
+    "get_run_status(repo_root=..., include_audit_details=True)."
+)
+
+
+def _deliver_report_notes_once(
+    engine: Engine, response: dict[str, Any]
+) -> dict[str, Any]:
+    """Send the report guide once and candidate notes only when they changed.
+
+    A resume or an AUDIT_INCOMPLETE retry after the last batch would otherwise
+    resend both unchanged. A failed save keeps them in the response.
+    """
+    saved = engine.state.software_audit
+    previous = {
+        key: saved.get(key)
+        for key in (_REPORT_GUIDE_DELIVERED, _CANDIDATE_NOTES_SHA256)
+    }
+    omitted = False
+    if "report_guide" in response:
+        if saved.get(_REPORT_GUIDE_DELIVERED):
+            response = {k: v for k, v in response.items() if k != "report_guide"}
+            omitted = True
+        else:
+            saved[_REPORT_GUIDE_DELIVERED] = True
+    if "candidate_notes" in response:
+        digest = hashlib.sha256(
+            json.dumps(response["candidate_notes"], sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        if saved.get(_CANDIDATE_NOTES_SHA256) == digest:
+            response = {k: v for k, v in response.items() if k != "candidate_notes"}
+            omitted = True
+        else:
+            saved[_CANDIDATE_NOTES_SHA256] = digest
+    if any(saved.get(key) != value for key, value in previous.items()):
+        try:
+            engine._remember()
+        except OSError:
+            saved.update(previous)
+            raise
+    if omitted:
+        response = {**response, "report_notes": _REPORT_NOTES_ALREADY_SENT}
+    return response
 
 
 def _deliver_compact_audit(engine: Engine, audit: dict[str, Any]) -> dict[str, Any]:
@@ -4374,6 +4450,8 @@ def _record_audit_result(engine: Engine, result: dict[str, Any]) -> dict[str, An
                     "requested_at",
                     "format_checked",
                     "format_issues",
+                    _REPORT_GUIDE_DELIVERED,
+                    _CANDIDATE_NOTES_SHA256,
                 )
                 if key in previous
             },

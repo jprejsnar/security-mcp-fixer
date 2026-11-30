@@ -135,6 +135,9 @@ _TEST_PATH = re.compile(
 _TEST_CLASS = re.compile(r"[a-z0-9]Tests?\.[^/.]+$")
 _CI_FILE_NAMES = {".gitlab-ci.yml", ".gitlab-ci.yaml"}
 _SQL_SUFFIX = ".sql"
+# Stylesheets hold no input, I/O, or shared state, so a path word such as a
+# "patient-*" feature folder does not make them high risk ("Risk triage").
+_STYLE_SUFFIXES = (".css", ".scss", ".sass", ".less")
 _NGINX = "nginx"
 _CONF_SUFFIX = ".conf"
 _LINE_CITATION = re.compile(r"\blines? (\d+)\b", re.IGNORECASE)
@@ -726,6 +729,8 @@ def forced_high_risk(relative: str) -> str | None:
         return name
     if lowered.endswith(_SQL_SUFFIX):
         return _SQL_SUFFIX
+    if lowered.endswith(_STYLE_SUFFIXES):
+        return None
     words = {word.lower() for word in _PATH_WORD.findall(relative)}
     if _NGINX in words and lowered.endswith(_CONF_SUFFIX):
         return _NGINX

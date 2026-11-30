@@ -553,10 +553,10 @@ def test_final_archive_retry_and_late_logs_reuse_one_zip(
     archive = server.archive_run_logs
     timestamps = []
 
-    def interrupted_cleanup(root, project, when):
+    def interrupted_cleanup(root, project, when, **options):
         """Simulate a cleanup failure after the first ZIP was safely published."""
         timestamps.append(when)
-        result = archive(root, project, when)
+        result = archive(root, project, when, **options)
         if len(timestamps) == interruption:
             raise OSError("cleanup interrupted")
         return result

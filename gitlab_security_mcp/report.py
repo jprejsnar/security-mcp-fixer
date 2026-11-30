@@ -45,6 +45,24 @@ def report_prefix(root: Path, state: RunState) -> str:
     )
 
 
+def _remediation_report_stem(root: Path, state: RunState) -> str:
+    """Return this run's remediation report file stem."""
+    return (
+        f"{report_prefix(root, state)}{REMEDIATION_REPORT_STEM}"
+        f"{state.branch_name or 'unbranched'}"
+    )
+
+
+def current_report_names(root: Path, state: RunState) -> set[str]:
+    """Return the report file names this run writes, so archives skip stale reports."""
+    stem = _remediation_report_stem(root, state)
+    return {
+        f"{stem}.json",
+        f"{stem}.md",
+        f"{report_prefix(root, state)}{UNRESOLVED_REPORT_NAME}",
+    }
+
+
 def _audit_location_cell(root: Path, report_dir: Path, location: str) -> str:
     """Link an audit location to its checkout file from the unresolved report.
 
@@ -1116,10 +1134,7 @@ def write_report(
     )
     directory = root / ".security-mcp" / "reports"
     directory.mkdir(parents=True, exist_ok=True)
-    stem = (
-        f"{report_prefix(root, state)}{REMEDIATION_REPORT_STEM}"
-        f"{state.branch_name or 'unbranched'}"
-    )
+    stem = _remediation_report_stem(root, state)
     json_path = directory / f"{stem}.json"
     human_path = directory / f"{stem}.md"
     atomic_write_text(json_path, json.dumps(payload, indent=2, ensure_ascii=False))
