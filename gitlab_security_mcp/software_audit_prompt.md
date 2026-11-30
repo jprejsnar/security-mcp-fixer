@@ -227,8 +227,13 @@ an unresolved generation boundary as a blocker. Keep generator inputs, templates
 and configuration in scope, and never use generated code as evidence.
 
 **Inventory.** `coverage.files` already excludes build, cache, vendored, and
-generated folders and files, lockfiles, generated headers, and paths marked
-`linguist-generated`. `DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` in
+generated folders and files, lockfiles, generated headers, paths marked
+`linguist-generated`, and untracked files the checkout's `.gitignore` rules
+ignore. Never open or cite anything under `bin/`, `obj/`,
+`Migrations/`, `node_modules/`, `dist/`, `coverage/`, `publish/`, `generated/`,
+`generated-sources/`, `gen/`, `.openapi-generator/`, `out/`, `build/`, or
+`.angular/`, or any `*.Designer.cs` or `*ModelSnapshot.cs` file, even as caller
+evidence; use the handwritten source or configuration that produces them. `DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` in
 `.gitlab-ci.yml` limit GitLab's scanner jobs only; those paths stay in this
 inventory and must be reviewed, because no scanner covers them. Review every
 listed file, not just search hits or representative controllers. For each
