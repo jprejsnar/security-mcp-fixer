@@ -236,6 +236,8 @@ process-boundary inputs and outputs, failure behavior, and lifetime.
 
 **Batches and receipts.** Each handoff's `next_files` is a batch of related
 files from one folder, with full text in `next_sources` as `<line>|<code>`.
+`required_high_risk`, when present, maps a batch path to the name or path word
+that forces `risk: "high"` for it; the server rejects any other risk there.
 Do not read a path whose numbered text is already in `next_sources`. Open any caller, template, test, or configuration outside the batch whenever a
 candidate's evidence needs it, using bounded, line-numbered ranges, and reopen a
 reviewed file when a newly found caller depends on it. After each batch, send one
@@ -243,7 +245,9 @@ receipt per file (see "Per-file review checklist") in
 `progress.files`, the phases completed in `progress.completed_phases`, and
 reasons for phases that do not apply in `progress.not_applicable_phases`. Do not
 send sha256; the server hashes each file, and a changed file needs a fresh
-receipt. Do not claim an unread file was read.
+receipt. Do not claim an unread file was read. If a response lists
+`rejected_receipts`, the other receipts were saved: fix and resend only those
+receipts or phases, from the source already in context.
 
 **Context.** Apply this prompt's sections from context; do not copy them into the reply or request the prompt again. Receipts
 are the durable notes; when you compact context, keep each open candidate's path,
@@ -256,7 +260,8 @@ with `get_run_status(repo_root=..., include_audit_details=True)`; do not poll it
 turn; continue until all coverage is done (every file has a receipt, and all five phases are recorded
 or given a not-applicable reason). Never ask the developer to type "continue".
 Do not read the INCOMPLETE progress draft at `output_path`; replace it once,
-after the last batch, with the report built from `candidate_notes`, then call
+after the last batch, with the report built from `candidate_notes` and the
+`report_guide` sections returned with them, then call
 `report_ready=True`. `AUDIT_INCOMPLETE` means continue reviewing. Do not list the
 inventory or phases in the report; the server appends the coverage appendix.
 The human already accepted this audit. Do not ask for that Yes/No consent again,

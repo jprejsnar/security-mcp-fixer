@@ -41,7 +41,7 @@ _LOG_HTTP_TIMING_WRITE = "Could not write HTTP timing log %s: %s"
 _LOG_CONVERTED_FAILURE = (
     "Converted %s into a failed result during %s: %s; cause: %s; traceback follows"
 )
-_LOG_DIAGNOSTICS = "diagnostics %s"
+_LOG_DIAGNOSTICS = "diagnostics {}"
 _LOG_DIAGNOSTICS_UNAVAILABLE = "Could not collect exception diagnostics: %s"
 _NO_CAUSE = "-"
 _MAX_EXCEPTION_MESSAGE_CHARS = 500
@@ -125,6 +125,10 @@ _AI_TOKEN_AREA_REASONS = {
     "next_files": "Paths for the current batch.",
     "cited_source": "Cited source returned so the host does not reopen that file.",
     "candidate_notes": "Candidates collected for the audit report.",
+    "report_guide": (
+        "Report-writing prompt sections, sent once with candidate_notes so the "
+        "host does not recover the whole prompt."
+    ),
     "message": "Instruction telling the host what to do next.",
     "progress_output": (
         "Progress lines copied into the structured result as well as the transcript."
@@ -841,13 +845,22 @@ def log_ai_tokens(task: str, payload: object, *, arguments: object = None) -> No
 
 
 def _request_bytes(response: httpx.Response | None) -> int | None:
-    """Return the request body size. The body itself is not logged."""
+    """Return the request body size. The body itself is not logged.
+
+    A followed redirect re-sends the original stream, so that request has no
+    read content; its first request in the history does.
+    """
     if response is None:
         return None
-    try:
-        return len(response.request.content)
-    except (httpx.RequestNotRead, httpx.StreamConsumed, httpx.HTTPError):
-        return None
+    for request in (
+        response.request,
+        *(item.request for item in response.history),
+    ):
+        try:
+            return len(request.content)
+        except (httpx.RequestNotRead, httpx.StreamConsumed, httpx.HTTPError):
+            continue
+    return None
 
 
 def _response_bytes(response: httpx.Response | None) -> int | None:
@@ -990,12 +1003,11 @@ def atomic_write_text(path: Path, text: str, *, exclusive: bool = False) -> None
                             or attempt == _ATOMIC_REPLACE_ATTEMPTS - 1
                         ):
                             raise
-                        # A retried replace that later succeeds is not a failure;
-                        # an exhausted retry propagates to the caller's warning.
+                        # A retried replace that later succeeds is not a failure,
+                        # so its traceback is not logged; an exhausted retry
+                        # propagates to the caller's warning.
                         if attempt == 0:
-                            logger.info(
-                                _LOG_ATOMIC_REPLACE_RETRY, path, exc, exc_info=exc
-                            )
+                            logger.info(_LOG_ATOMIC_REPLACE_RETRY, path, exc)
                         sleep(
                             min(
                                 _ATOMIC_REPLACE_RETRY_SECONDS * 2**attempt,

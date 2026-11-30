@@ -5,6 +5,7 @@ import json
 import logging
 import sys
 import threading
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 from socket import SOCK_STREAM, gaierror
@@ -3870,6 +3871,39 @@ def test_all_three_reports_start_with_the_gitlab_project_name(tmp_path):
         "patient-web-security-remediation-report-security-fixes.json",
         "patient-web-unresolved-remediation.md",
     }
+
+
+def test_package_job_reports_unresolved_updates_only_when_the_report_lists_one():
+    """A validated package update must not be announced as unresolved."""
+    # Arrange
+    from gitlab_security_mcp.report import has_unresolved_package_updates
+    from gitlab_security_mcp.state import RunState
+
+    finding = {
+        "id": "pkg",
+        "remediationDecision": "CHANGE_REQUIRED",
+        "proposedFix": {"ecosystem": "npm", "package": "example", "target": "2.0.0"},
+    }
+    pending = RunState(findings=[deepcopy(finding)])
+    validated = RunState(
+        findings=[deepcopy(finding)],
+        changes=[
+            {
+                "finding_id": "pkg",
+                "status": "APPLIED",
+                "package_update": True,
+                "qualification_status": "VALIDATED",
+            }
+        ],
+    )
+
+    # Act
+    pending_unresolved = has_unresolved_package_updates(pending)
+    validated_unresolved = has_unresolved_package_updates(validated)
+
+    # Assert
+    assert pending_unresolved is True
+    assert validated_unresolved is False
 
 
 def test_unresolved_report_never_prints_an_empty_code_findings_table(tmp_path):

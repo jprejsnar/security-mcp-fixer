@@ -1358,7 +1358,7 @@ checkout is active.
 | `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
-| `select_package_version(finding_id, review=None, repo_root=None)` | Read the public npm/NuGet/Maven stable-release catalog, then submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. Paid exclusions are reported for investigation. |
+| `select_package_version(finding_id, review=None, repo_root=None)` | Read the public npm/NuGet/Maven stable-release catalog, then submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
 | `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection, exact-target API/license review and informational lint capture. Enforce corporate approval evidence now; defer product commands until final validation. |
 | `apply_minimal_fix(finding_id, repo_root=None)` | For human-selected issues only, read the required publisher pages, then apply the supported plan. Package edits also require fresh qualification and validation of prior package edits. `DOCS_REQUIRED` writes nothing. |
 | `generate_aaa_test(finding_id, repo_root=None)` | For human-selected issues only, generate supported base-image tests when a suitable oracle and framework exist; not generic package API tests. |
@@ -1408,7 +1408,10 @@ room to open callers. A single larger file is returned alone. After the host sen
 `progress.generation_preflight_done=true` (it has read every project's generator
 configuration and registered generated outputs), each handoff also returns
 `next_sources`: each batch file's full text as `<line>|<code>`, so the host
-reviews the batch without one read call per file. It still opens callers,
+reviews the batch without one read call per file. A batch path whose name or
+path words force `risk: "high"` (see the audit prompt's "Risk triage") is named
+in `required_high_risk` with that reason, so its receipt is not rejected for
+its risk. It still opens callers,
 templates, tests, and configuration outside the batch whenever a candidate's
 evidence needs them.
 Before that, handoffs carry a `generation_preflight` notice instead of source.
@@ -1461,10 +1464,22 @@ of `{line, note}` candidates, and each line must exist in the file.
 and `phases` lists the review phases the file was examined under. A one-sentence
 assessment alone is refused. A completed phase is accepted only when at least
 one receipt records it, or when `not_applicable_phases` gives the reason it does
-not apply; that reason is printed in the coverage appendix. The server keeps
+not apply; that reason is printed in the coverage appendix. An invalid receipt
+or unsupported phase no longer discards the batch: the valid receipts are
+saved, and an `ERROR` result lists every `rejected_receipts` entry
+(`{path|phase, reason}`) at once, without new source, so the host resends only
+those. The server keeps
 every candidate line and returns them all as `candidate_notes` with the handoff
 that follows the last receipt, so the report is written from durable notes
-instead of compacted context. The host does not read the draft report, request
+instead of compacted context. That handoff also returns `report_guide`: the
+prompt's Severity, Examples, File and line links, and Output format sections, so
+a host whose context was compacted during a long review does not recover the
+whole prompt to write the report. After each accepted receipt batch the
+handoff sends a short `next_action` and a `generated_exclusion_count`; the full
+action and the exclusion list return on the first source batch, every resume,
+and the final handoff. `get_run_status(include_audit_details=True)` returns the
+prompt and inventory with `reviewed_file_count` and `candidate_notes` instead of
+every saved receipt. The host does not read the draft report, request
 the whole prompt again, or copy the prompt into its reply. It applies the prompt
 sections already in context, reviews batch files from `next_sources` without
 reading those paths again, and reopens a file outside the batch when a caller,
@@ -3675,6 +3690,11 @@ read, and the first memory-probe warnings include that same traceback. A progres
 reap failure includes the exception and traceback, and stderr plus the tool
 transcript stay available. A dependency restore that cannot write
 the file is logged, and that file stays for manual cleanup.
+Each logged traceback is followed by one `diagnostics {...}` line with the
+process CPU seconds, memory, GC counts, and the latest HTTP or GraphQL call.
+A Windows file lock that delays an atomic state or progress write is logged
+once at INFO without a traceback when a retry succeeds; an exhausted retry
+propagates to the caller's warning.
 The host AI's own reasoning
 and browsing between tool calls are not visible to this server.
 
@@ -3905,7 +3925,7 @@ checkout folder name when no project is known.
 | --- | --- |
 | `.security-mcp/run-state.json` | Atomic inspection snapshot of the active run; never reloaded for resume. |
 | `.security-mcp/audit.jsonl` | Command metadata and output hashes, not raw output logs. |
-| `.security-mcp/http-timings.jsonl` | Concurrent HTTP request spans with sanitized endpoint URLs, UTC times, milliseconds, status, request and response byte counts, CPU, memory, GC, thread name, failure type, and the safe GraphQL operation name when present. New GitLab/advisory/documentation calls only. The same line is also written to stderr and `server.log`. |
+| `.security-mcp/http-timings.jsonl` | Concurrent HTTP request spans with sanitized endpoint URLs, UTC times, milliseconds, status, request and response byte counts (a followed redirect reports the original request body), CPU, memory, GC, thread name, failure type, and the safe GraphQL operation name when present. New GitLab/advisory/documentation calls only. The same line is also written to stderr and `server.log`. |
 | `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |

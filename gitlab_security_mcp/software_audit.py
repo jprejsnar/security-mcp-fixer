@@ -842,6 +842,31 @@ def _validate_receipt(
         raise ValueError(_RAISE_RECEIPT_PHASES.format(name, ", ".join(sorted(unknown))))
 
 
+def _accept_receipt(root: Path, review: dict, updated: dict) -> None:
+    """Validate one receipt against the current file and store it in updated."""
+    path = resolve_inside(root, review["path"])
+    if path is None or review["path"] not in updated["files"]:
+        raise ValueError(
+            _RAISE_AUDIT_REVIEW_IS_OUTSIDE_THE_INVENTORY.format(review["path"])
+        )
+    digest = _file_sha256(path)
+    supplied = review.get("sha256") or ""
+    if supplied and supplied != digest:
+        raise ValueError(
+            _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND.format(review["path"])
+        )
+    if not review["assessment"].strip():
+        raise ValueError(
+            _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND.format(review["path"])
+        )
+    _validate_receipt(root, path, review, updated["files"])
+    updated["reviews"][review["path"]] = {
+        **review,
+        "phases": _phases(review.get("phases")),
+        "sha256": digest,
+    }
+
+
 def record_audit_coverage(
     root: Path,
     coverage: dict,
@@ -850,8 +875,14 @@ def record_audit_coverage(
     *,
     generated_exclusions: list[dict] | None = None,
     not_applicable_phases: dict[str, str] | None = None,
+    rejected: list[dict] | None = None,
 ) -> dict:
-    """Validate host attestations against actual files and their current content."""
+    """Validate host attestations against actual files and their current content.
+
+    Without ``rejected`` the first invalid receipt or unsupported phase raises.
+    With it, valid receipts are kept, and each invalid receipt or phase is
+    appended as ``{"path"|"phase", "reason"}`` so the host resends only those.
+    """
     phases = _phases(phases)
     not_applicable = {
         _LEGACY_PHASES.get(phase, phase): reason
@@ -885,42 +916,33 @@ def record_audit_coverage(
         },
     }
     for review in reviews:
-        path = resolve_inside(root, review["path"])
-        if path is None or review["path"] not in updated["files"]:
-            raise ValueError(
-                _RAISE_AUDIT_REVIEW_IS_OUTSIDE_THE_INVENTORY.format(review["path"])
-            )
-        digest = _file_sha256(path)
-        supplied = review.get("sha256") or ""
-        if supplied and supplied != digest:
-            raise ValueError(
-                _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND.format(
-                    review["path"]
-                )
-            )
-        if not review["assessment"].strip():
-            raise ValueError(
-                _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND.format(
-                    review["path"]
-                )
-            )
-        _validate_receipt(root, path, review, updated["files"])
-        updated["reviews"][review["path"]] = {
-            **review,
-            "phases": _phases(review.get("phases")),
-            "sha256": digest,
-        }
+        if rejected is None:
+            _accept_receipt(root, review, updated)
+            continue
+        try:
+            _accept_receipt(root, review, updated)
+        except ValueError as exc:
+            rejected.append({"path": review["path"], "reason": str(exc)})
     # A phase is complete only with file evidence or an explicit reason it does not apply.
     recorded = {
         phase
         for review in updated["reviews"].values()
         for phase in _phases(review.get("phases"))
     }
+    supported = []
     for phase in phases:
-        if phase not in recorded and phase not in not_applicable:
+        if phase in recorded or phase in not_applicable:
+            supported.append(phase)
+        elif rejected is None:
             raise ValueError(_RAISE_PHASE_WITHOUT_EVIDENCE.format(phase))
+        else:
+            rejected.append(
+                {"phase": phase, "reason": _RAISE_PHASE_WITHOUT_EVIDENCE.format(phase)}
+            )
     updated["completed_phases"] = sorted(
-        set(_phases(coverage["completed_phases"])) | set(phases) | set(not_applicable)
+        set(_phases(coverage["completed_phases"]))
+        | set(supported)
+        | set(not_applicable)
     )
     return updated
 

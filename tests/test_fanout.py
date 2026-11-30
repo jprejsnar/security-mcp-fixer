@@ -667,6 +667,41 @@ def test_http_timings_include_body_failures_without_secrets(
         assert record["error_stack"] is None
 
 
+def test_redirected_request_keeps_its_body_size_and_diagnostics_have_values(
+    tmp_path,
+):
+    """A followed redirect reports bytes sent, and the diagnostics line is rendered."""
+    # Arrange
+    from gitlab_security_mcp.util import diagnostic_line
+
+    path = tmp_path / "http-timings.jsonl"
+
+    def handler(request):
+        """Redirect the upper-case path once, then serve the page."""
+        if request.url.path == "/CVE":
+            return httpx.Response(301, headers={"Location": "/cve"})
+        return httpx.Response(200, text="page")
+
+    # Act
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with timed_http_stream(
+            client, "GET", "https://example.test/CVE", source="test", log_path=path
+        ) as response:
+            response.read()
+    line = diagnostic_line()
+
+    # Assert
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["final_url"] == "https://example.test/cve"
+    assert record["request_bytes"] == 0
+    assert "%s" not in line
+    assert json.loads(line.removeprefix("diagnostics "))["http"]["url"] == (
+        "https://example.test/CVE"
+    )
+
+
 def test_graphql_errors_are_stored_on_the_http_timing(tmp_path):
     """Record GraphQL error text on the timing line without the request token."""
     # Arrange

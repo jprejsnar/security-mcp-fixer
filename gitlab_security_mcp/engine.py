@@ -321,6 +321,7 @@ _CORPORATE_DNS_ACTION = "Connect to corporate VPN first, then rerun run_precheck
 _CORPORATE_DNS_REASON = f"Cannot resolve {_CORPORATE_HOST}. {_CORPORATE_DNS_ACTION}"
 _DEPENDENCY_TREE_TIMEOUT_SECONDS = 120
 _ORIGIN_BRANCH_CHECK_TTL_SECONDS = 120
+_RELEASE_CATALOG_TTL_SECONDS = 15 * 60
 _MAX_DEPENDENCY_LOG_BYTES = 8 * 1024 * 1024
 _MAX_PROGRESS_LABEL_LENGTH = 200
 _MAX_PROGRESS_STEP_LENGTH = 500
@@ -579,6 +580,26 @@ class Engine:
         self._reuse_branch_name: str | None = None
         # (branch, exists on origin, monotonic time) from the prechecks ls-remote.
         self._origin_branch_check: tuple[str, bool, float] | None = None
+        # (ecosystem, package) -> (catalog, monotonic time). The release review
+        # step re-reads the catalog the host was just shown instead of
+        # downloading the full registry document again.
+        self._release_catalogs: dict[tuple[str, str], tuple[dict, float]] = {}
+
+    def _release_catalog(self, ecosystem: str, package: str) -> dict:
+        """Return a recent public release catalog, fetching it only when stale."""
+        key = (ecosystem, package)
+        now = monotonic()
+        cached = self._release_catalogs.get(key)
+        if cached is not None and now - cached[1] < _RELEASE_CATALOG_TTL_SECONDS:
+            return deepcopy(cached[0])
+        catalog = release_catalog(ecosystem, package, log_path=self.http_log_path)
+        self._release_catalogs = {
+            name: entry
+            for name, entry in self._release_catalogs.items()
+            if now - entry[1] < _RELEASE_CATALOG_TTL_SECONDS
+        }
+        self._release_catalogs[key] = (deepcopy(catalog), now)
+        return catalog
 
     def _documentation(self) -> OfficialDocs:
         """Return the injected documentation client or open one on first use."""
@@ -1961,9 +1982,7 @@ class Engine:
                 "reason": "Close the pending approval form before changing package targets",
             }
         try:
-            catalog = release_catalog(
-                plan["ecosystem"], plan["package"], log_path=self.http_log_path
-            )
+            catalog = self._release_catalog(plan["ecosystem"], plan["package"])
             self._record_validation_sites(finding, [catalog["source"]])
             if review is None:
                 floor = plan.get("advisory_floor", plan["target"])

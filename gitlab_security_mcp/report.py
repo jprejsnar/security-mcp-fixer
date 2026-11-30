@@ -344,6 +344,23 @@ def _unresolved_issues(state: RunState) -> list[dict]:
     return unresolved
 
 
+def _is_package_finding(finding: dict) -> bool:
+    """Return whether a finding belongs in the unresolved package-update table."""
+    plan = finding.get("proposedFix") or {}
+    return bool(
+        plan.get("ecosystem")
+        or finding.get("category") in {"dependency_scanning", "container_scanning"}
+    )
+
+
+def has_unresolved_package_updates(state: RunState) -> bool:
+    """Return whether the unresolved report will list any package update."""
+    findings = {item["id"]: item for item in state.findings}
+    return any(
+        _is_package_finding(findings[item["id"]]) for item in _unresolved_issues(state)
+    )
+
+
 def write_unresolved_report(root: Path, state: RunState) -> dict:
     """Write the final job's package blockers and explicit unsuccessful code outcomes."""
     unresolved = _unresolved_issues(state)
@@ -362,10 +379,7 @@ def write_unresolved_report(root: Path, state: RunState) -> dict:
     for item in unresolved:
         finding = findings[item["id"]]
         plan = finding.get("proposedFix") or {}
-        if not (
-            plan.get("ecosystem")
-            or finding.get("category") in {"dependency_scanning", "container_scanning"}
-        ):
+        if not _is_package_finding(finding):
             continue
         package_ids.add(item["id"])
         version_review = finding.get("packageVersionSelection") or {}

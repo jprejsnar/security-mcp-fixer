@@ -54,7 +54,10 @@ from gitlab_security_mcp.progress_extension import (
     install_progress_extension,
     reload_required_version,
 )
-from gitlab_security_mcp.report import write_unresolved_report
+from gitlab_security_mcp.report import (
+    has_unresolved_package_updates,
+    write_unresolved_report,
+)
 from gitlab_security_mcp.security_artifacts import archive_run_logs, run_log_files
 from gitlab_security_mcp.software_audit import (
     CHECKLIST_CATEGORIES,
@@ -70,6 +73,7 @@ from gitlab_security_mcp.software_audit import (
     audit_report_is_draft,
     audit_report_path,
     choice_labels,
+    forced_high_risk,
     generated_paths,
     normalize_choice,
     persist_audit_draft,
@@ -249,7 +253,7 @@ If the human accepts the audit, generate the complete report BEFORE its fixes.
    outside the batch when the evidence section requires it. Submit the prompt's
    per-file receipt. Do not send sha256. AUDIT_INCOMPLETE means continue the
    read-only review. Do not read the draft. Write the report once from
-   candidate_notes, then choose_software_audit_action(report_ready=True).
+   candidate_notes and report_guide, then choose_software_audit_action(report_ready=True).
    Fix only checked items. Do not choose for the human. Do not commit, push,
    or open a merge request. GENERATE_AUDIT_REPORT and AUDIT_IN_PROGRESS require
    the host AI to scan repo_root now; the server cannot run that AI scan itself.
@@ -2978,6 +2982,12 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
     return None
 
 
+_PACKAGE_JOB_UNRESOLVED = (
+    "Package job finished; unresolved updates remain in the final report."
+)
+_PACKAGE_JOB_RESOLVED = "Package job finished; no unresolved package updates remain."
+
+
 async def _continue_workflow(
     ctx: Context,
     selected: Engine,
@@ -3085,7 +3095,9 @@ async def _continue_workflow(
         selected._fix_selection_snapshot = None
         workflow.advance(
             selected,
-            message="Package job finished; unresolved updates remain in the final report.",
+            message=_PACKAGE_JOB_UNRESOLVED
+            if has_unresolved_package_updates(state)
+            else _PACKAGE_JOB_RESOLVED,
         )
         job = JOB_FALSE_POSITIVES
     if job == JOB_FALSE_POSITIVES:
@@ -3782,13 +3794,34 @@ _AUDIT_HANDOFF_ACTION = (
     "read those paths again. Open a caller, template, test, or contract outside the "
     "batch when evidence needs it, and reopen a reviewed file when a new caller "
     "depends on it. Submit one receipt per file in one call, using the audit prompt's "
-    "checklist, risk, rejected_leads, and phases. {reread} The server returns "
-    "candidate_notes when remaining_file_count is zero. Complete a phase only with "
-    "receipts that record it or a not_applicable_phases reason. Then write "
-    "output_path once from candidate_notes and call choose_software_audit_action with "
-    "the same repo_root and report_ready=True. Only after context loss, call "
-    "get_run_status with include_audit_details=True."
+    "checklist, risk, rejected_leads, and phases. {reread}. The server returns "
+    "candidate_notes and report_guide when remaining_file_count is zero. Complete a "
+    "phase only with receipts that record it or a not_applicable_phases reason. Then "
+    "write output_path once from candidate_notes and report_guide and call "
+    "choose_software_audit_action with the same repo_root and report_ready=True. "
+    "Only after context loss, call get_run_status with include_audit_details=True."
 )
+# Sent after each accepted receipt batch; the full action above arrives on the
+# first source batch, every resume, and the final handoff.
+_AUDIT_ROUTINE_ACTION = (
+    "Receipts saved. Continue the read-only audit now; do not end the turn or ask "
+    "the developer to type continue. Use the same audit prompt rules: review "
+    "next_files from next_sources without reading those paths again, open callers "
+    "outside the batch when evidence needs it, and send one receipt per file in one "
+    "call. Only after context loss, call get_run_status with include_audit_details=True."
+)
+_AUDIT_RECEIPTS_REJECTED = (
+    "The other receipts in this call were saved. Fix and resend only "
+    "rejected_receipts (and any listed phase) from the source already in context; "
+    "do not reread those files or resend accepted receipts. The next batch follows "
+    "once they are accepted."
+)
+_LOG_AUDIT_RECEIPTS_REJECTED = (
+    "Software audit coverage rejected %d receipt(s) or phase(s) and saved %d: %s"
+)
+# Prompt sections the host needs to write the report from candidate_notes.
+_AUDIT_REPORT_GUIDE_START = "## Severity"
+_AUDIT_REPORT_GUIDE_END = "## Guidelines for the auditor"
 
 
 def _compact_audit(audit: dict[str, Any]) -> dict[str, Any]:
@@ -3873,6 +3906,7 @@ def _include_saved_prompt(
     # Those fields describe an omitted prompt. This response includes it.
     delivered.pop("full_details", None)
     delivered.pop("coverage_summary", None)
+    delivered.pop("report_guide", None)
     action = delivered.get("next_action")
     if isinstance(action, str):
         delivered["next_action"] = action.replace(
@@ -4022,13 +4056,45 @@ def _audit_batch_handoff(
     batch = _audit_batch(root, candidates)
     if not preflight_done:
         return {"next_files": batch, "generation_preflight": _AUDIT_PREFLIGHT_REQUIRED}
-    return {"next_files": batch, "next_sources": _audit_sources(root, batch)}
+    handoff: dict[str, Any] = {
+        "next_files": batch,
+        "next_sources": _audit_sources(root, batch),
+    }
+    # Name forced high-risk paths up front so a receipt is not rejected for its risk.
+    forced = {
+        name: reason for name in batch if (reason := forced_high_risk(name)) is not None
+    }
+    if forced:
+        handoff["required_high_risk"] = forced
+    return handoff
+
+
+def _audit_report_guide(prompt: str | None) -> str | None:
+    """Return the prompt's report-writing sections, from Severity through Output format."""
+    if not prompt:
+        return None
+    start = prompt.find(_AUDIT_REPORT_GUIDE_START)
+    end = prompt.find(_AUDIT_REPORT_GUIDE_END, start)
+    if start < 0 or end < 0:
+        return None
+    return prompt[start:end].rstrip().removesuffix("---").rstrip()
 
 
 def _audit_review_handoff(
-    root: Path, result: dict[str, Any], coverage: dict
+    root: Path,
+    result: dict[str, Any],
+    coverage: dict,
+    *,
+    routine: bool = False,
+    audit_prompt: str | None = None,
 ) -> dict[str, Any]:
-    """Return bounded continuation context without discarding recoverable evidence."""
+    """Return bounded continuation context without discarding recoverable evidence.
+
+    A routine handoff follows an accepted receipt batch: the host already holds
+    the full action and its own exclusions, so both are shortened. The last
+    handoff carries the report-writing sections so the host never recovers the
+    whole prompt and every receipt just to write the report.
+    """
     gaps = (
         result.get("coverage_gaps") if result["status"] == "AUDIT_INCOMPLETE" else None
     )
@@ -4059,12 +4125,20 @@ def _audit_review_handoff(
             "remaining_file_count": len(remaining),
             "remaining_files_truncated": len(remaining) > len(batch),
         }
+    finished = not remaining and bool(coverage.get("files"))
+    routine = routine and not finished
+    exclusions = coverage.get("generated_exclusions", [])
+    report_guide = _audit_report_guide(audit_prompt) if finished else None
     return {
         **deepcopy(
             {
                 **response,
                 "continue_review": True,
-                "generated_exclusions": coverage.get("generated_exclusions", []),
+                **(
+                    {"generated_exclusion_count": len(exclusions)}
+                    if routine
+                    else {"generated_exclusions": exclusions}
+                ),
                 "remaining_file_count": len(remaining),
                 "next_files": batch,
                 "remaining_phases": gaps["remaining_phases"]
@@ -4073,18 +4147,15 @@ def _audit_review_handoff(
                 if coverage.get("files")
                 else [],
                 "context_recovery_tool": "get_run_status",
-                "next_action": _AUDIT_HANDOFF_ACTION.format(
-                    reread=_REREAD_SAVED_PROMPT
-                ),
+                "next_action": _AUDIT_ROUTINE_ACTION
+                if routine
+                else _AUDIT_HANDOFF_ACTION.format(reread=_REREAD_SAVED_PROMPT),
             }
         ),
         **{key: value for key, value in handoff.items() if key != "next_files"},
         # Durable per-file notes: the report is written from these, not from memory.
-        **(
-            {"candidate_notes": audit_candidate_notes(coverage)}
-            if not remaining and coverage.get("files")
-            else {}
-        ),
+        **({"candidate_notes": audit_candidate_notes(coverage)} if finished else {}),
+        **({"report_guide": report_guide} if report_guide else {}),
     }
 
 
@@ -4746,6 +4817,7 @@ async def choose_software_audit_action(
                 "status": "ERROR",
                 "reason": "Audit progress requires an active scan, a message, and valid paired file counts; do not combine it with a choice or report_ready.",
             }
+        rejected: list[dict] = []
         try:
             coverage = await asyncio.to_thread(
                 record_audit_coverage,
@@ -4757,6 +4829,7 @@ async def choose_software_audit_action(
                     item.model_dump() for item in details.generated_exclusions
                 ],
                 not_applicable_phases=details.not_applicable_phases,
+                rejected=rejected,
             )
         except (OSError, ValueError) as exc:
             log_unexpected(exc, "software audit coverage")
@@ -4785,6 +4858,23 @@ async def choose_software_audit_action(
             },
         )
         _publish_audit_progress(result)
+        if rejected:
+            logger.warning(
+                _LOG_AUDIT_RECEIPTS_REJECTED,
+                len(rejected),
+                len(details.files) - sum("path" in item for item in rejected),
+                "; ".join(item["reason"] for item in rejected),
+            )
+            return _first_prompt_delivery(
+                selected,
+                {
+                    "status": "ERROR",
+                    "reason": "; ".join(item["reason"] for item in rejected),
+                    "rejected_receipts": rejected,
+                    "progress": progress,
+                    "message": _AUDIT_RECEIPTS_REJECTED,
+                },
+            )
         return _first_prompt_delivery(
             selected,
             await asyncio.to_thread(
@@ -4792,6 +4882,9 @@ async def choose_software_audit_action(
                 selected.repo_root,
                 {key: result[key] for key in ("status", "output_path", "progress")},
                 coverage,
+                routine=bool(details.files)
+                and not _prompt_pending(selected.state.software_audit),
+                audit_prompt=previous.get("audit_prompt"),
             ),
         )
     if report_ready:
@@ -4838,7 +4931,11 @@ async def choose_software_audit_action(
             return _first_prompt_delivery(
                 selected,
                 await asyncio.to_thread(
-                    _audit_review_handoff, selected.repo_root, incomplete, coverage
+                    _audit_review_handoff,
+                    selected.repo_root,
+                    incomplete,
+                    coverage,
+                    audit_prompt=previous.get("audit_prompt"),
                 ),
             )
         result = await asyncio.to_thread(_audit_fix_from_report, report, None)
@@ -4886,6 +4983,7 @@ async def choose_software_audit_action(
                 selected.repo_root,
                 previous,
                 previous.get("coverage") or {},
+                audit_prompt=previous.get("audit_prompt"),
             ),
         )
     previous = selected.state.software_audit
@@ -4947,12 +5045,27 @@ def _compact_workflow(receipt: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _recovered_audit(audit: dict[str, Any]) -> dict[str, Any]:
+    """Return the prompt and inventory after context loss, without every receipt.
+
+    Receipts are already validated and saved; the report is written from
+    candidate_notes, and the next handoff names the files still to review.
+    """
+    recovered = deepcopy(audit)
+    coverage = recovered.get("coverage")
+    if isinstance(coverage, dict) and "reviews" in coverage:
+        notes = audit_candidate_notes(coverage)
+        coverage["reviewed_file_count"] = len(coverage.pop("reviews"))
+        coverage["candidate_notes"] = notes
+    return recovered
+
+
 def _live_run_status(
     selected: Engine, *, include_audit_details: bool = False
 ) -> dict[str, Any]:
     """Return live activity without waiting behind long engine mutations."""
     audit = (
-        deepcopy(selected.state.software_audit)
+        _recovered_audit(selected.state.software_audit)
         if include_audit_details
         else _compact_audit(selected.state.software_audit)
     )
@@ -4996,7 +5109,7 @@ def _live_run_status(
 def get_run_status(
     repo_root: str | None = None, include_audit_details: bool = False
 ) -> dict[str, Any]:
-    """Return phase, branch and counts; audit prompt/receipts only on explicit recovery."""
+    """Return phase, branch and counts; audit prompt and candidate notes only on explicit recovery."""
     return _run(
         "get_run_status",
         repo_root=repo_root,

@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -850,7 +851,12 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
         assert gaps["remaining_files"] == remaining[: server._AUDIT_BATCH_MAX_FILES]
         assert gaps["remaining_file_count"] == len(remaining)
         assert gaps["remaining_files_truncated"] is True
-    assert recovered["software_audit"] == engine.state.software_audit == original
+    assert engine.state.software_audit == original
+    restored = recovered["software_audit"]
+    assert restored["audit_prompt"] == original["audit_prompt"]
+    assert restored["coverage"]["files"] == paths
+    assert restored["coverage"]["reviewed_file_count"] == 140
+    assert "reviews" not in restored["coverage"]
     compact = default_status["software_audit"]
     assert "audit_prompt" not in compact and "coverage" not in compact
     assert compact["coverage_summary"]["reviewed_files"] == 140
@@ -946,6 +952,25 @@ def test_audit_batch_source_waits_for_preflight_and_skips_generated_files(tmp_pa
     assert "generation_preflight_done=true" in before["generation_preflight"]
     assert after["next_files"] == ["app.py"]
     assert after["next_sources"] == {"app.py": "1|x = 1"}
+
+
+def test_audit_batch_names_forced_high_risk_files_before_the_receipt(tmp_path):
+    """A host learns a path-forced risk from the handoff, not from a rejected receipt."""
+    # Arrange
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "proxy.conf.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "src" / "styles.css").write_text("a {}\n", encoding="utf-8")
+    (tmp_path / "plain.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Act
+    forced = server._audit_batch_handoff(
+        tmp_path, ["src/proxy.conf.json", "src/styles.css"], preflight_done=True
+    )
+    plain = server._audit_batch_handoff(tmp_path, ["plain.py"], preflight_done=True)
+
+    # Assert
+    assert forced["required_high_risk"] == {"src/proxy.conf.json": "proxy"}
+    assert "required_high_risk" not in plain
 
 
 @pytest.mark.parametrize(
@@ -1710,6 +1735,141 @@ def test_last_handoff_returns_every_candidate_line(tmp_path):
             "note": "startFrom uses a space-separated timestamp.",
         }
     ]
+
+
+def test_routine_handoff_is_short_and_last_handoff_carries_the_report_guide(
+    tmp_path,
+):
+    """Repeat full instructions only when the host may need them; end with the report rules."""
+    # Arrange
+    for name in ("a.py", "b.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    prompt = render_audit_prompt(datetime.now(UTC), "abc123")
+    exclusion = {"path": "gen.py", "evidence": {}}
+    coverage = record_audit_coverage(
+        tmp_path, audit_inventory(tmp_path), [_receipt("a.py")], []
+    )
+    finished = record_audit_coverage(
+        tmp_path, deepcopy(coverage), [_receipt("b.py")], []
+    )
+    coverage["generated_exclusions"] = [exclusion]
+    status = {"status": "AUDIT_IN_PROGRESS"}
+
+    # Act
+    routine = server._audit_review_handoff(
+        tmp_path, status, coverage, routine=True, audit_prompt=prompt
+    )
+    resumed = server._audit_review_handoff(
+        tmp_path, status, coverage, audit_prompt=prompt
+    )
+    last = server._audit_review_handoff(
+        tmp_path, status, finished, routine=True, audit_prompt=prompt
+    )
+
+    # Assert
+    assert routine["next_action"] == server._AUDIT_ROUTINE_ACTION
+    assert "do not end the turn" in routine["next_action"]
+    assert routine["generated_exclusion_count"] == 1
+    assert "generated_exclusions" not in routine
+    assert "report_guide" not in routine
+    assert resumed["generated_exclusions"] == [exclusion]
+    assert "draft. The server returns" in resumed["next_action"]
+    assert len(routine["next_action"]) < len(resumed["next_action"]) / 2
+    guide = last["report_guide"]
+    assert guide.startswith("## Severity")
+    assert "### 7. Selectable findings" in guide
+    assert "### 9. Investigated and rejected" in guide
+    assert "## Per-file review checklist" not in guide
+    assert "## Guidelines for the auditor" not in guide
+    assert len(guide) < len(prompt) / 3
+    assert "report_guide" in last["next_action"]
+
+
+def test_audit_recovery_returns_candidate_notes_instead_of_every_receipt(
+    tmp_path, monkeypatch
+):
+    """Context recovery must not resend receipts the server already validated."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    (engine.repo_root / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    receipt = _receipt("app.py")
+    receipt["checklist"]["general_defect"] = [{"line": 2, "note": "y is unused."}]
+    coverage = record_audit_coverage(
+        engine.repo_root, audit_inventory(engine.repo_root), [receipt], []
+    )
+    engine.state.software_audit = {
+        "status": "AUDIT_IN_PROGRESS",
+        "output_path": str(tmp_path / "report.md"),
+        "audit_prompt": "prompt",
+        "prompt_delivered": True,
+        "coverage": coverage,
+    }
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+
+    # Act
+    recovered = server.get_run_status(
+        str(engine.repo_root), include_audit_details=True
+    )["software_audit"]
+
+    # Assert
+    assert recovered["audit_prompt"] == "prompt"
+    assert "reviews" not in recovered["coverage"]
+    assert recovered["coverage"]["reviewed_file_count"] == 1
+    assert recovered["coverage"]["candidate_notes"] == [
+        {
+            "path": "app.py",
+            "category": "general_defect",
+            "line": 2,
+            "note": "y is unused.",
+        }
+    ]
+    assert "reviews" in engine.state.software_audit["coverage"]
+
+
+def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monkeypatch):
+    """One bad receipt must not discard the batch or resend source the host already has."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    for name in ("a.py", "b.py", "c.py"):
+        (engine.repo_root / name).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+    _record_human_audit(engine)
+    asyncio.run(
+        server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={"message": "preflight", "generation_preflight_done": True},
+        )
+    )
+    unexplained = _receipt("b.py", risk="high")
+
+    # Act
+    result = asyncio.run(
+        server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={
+                "message": "batch",
+                "files": [_receipt("a.py"), unexplained],
+                "completed_phases": ["data_access"],
+            },
+        )
+    )
+
+    # Assert
+    assert result["status"] == "ERROR"
+    assert [item.get("path") for item in result["rejected_receipts"]] == [
+        "b.py",
+        None,
+    ]
+    assert result["rejected_receipts"][1]["phase"] == "data_access"
+    assert "next_sources" not in result and "next_files" not in result
+    assert "resend only" in result["message"]
+    saved = engine.state.software_audit["coverage"]
+    assert set(saved["reviews"]) == {"a.py"}
+    assert "data_access" not in saved["completed_phases"]
+    assert result["progress"]["reviewed_files"] == 1
 
 
 def test_coverage_appendix_reports_scanner_only_paths_and_phase_reasons(tmp_path):

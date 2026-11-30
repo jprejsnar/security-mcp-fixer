@@ -664,3 +664,31 @@ def test_release_review_sends_only_selectable_versions(release_engine, monkeypat
     assert release_engine.select_package_version("one", _support())["status"] == (
         "VERSION_SELECTED"
     )
+
+
+def test_release_review_reuses_the_catalog_until_it_is_stale(
+    release_engine, monkeypatch
+):
+    """The review step must not download the catalog the host was just shown."""
+    # Arrange
+    clock = [0.0]
+    catalog = Mock(
+        return_value={
+            "source": "https://registry.npmjs.org/example",
+            "versions": ["3.0.0", "2.0.0", "1.0.1"],
+        }
+    )
+    monkeypatch.setattr("gitlab_security_mcp.engine.release_catalog", catalog)
+    monkeypatch.setattr("gitlab_security_mcp.engine.monotonic", lambda: clock[0])
+
+    # Act
+    release_engine.select_package_version("one")
+    selected = release_engine.select_package_version("one", _support())
+    reads_while_fresh = catalog.call_count
+    clock[0] = 24 * 60 * 60.0
+    release_engine.select_package_version("one")
+
+    # Assert
+    assert selected["status"] == "VERSION_SELECTED"
+    assert reads_while_fresh == 1
+    assert catalog.call_count == 2
