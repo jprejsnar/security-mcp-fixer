@@ -873,7 +873,10 @@ What each job still does:
   security branch, a clean tree, no merge or rebase, and corporate DNS.
   `pull_main_twice` runs `git pull --ff-only` twice. `create_security_branch`
   creates `security-fixes-YYYY-MM-DD` or reuses that exact name after log
-  review and guarded cleanup. `PRECHECK_FAILED`, `PULL_FAILED`,
+  review and guarded cleanup. A passed precheck names `pull_main_twice` as its
+  `next_tool`, and successful pulls name `create_security_branch`, so the host
+  does not request findings before the branch exists.
+  `PRECHECK_FAILED`, `PULL_FAILED`,
   `PREPARATION_FAILED`, and `BRANCH_CREATION_FAILED` set the job blocked. The
   failing tool stops there. The next `complete_security_run` marks that job
   `FAILED`, marks jobs 2–6 `SKIPPED`, and writes the job 7 report.
@@ -890,7 +893,13 @@ What each job still does:
   `verify_security_finding` loads one full record. `ERROR` or a status ending
   in `_FAILED` blocks the run the same way as job 1. Verification starts in
   job 3, not in this job.
-- **Job 3.** Package findings are assessed here. `verify_security_finding` may
+- **Job 3.** Package findings are assessed here. Before `select_security_fixes`
+  opens its form, and before job 4 asks for reviews, the server verifies every
+  unassessed finding outside SAST, secret detection, DAST, and fuzzing on up to
+  eight workers. It does not send one host call per finding. A finding whose
+  server verification fails is logged and returned in `FINDING_REVIEW_REQUIRED`,
+  whose message tells the host to verify every listed id in the same turn.
+  `verify_security_finding` may
   overlap for up to eight findings. Each one uses local manifests, lockfiles,
   Gradle or Maven trees, then OSV, GitHub, and NVD, plus named CVE and CWE
   pages. The same finding stays serialized. Source and config findings loop
@@ -1661,8 +1670,12 @@ the evidence schema of `qualify_package_update`; collecting reviews is read-only
 not consent. If evidence cannot establish safety, supply the exact package/target
 and an honest `blocked_reason`; that choice is labeled blocked and never edited.
 A `PACKAGE_REVIEW_REQUIRED` reason lists every missing piece at once: the review
-itself, the complete package documentation fields, and each required manager
-documentation source, so one corrected call can satisfy it. The reason also says
+itself, the complete package documentation fields, each required manager
+documentation source, and, when no corporate policy file is configured, every
+missing `review.license` field, so one corrected call can satisfy it. Each
+listed item returns only the plan identity the review must match (ecosystem,
+manager, package, installed and target versions, files), not the release
+review or qualifiers the host already sent. The reason also says
 to resend `select_security_fixes` with `package_reviews` keyed by finding ID and
 not to call `qualify_package_update` before the human selects, because the
 approval gate refuses qualification until then.
@@ -2225,7 +2238,10 @@ stderr excerpt. Each time a job finishes, the server saves
 `.security-mcp/resume/checkpoint.json`: the complete run state and the content
 of every changed checkout file. A finished run, an aborted run, or a new run
 removes it. A checkpoint whose changed files exceed 64 MiB keeps no content; that
-run can be aborted but not resumed.
+run can be aborted but not resumed. A changed file the server cannot read, such
+as an Office `~$` owner file held open by Excel, is logged and listed under
+`preserved`; the rest of the checkpoint is still saved, and resume leaves that
+file untouched and returns it in `preserved_files`.
 
 When the IDE restarts, a native Windows window asks **Continue**, **Abort**, or
 **Decide later**. Until the user decides, every tool call except
@@ -4026,17 +4042,18 @@ checkout folder name when no project is known.
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
 | Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+| `.security-mcp/lint-issues.json` | Best-effort initial lint diagnostics and raw output, with completeness recorded. Informational only; never gates security fixes. |
+| `.security-mcp/lint-rules.json` | Observed violation rule names, counts and severities for managing project lint configuration. Not a configuration file or an acceptance gate. |
+| `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |
+| `.security-mcp/reports/<project>-security-remediation-report-*.json` | Machine-readable companion evidence. |
 
 For SQE diagnostics, use the ZIP at Job 7's `log_archive.path`. A ZIP of the
 checkout's `.security-mcp` folder taken after archival won't contain the
 archived logs. The emitted remediation JSON records `REPORT_GENERATED` as its
 `run_status`; `validation_status` separately says whether validation ran.
-Gradle dependency inspection requests `--warning-mode=all` and reports distinct
-deprecation messages from command output as non-blocking validation caveats.
-| `.security-mcp/lint-issues.json` | Best-effort initial lint diagnostics and raw output, with completeness recorded. Informational only; never gates security fixes. |
-| `.security-mcp/lint-rules.json` | Observed violation rule names, counts and severities for managing project lint configuration. Not a configuration file or an acceptance gate. |
-| `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |
-| `.security-mcp/reports/<project>-security-remediation-report-*.json` | Machine-readable companion evidence. |
+Gradle dependency inspection requests `--warning-mode=all` and reports each
+distinct deprecation message once as a non-blocking validation caveat, even when
+several configurations' commands print it.
 
 The report includes these review categories:
 

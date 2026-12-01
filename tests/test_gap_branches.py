@@ -571,6 +571,32 @@ def test_reports_include_dismissal_details_and_unresolved_blockers(tmp_path):
     assert written["status"] == "WORKFLOW_COMPLETE"
 
 
+def test_one_gradle_deprecation_is_one_caveat_across_configurations():
+    """Each Gradle configuration's command repeats the same deprecation text."""
+    # Arrange
+    warning = (
+        "Configuration.setVisible(boolean) is scheduled to be removed in Gradle 11."
+    )
+    state = RunState(
+        findings=[
+            {
+                "id": configuration,
+                "dependencyResolution": {
+                    "command": f"gradlew dependencies --configuration {configuration}",
+                    "warnings": [warning],
+                },
+            }
+            for configuration in ("runtimeClasspath", "quarkusDevRuntimeClasspath")
+        ]
+    )
+
+    # Act
+    caveats = _validation_caveats(state)
+
+    # Assert
+    assert [caveat["detail"] for caveat in caveats] == [warning]
+
+
 def test_documentation_progress_and_page_failures_stay_informational(
     monkeypatch, caplog
 ):

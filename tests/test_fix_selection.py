@@ -192,7 +192,7 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
         engine, "run_prechecks", Mock(return_value={"status": "PRECHECK_PASSED"})
     )
     monkeypatch.setattr(
-        engine, "pull_main_twice", Mock(return_value={"status": "PULLED"})
+        engine, "pull_main_twice", Mock(return_value={"status": "PULLS_SUCCEEDED"})
     )
     monkeypatch.setattr(
         engine,
@@ -206,15 +206,17 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
     )
 
     # Act
-    server.run_prechecks(str(tmp_path))
+    prechecked = server.run_prechecks(str(tmp_path))
     denied = server.list_security_findings(repo_root=str(tmp_path))
-    server.pull_main_twice(str(tmp_path))
+    pulled = server.pull_main_twice(str(tmp_path))
     assert engine.state.workflow["current"] == 1
     server.create_security_branch(str(tmp_path))
     assert engine.state.workflow["current"] == 2
     server.list_security_findings(repo_root=str(tmp_path))
 
     # Assert
+    assert prechecked["next_tool"] == "pull_main_twice"
+    assert pulled["next_tool"] == "create_security_branch"
     assert denied["status"] == "JOB_ORDER_REQUIRED"
     assert engine.state.workflow["current"] == 3
     engine.close()
@@ -228,6 +230,37 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
         "PENDING",
     ]
     engine.list_security_findings.assert_called_once()
+
+
+def test_server_verifies_package_findings_instead_of_one_host_call_each(
+    tmp_path, monkeypatch, caplog
+):
+    """Container findings need no host input; only a failure goes back to the host."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=3)
+    engine.state.findings += [
+        {"id": f"image-{index}", "category": "container_scanning"} for index in range(3)
+    ] + [{"id": "code", "category": "sast"}]
+    verified = []
+
+    def verify(finding_id):
+        """Record a deterministic decision, except for one unexpected failure."""
+        verified.append(finding_id)
+        if finding_id == "image-2":
+            raise RuntimeError("advisory client closed")
+        engine.state.decisions[finding_id] = {"decision": "MANUAL_REVIEW"}
+
+    monkeypatch.setattr(engine, "verify_security_finding", verify)
+
+    # Act
+    result = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
+
+    # Assert
+    assert sorted(verified) == ["image-0", "image-1", "image-2"]
+    assert result["status"] == "FINDING_REVIEW_REQUIRED"
+    assert result["finding_ids"] == ["image-2"]
+    assert "all in this turn" in result["message"]
+    assert "advisory client closed" in caplog.text
 
 
 @pytest.mark.parametrize(

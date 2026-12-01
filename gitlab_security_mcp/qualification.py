@@ -83,6 +83,12 @@ _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE = "No corporate 
 _RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE = (
     "Unlicensed terms cannot qualify a package update"
 )
+_LICENSE_TEXT_FIELDS = ("expression", "obligations", "assessment")
+_LICENSE_PERMISSION_FIELDS = ("commercial_use_permitted", "no_license_fees")
+_LICENSE_SOURCES_LABEL = "Official target-version license terms"
+_LICENSE_FIELD_LABEL = "License {}"
+_UNLICENSED_EXPRESSIONS = frozenset({"UNLICENSED"})
+_PROBLEM_SEPARATOR = " "
 _RAISE_PACKAGE_APPROVAL_POLICY_REQUIRES_SCHEMA_VERSION_1 = (
     "Package approval policy requires schema_version 1"
 )
@@ -729,29 +735,46 @@ def _check_variants(manager: str, kind: str) -> list[list[str]]:
     ]
 
 
-def reviewed_license_policy(root: Path, plan: dict, review: dict) -> dict:
-    """Use documented license terms without inventing corporate approval."""
-    license_review = review.get("license")
+def license_review_problems(review: object) -> list[str]:
+    """Return every gap in ``review.license`` so one corrected review can satisfy it.
+
+    Paid, restricted, or unlicensed terms are decisions rather than gaps;
+    ``reviewed_license_policy`` enforces them.
+    """
+    license_review = review.get("license") if isinstance(review, dict) else None
     if not isinstance(license_review, dict):
-        raise ValueError(
-            _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE
-        )
-    for key in ("expression", "obligations", "assessment"):
-        _text(license_review.get(key), f"License {key}")
-    if license_review["expression"].strip().upper() in {
-        "UNLICENSED",
-    }:
-        raise ValueError(_RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE)
-    _sources(license_review.get("sources"), "Official target-version license terms")
-    warnings = []
-    for field in ("commercial_use_permitted", "no_license_fees"):
+        return [_RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE]
+    problems = []
+    for key in _LICENSE_TEXT_FIELDS:
+        try:
+            _text(license_review.get(key), _LICENSE_FIELD_LABEL.format(key))
+        except ValueError as exc:
+            problems.append(str(exc))
+    try:
+        _sources(license_review.get("sources"), _LICENSE_SOURCES_LABEL)
+    except ValueError as exc:
+        problems.append(str(exc))
+    for field in _LICENSE_PERMISSION_FIELDS:
         if field not in license_review or (
             license_review[field] is not None
             and not isinstance(license_review[field], bool)
         ):
-            raise ValueError(
+            problems.append(
                 _RAISE_LICENSE_MUST_BE_TRUE_OR_EXPLICITLY_NULL_WHEN.format(field)
             )
+    return problems
+
+
+def reviewed_license_policy(root: Path, plan: dict, review: dict) -> dict:
+    """Use documented license terms without inventing corporate approval."""
+    problems = license_review_problems(review)
+    if problems:
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
+    license_review = review["license"]
+    if license_review["expression"].strip().upper() in _UNLICENSED_EXPRESSIONS:
+        raise ValueError(_RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE)
+    warnings = []
+    for field in _LICENSE_PERMISSION_FIELDS:
         if license_review[field] is False:
             raise ValueError(
                 _RAISE_PAID_OR_RESTRICTED_LICENSE_AUTOMATIC_UPGRADE_BLOCKED_USER

@@ -59,6 +59,7 @@ from gitlab_security_mcp.engine import (
     Engine,
     _workspace_checkout,
 )
+from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.progress import publish as publish_editor_progress
 from gitlab_security_mcp.progress_extension import (
     install_progress_extension,
@@ -219,7 +220,8 @@ A precheck, branch,
 or execution blocker stops edits, not reporting. A package with no safe release
 stays unresolved; continue other findings, save reports, and offer the audit.
 Each tool description is the procedure for that step.
-Use verify_security_finding for every finding. The cited file is in that
+Call verify_security_finding only for ids a FINDING_REVIEW_REQUIRED result
+   lists; the server verifies package findings itself. The cited file is in that
    result. Do not open it again. Open a caller only when the result does not
    include it. A false-positive reason is at most
    2 everyday sentences about why the warning does not apply.
@@ -443,6 +445,8 @@ _LOG_SHUTDOWN_STARTED = "MCP shutdown started; cancelling %s owned background ta
 _LOG_SHUTDOWN_FINISHED = "MCP shutdown finished"
 _LOG_SHUTDOWN_TASK_FAILED = "Owned background task failed during MCP shutdown"
 _TOOL_RUN_PRECHECKS = "run_prechecks"
+_TOOL_PULL_MAIN_TWICE = "pull_main_twice"
+_PRECHECK_STEP_TOOLS = frozenset({_TOOL_RUN_PRECHECKS, _TOOL_PULL_MAIN_TWICE})
 _TOOL_LIST_SECURITY_FINDINGS = "list_security_findings"
 _TOOL_VERIFY_SECURITY_FINDING = "verify_security_finding"
 _STATUS_ERROR = "ERROR"
@@ -1743,6 +1747,9 @@ def _run(
                 _log_run_receipt(owner_blocker["status"], selected.state.workflow)
                 return {**owner_blocker, "no_changes_attempted": True}
         result = getattr(selected, tool_name)(*args, **kwargs)
+        next_step = workflow.precheck_next_tool(result.get("status", ""))
+        if next_step is not None and tool_name in _PRECHECK_STEP_TOOLS:
+            result["next_tool"] = next_step
         if (
             tool_name == _TOOL_RUN_PRECHECKS
             and result["status"] != _STATUS_REMEDIATION_RUNNING
@@ -2458,6 +2465,57 @@ async def _open_fix_selection(
             await dialog.close()
 
 
+# These categories need the host AI's source review; others are decided on the server.
+_HOST_REVIEW_CATEGORIES = frozenset(
+    {"sast", "secret_detection", "dast", "coverage_fuzzing", "api_fuzzing"}
+)
+_DECISION_SOURCE_REVIEW_REQUIRED = "SOURCE_REVIEW_REQUIRED"
+_STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
+_FINDING_REVIEW_MESSAGE = (
+    "Call verify_security_finding for each id, all in this turn; do not end the "
+    "turn between ids. The cited file is in that result. Do not open it again. "
+    "Open a caller only when the result does not include it. Unknown "
+    "reachability is not a false positive."
+)
+_LOG_SERVER_VERIFICATION = (
+    "Server verified %s finding(s) on %s without host calls; %s still need the host"
+)
+_SERVER_VERIFICATION = "server-side verification of finding {}"
+
+
+def _verify_on_server(selected: Engine, finding_id: str) -> None:
+    """Assess one finding on a worker. A failure leaves it for the host to verify."""
+    try:
+        selected.verify_security_finding(finding_id)
+    except Exception as exc:
+        log_unexpected(exc, _SERVER_VERIFICATION.format(finding_id))
+
+
+async def _verify_without_host(selected: Engine) -> None:
+    """Assess unassessed findings that need no host input, concurrently.
+
+    One host round trip per finding spent AI tokens on deterministic work and
+    let the host stop partway through a long list.
+    """
+    state = selected.state
+    pending = [
+        item["id"]
+        for item in state.findings
+        if item.get("category") not in _HOST_REVIEW_CATEGORIES
+        and item["id"] not in state.decisions
+    ]
+    if not pending:
+        return
+    await asyncio.to_thread(map_ordered, partial(_verify_on_server, selected), pending)
+    remaining = sum(finding_id not in state.decisions for finding_id in pending)
+    logger.info(
+        _LOG_SERVER_VERIFICATION,
+        len(pending) - remaining,
+        selected.repo_root,
+        remaining,
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Select security issues to fix",
@@ -2478,24 +2536,19 @@ async def select_security_fixes(
         return blocked
     job = selected.state.workflow.get("current")
     if job == JOB_PACKAGES:
+        await _verify_without_host(selected)
         missing = [
             item["id"]
             for item in selected.state.findings
-            if item.get("category")
-            not in {
-                "sast",
-                "secret_detection",
-                "dast",
-                "coverage_fuzzing",
-                "api_fuzzing",
-            }
+            if item.get("category") not in _HOST_REVIEW_CATEGORIES
             and item["id"] not in selected.state.decisions
         ]
         if missing:
             return {
-                "status": "FINDING_REVIEW_REQUIRED",
+                "status": _STATUS_FINDING_REVIEW_REQUIRED,
                 "finding_ids": missing,
                 "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
+                "message": _FINDING_REVIEW_MESSAGE,
             }
     native = desktop_approval.available()
     protocol = ctx.protocol_version
@@ -3373,11 +3426,13 @@ async def _continue_workflow(
         )
         job = JOB_FALSE_POSITIVES
     if job == JOB_FALSE_POSITIVES:
+        await _verify_without_host(selected)
         missing = [
             item["id"]
             for item in state.findings
             if item["id"] not in state.decisions
-            or state.decisions[item["id"]].get("decision") == "SOURCE_REVIEW_REQUIRED"
+            or state.decisions[item["id"]].get("decision")
+            == _DECISION_SOURCE_REVIEW_REQUIRED
         ]
         if missing:
             workflow.activity(
@@ -3386,10 +3441,10 @@ async def _continue_workflow(
                 status="WAITING_FOR_AI",
             )
             return {
-                "status": "FINDING_REVIEW_REQUIRED",
+                "status": _STATUS_FINDING_REVIEW_REQUIRED,
                 "finding_ids": missing,
                 "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
-                "message": "Call verify_security_finding for each id. The cited file is in that result. Do not open it again. Open a caller only when the result does not include it. Unknown reachability is not a false positive.",
+                "message": _FINDING_REVIEW_MESSAGE,
             }
         if not state.false_positive_approval_form:
             review = await submit_false_positive_approvals(ctx, str(selected.repo_root))

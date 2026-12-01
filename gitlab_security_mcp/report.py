@@ -219,18 +219,14 @@ def _validation_caveats(state: RunState) -> list[dict]:
                     kind: len(entries) for kind, entries in row["diagnostics"].items()
                 }
             caveats.append(item)
+    # One deprecation appears once even when several configurations' commands emit it.
     seen = set()
     for finding in state.findings:
         inspection = finding.get("dependencyResolution") or {}
         for warning in inspection.get("warnings") or []:
-            identity = (
-                inspection.get("command"),
-                inspection.get("stdout_log_path"),
-                warning,
-            )
-            if identity in seen:
+            if warning in seen:
                 continue
-            seen.add(identity)
+            seen.add(warning)
             item = {
                 "phase": "Dependency inspection",
                 "status": "WARNING",

@@ -139,6 +139,10 @@ _LOG_CHECKPOINT_TOO_LARGE = (
     "Changed files under %s exceed %s bytes; this checkpoint can be aborted but "
     "not resumed"
 )
+_LOG_CHECKPOINT_FILE_PRESERVED = (
+    "Checkpoint for %s cannot read %s, probably held open by another program; "
+    "resume will leave it untouched: %s"
+)
 _LOG_OWNER_LOCK_FAILED = "Run-owner lock failed operation=%s checkout=%s lock=%s pid=%s errno=%s winerror=%s: %s"
 _LOG_RUN_ACTIVE_ELSEWHERE = (
     "Run-owner lock busy checkout=%s lock=%s pid=%s errno=%s winerror=%s"
@@ -330,30 +334,49 @@ def _json_default(value: object) -> object:
     raise TypeError(type(value).__name__)
 
 
-def _changed_file_contents(engine: Engine) -> tuple[dict[str, str | None], bool]:
-    """Copy every changed checkout file; None marks a deleted tracked file."""
+def _changed_file_contents(
+    engine: Engine,
+) -> tuple[dict[str, str | None], bool, list[str]]:
+    """Copy every changed checkout file; None marks a deleted tracked file.
+
+    A file another program holds open, such as an Office ``~$`` owner file,
+    is listed as preserved: resume leaves it untouched instead of failing the
+    whole checkpoint.
+    """
     contents: dict[str, str | None] = {}
+    preserved: list[str] = []
     total = 0
     for path in engine.git.changed_paths():
         target = engine.repo_root / path
         if not target.is_file():
             contents[path] = None
             continue
-        data = target.read_bytes()
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            logger.warning(
+                _LOG_CHECKPOINT_FILE_PRESERVED,
+                engine.repo_root,
+                path,
+                exc,
+                exc_info=exc,
+            )
+            preserved.append(path)
+            continue
         total += len(data)
         if total > MAX_CHECKPOINT_FILE_BYTES:
             logger.warning(
                 _LOG_CHECKPOINT_TOO_LARGE, engine.repo_root, MAX_CHECKPOINT_FILE_BYTES
             )
-            return {}, False
+            return {}, False, preserved
         contents[path] = base64.b64encode(data).decode("ascii")
-    return contents, True
+    return contents, True, preserved
 
 
 def write_checkpoint(engine: Engine) -> None:
     """Save the state and changed files at a job boundary. Failure keeps the last one."""
     try:
-        files, restorable = _changed_file_contents(engine)
+        files, restorable, preserved = _changed_file_contents(engine)
         checkpoint = {
             "format": _CHECKPOINT_FORMAT,
             "server_version": __version__,
@@ -371,6 +394,7 @@ def write_checkpoint(engine: Engine) -> None:
                 "head": engine.git.head(),
                 "files": files,
                 "restorable": restorable,
+                "preserved": preserved,
             },
         }
         text = json.dumps(checkpoint, default=_json_default, ensure_ascii=False)
@@ -465,12 +489,18 @@ def _safe_target(root: Path, relative: str) -> Path:
     return target
 
 
-def _restore_files(engine: Engine, saved: dict[str, str | None]) -> list[str]:
-    """Put the checkout back to the checkpoint and return the paths undone."""
+def _restore_files(
+    engine: Engine, saved: dict[str, str | None], preserved: list[str]
+) -> list[str]:
+    """Put the checkout back to the checkpoint and return the paths undone.
+
+    Preserved paths were held open by another program at checkpoint time and
+    are never deleted or rewritten here.
+    """
     root = engine.repo_root.resolve()
     undone = []
     for path, untracked in engine.git.changed_paths().items():
-        if path in saved:
+        if path in saved or path in preserved:
             continue
         undone.append(path)
         if untracked:
@@ -553,7 +583,8 @@ def resume_run(engine: Engine) -> dict[str, Any]:
                 )
             )
         with engine._lock:
-            undone = _restore_files(engine, saved_git["files"])
+            preserved = saved_git.get("preserved") or []
+            undone = _restore_files(engine, saved_git["files"], preserved)
             known = {item.name for item in fields(RunState)}
             state = RunState(
                 **{
@@ -598,6 +629,7 @@ def resume_run(engine: Engine) -> dict[str, Any]:
         "job": label,
         "next_tool": tool,
         "undone_files": undone,
+        "preserved_files": preserved,
         "message": _RESUMED_MESSAGE.format(job=number, label=label, tool=tool),
     }
 

@@ -74,6 +74,7 @@ from gitlab_security_mcp.qualification import (
     backup_dependency_files,
     capture_version_alignment,
     dependency_file_hashes,
+    license_review_problems,
     load_policy,
     package_script_hashes,
     render_version_alignment,
@@ -154,6 +155,16 @@ _RAISE_LATEST_ELIGIBLE_TARGET_IS_AFFECTED = "Latest eligible target {} is affect
 _RAISE_TARGET_ADVISORY_PACKAGE_MISMATCH = "Target advisory evidence does not match the requested package; manual investigation required"
 # qualify_package_update is refused until the human selects, so reviews must travel
 # with select_security_fixes; a stored review from an earlier call is still reused.
+# A retry needs only what the review must match; the host already holds the rest.
+_REVIEW_RETRY_PLAN_KEYS = (
+    "ecosystem",
+    "manager",
+    "package",
+    "installed",
+    "target",
+    "files",
+)
+_PROBLEM_SEPARATOR = " "
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
     "Before the unchecked selection form opens, write one review per listed finding "
     "in the qualification review schema from the server instructions (official docs, "
@@ -366,15 +377,28 @@ def _workspace_checkout() -> Path | None:
     return None
 
 
-def _package_review_problems(plan: dict, review: dict) -> list[str]:
-    """Report every independent review gap at once so the host needs one retry."""
+def _package_review_problems(
+    plan: dict, review: dict, *, license_required: bool
+) -> list[str]:
+    """Report every independent review gap at once so the host needs one retry.
+
+    Without a corporate policy file the review's license terms are the approval,
+    so their gaps are reported here too, not discovered on a later retry.
+    """
     problems = []
     for check in (review_package, functools.partial(review_manager_guidance, plan)):
         try:
             check(review)
         except (ValueError, TypeError) as exc:
             problems.append(str(exc))
+    if license_required:
+        problems.extend(license_review_problems(review))
     return problems
+
+
+def _review_retry_plan(plan: dict) -> dict:
+    """Return the plan identity a review must match, not evidence the host already has."""
+    return {key: deepcopy(plan[key]) for key in _REVIEW_RETRY_PLAN_KEYS if key in plan}
 
 
 def _progress_severity(finding: dict) -> str:
@@ -1704,6 +1728,7 @@ class Engine:
         prepared = {}
         warnings = {}
         required = []
+        license_required = self._license_review_required()
         for item in candidates:
             finding = self._finding(item["id"]) or {}
             plan = finding.get("proposedFix") or {}
@@ -1732,10 +1757,12 @@ class Engine:
                     for key in ("ecosystem", "package", "target")
                 ):
                     raise ValueError(
-                        " ".join(
+                        _PROBLEM_SEPARATOR.join(
                             [
                                 _RAISE_PROVIDE_THE_COMPLETE_COMPATIBILITY_LICENSE_REVIEW_FOR_THIS,
-                                *_package_review_problems(plan, {}),
+                                *_package_review_problems(
+                                    plan, {}, license_required=license_required
+                                ),
                             ]
                         )
                     )
@@ -1749,9 +1776,11 @@ class Engine:
                         )
                     prepared[item["id"]] = deepcopy(review)
                     continue
-                problems = _package_review_problems(plan, review)
+                problems = _package_review_problems(
+                    plan, review, license_required=license_required
+                )
                 if problems:
-                    raise ValueError(" ".join(problems))
+                    raise ValueError(_PROBLEM_SEPARATOR.join(problems))
                 review_major_upgrade(self.repo_root, plan, review)
                 policy = self._package_policy(plan, review)
                 self._require_package_version(plan)
@@ -1761,7 +1790,7 @@ class Engine:
                 required.append(
                     {
                         "finding_id": item["id"],
-                        "plan": deepcopy(plan),
+                        "plan": _review_retry_plan(plan),
                         "reason": str(exc),
                         "manager_documentation": manager_documentation(plan),
                     }
@@ -3754,6 +3783,10 @@ class Engine:
                 return change
         return None
 
+    def _license_review_required(self) -> bool:
+        """Without a corporate policy file, the review's own license terms are the approval."""
+        return not (self._package_policy_required or self.package_policy_path.exists())
+
     def _package_policy(self, plan: dict, review: dict) -> dict:
         """Enforce configured/existing policy, otherwise require license review."""
         review_manager_guidance(plan, review)
@@ -3778,7 +3811,7 @@ class Engine:
             raise ValueError(
                 _RAISE_PAID_OR_RESTRICTED_LICENSE_AUTOMATIC_UPGRADE_BLOCKED_FLAG
             )
-        if self._package_policy_required or self.package_policy_path.exists():
+        if not self._license_review_required():
             policy = load_policy(self.repo_root, self.package_policy_path, plan)
         else:
             policy = reviewed_license_policy(self.repo_root, plan, review)

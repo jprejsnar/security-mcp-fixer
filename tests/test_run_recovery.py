@@ -3,6 +3,7 @@
 import errno
 import logging
 import os
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,7 @@ from tests.conftest import commit_all, git
 BRANCH = "security-fixes-2026-11-30"
 BASE = "base\n"
 FINISHED_EDIT = "finished job edit\n"
+OFFICE_OWNER_FILE = "~$Report.xlsx"
 OWNER_LOCK_FILENAME = "gitlab-security-mcp.owner.lock"
 LEGACY_OWNER_LOCK_FILENAME = "owner.lock"
 ERRNO_LOG_FIELD = "errno="
@@ -65,6 +67,46 @@ def test_resume_restarts_only_the_interrupted_job(interrupted):
     assert engine.state.branch_name == BRANCH
     assert run_recovery.interrupted_run(interrupted) is None
     engine.close()
+
+
+def test_checkpoint_preserves_a_file_another_program_holds_open(repo, monkeypatch):
+    """An open Office owner file must not stop the checkpoint or be deleted on resume."""
+    # Arrange
+    (repo / "app.txt").write_text(BASE, encoding="utf-8")
+    commit_all(repo)
+    git(repo, "checkout", "-b", BRANCH)
+    first = Engine(repo, gitlab=Mock(), advisory=Mock())
+    assert run_recovery.claim_run(repo, first.git) is None
+    workflow.start(first)
+    first.state.branch_name = BRANCH
+    first.state.status = "FINDINGS_LISTED"
+    (repo / "app.txt").write_text(FINISHED_EDIT, encoding="utf-8")
+    held = repo / OFFICE_OWNER_FILE
+    held.write_text("owner", encoding="utf-8")
+    read_bytes = Path.read_bytes
+
+    def held_open(path):
+        """Model Excel holding its owner file open."""
+        if path.name == OFFICE_OWNER_FILE:
+            raise PermissionError(errno.EACCES, "held open", str(path))
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", held_open)
+
+    # Act
+    workflow.advance(first)
+    first.close()
+    engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+    result = run_recovery.resume_run(engine)
+
+    # Assert
+    try:
+        assert result["status"] == "RUN_RESUMED"
+        assert result["preserved_files"] == [OFFICE_OWNER_FILE]
+        assert held.exists()
+        assert (repo / "app.txt").read_text(encoding="utf-8") == FINISHED_EDIT
+    finally:
+        engine.close()
 
 
 def test_abort_stashes_edits_and_leaves_a_clean_main(interrupted):

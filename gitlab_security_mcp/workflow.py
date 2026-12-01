@@ -48,6 +48,11 @@ _JOB_ORDER_MESSAGE = (
 )
 
 
+def precheck_next_tool(status: str) -> str | None:
+    """Name the job 1 step that follows a successful precheck or pull."""
+    return _PRECHECK_NEXT_TOOL.get(status)
+
+
 def start(engine: Engine) -> None:
     """Create one sequential run; disk receipts are never loaded as permission."""
     with engine._lock:
