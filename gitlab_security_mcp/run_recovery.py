@@ -35,6 +35,7 @@ from gitlab_security_mcp.util import (
     GIT_OPERATION_FAILURES,
     atomic_write_text,
     log_unexpected,
+    mark_server_log_start,
 )
 
 if TYPE_CHECKING:
@@ -278,6 +279,7 @@ def claim_run(
                 os.close(handle)
             else:
                 _owned[root] = (handle, path)
+                mark_server_log_start(root)
                 logger.info(_LOG_OWNER_LOCK_ACQUIRED, root, path, os.getpid())
     except GIT_OPERATION_FAILURES as exc:
         _log_lock_failure(operation, root, path, exc)

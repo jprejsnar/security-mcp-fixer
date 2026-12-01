@@ -73,6 +73,7 @@ from gitlab_security_mcp.qualification import (
     PACKAGE_ECOSYSTEMS,
     backup_dependency_files,
     capture_version_alignment,
+    changed_dependency_files,
     dependency_file_hashes,
     license_review_problems,
     load_policy,
@@ -3790,7 +3791,7 @@ class Engine:
             if (
                 receipt.get("plan") == proposed
                 and expected
-                and dependency_file_hashes(self.repo_root, expected) == expected
+                and not changed_dependency_files(self.repo_root, expected)
             ):
                 return change
         return None

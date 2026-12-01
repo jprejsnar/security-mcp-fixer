@@ -1033,8 +1033,10 @@ Running alongside every job:
   as permission. In that file and in the JSON report, each whole-checkout hash
   map (`tree`, `validated_tree`, `lint_baseline.tree`) is written as its file
   count and one SHA-256 digest, not one hash per file. INFO and higher server logs go to stderr and to a process
-  temp spool. Job 7 copies the checkout logs and that spool into the home zip
-  named above, as `server.log`, then deletes the checkout files. The spool is
+  temp spool. Job 7 copies the checkout logs and the spool lines written since
+  that checkout's run claimed its owner lock into the home zip named above, as
+  `server.log`, then deletes the checkout files. Another checkout's earlier run
+  in the same server process is not copied. The spool is
   removed when the process exits.
 - **Audit continuation hooks (opt-in):** Cursor and Copilot stop hooks continue
   an unfinished approved audit for the same session, up to 24 turns (8 for
@@ -2349,7 +2351,10 @@ component's manifest, manager, and scanner-reported installed version. Node
 remediation and qualification checks use the owning component's directory.
 For pnpm components with `pnpm-workspace.yaml`, transitive override plans edit
 that workspace configuration while preserving comments and unrelated pins;
-otherwise they use the component's `package.json`. Discovery does not waive
+otherwise they use the component's `package.json`. A new override goes at the
+end of the `overrides` block, before the blank line that separates it from the
+next key, so `pnpm install` does not reformat the file and invalidate the
+reviewed edit's hash. Discovery does not waive
 advisory verification, major-version review, or package qualification.
 Node, .NET, Java, NGINX, and Docker
 are needed only for the validation paths that apply to that checkout. Platform
@@ -3366,7 +3371,7 @@ settings do not prevent MCP initialization or tool discovery. Tool errors
 include the stage, repository (when available), server working directory, and
 corrective action. Git precheck errors include the attempted checkout and
 recovery instructions. Diagnostic logs go to stderr, never MCP stdout. The
-same redacted lines are copied into the job 7 zip as `server.log`. If the
+same redacted lines from that checkout's run are copied into the job 7 zip as `server.log`. If the
 Python executable or dependencies prevent startup altogether, consult Cursor's
 MCP server log and verify the configured interpreter and installed requirements.
 
@@ -4049,7 +4054,7 @@ checkout folder name when no project is known.
 | `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
-| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
 | `.security-mcp/lint-issues.json` | Best-effort initial lint diagnostics and raw output, with completeness recorded. Informational only; never gates security fixes. |
 | `.security-mcp/lint-rules.json` | Observed violation rule names, counts and severities for managing project lint configuration. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |
@@ -4212,7 +4217,9 @@ A failed required command sets `VALIDATION_FAILED`; a missing required tool or
 incomplete required evidence yields `VALIDATION_INCOMPLETE`. Neither permits
 claiming a security fix is validated. Policy checks remain mandatory. A rejected
 candidate restores only updater-owned files still matching their applied hashes;
-later user edits are never overwritten. Batch diagnosis returns
+later user edits are never overwritten. `pnpm-workspace.yaml` is fingerprinted
+by its parsed settings, so pnpm reformatting the reviewed override is not a
+later edit; a changed setting is, and the rejection names each changed file. Batch diagnosis returns
 `VALIDATION_COMPLETE` for a tested green subset, or `FIX_REJECTED` with
 `continue_with_next_finding: true` when all candidates were rejected and the
 restored baseline proved green. Retain every rejection reason in the report. Unsafe

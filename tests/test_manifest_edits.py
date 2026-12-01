@@ -428,6 +428,36 @@ def test_override_keeps_indent_and_non_ascii(tmp_path):
     assert json.loads(text)["overrides"] == {"minimist": "1.2.6"}
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("inline", ["", "   # pinned for CVE"])
+def test_pnpm_override_goes_before_the_blank_line_that_ends_its_block(
+    tmp_path, inline, newline
+):
+    """pnpm rewrites a misplaced entry, which invalidated the reviewed edit hash."""
+    # Arrange
+    frontend = tmp_path / "frontend"
+    frontend.mkdir()
+    (frontend / "package.json").write_text("{}\n", encoding="utf-8")
+    workspace = frontend / "pnpm-workspace.yaml"
+    lines = [
+        "overrides:",
+        "  # keep parsers fixed",
+        f"  'parse5@8': ^8.1.1{inline}",
+        "",
+        "peerDependencyRules:",
+        "  allowedVersions:",
+        "    typescript: '6'",
+    ]
+    workspace.write_bytes((newline.join(lines) + newline).encode("utf-8"))
+    lines.insert(3, "  glob: 15.0.0")
+
+    # Act
+    add_npm_override(tmp_path, "glob", "15.0.0", "pnpm", "frontend/pnpm-workspace.yaml")
+
+    # Assert
+    assert workspace.read_bytes().decode("utf-8") == newline.join(lines) + newline
+
+
 def test_nested_nuget_version_does_not_borrow_the_next_package(tmp_path):
     """Nested nuget version does not borrow the next package."""
     # Arrange

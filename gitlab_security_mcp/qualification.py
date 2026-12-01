@@ -21,6 +21,9 @@ from pathlib import Path
 from subprocess import SubprocessError
 from urllib.parse import urlparse
 
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
 from gitlab_security_mcp.commands import assert_allowed, resolve_tool, tool_name
 from gitlab_security_mcp.manifests import iter_files, java_project_root
 from gitlab_security_mcp.official_docs import manager_documentation
@@ -81,7 +84,9 @@ _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER = (
     "for: {}"
 )
 _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER = (
-    "Transitive npm major updates require installed dependency caller source review"
+    "Transitive npm major updates require installed dependency caller source "
+    "review: cite installed files under this checkout's node_modules that "
+    "reference {}; copies extracted outside the checkout are not accepted"
 )
 _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE = "No corporate policy is configured. Provide review.license with expression, official sources, commercial_use_permitted and no_license_fees (true or explicit null when unverified), obligations, and assessment. No corporate approval file is required."
 _RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE = (
@@ -121,6 +126,12 @@ _RAISE_PACKAGE_VERSION_UPDATES_CANNOT_CHANGE_PACKAGE_BUILD_TEST = "Package versi
 _RAISE_PACKAGE_VERSION_UPDATES_CANNOT_AUTHORIZE_PRODUCTION_OR_UNIT = "Package version updates cannot authorize production or unit-test code adaptations; requalify without source fixes"
 _RAISE_PACKAGE_VERSION_UPDATE_REJECTED_PRODUCTION_OR_UNIT_TEST = "Package version update rejected: production or unit-test code changed; API adaptations are not permitted for any version increment"
 _RAISE_DEPENDENCY_FILES_CHANGED_BEYOND_THE_APPLIED_VERSION_EDIT = "Dependency files changed beyond the applied version edit; production/test settings cannot be adapted to support an update"
+_CHANGED_DEPENDENCY_FILES_SUFFIX = " (changed: {})"
+_CHANGED_DEPENDENCY_FILES_SEPARATOR = ", "
+# Package managers rewrite these YAML manifests in their own layout during
+# install, so their fingerprint covers the parsed settings, not the bytes.
+_LAYOUT_INSENSITIVE_MANIFESTS = frozenset({"pnpm-workspace.yaml"})
+_PARSED_YAML_DIGEST_PREFIX = "yaml-sha256:"
 _RAISE_VERSION_ALIGNMENT_DOCUMENTATION_MUST_STAY_INSIDE_THE_CHECKOUT = (
     "Version-alignment documentation must stay inside the checkout"
 )
@@ -720,7 +731,9 @@ def review_major_upgrade(root: Path, plan: dict, review: dict) -> dict | None:
         and not dependency_callers
     ):
         problems.append(
-            _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER
+            _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER.format(
+                plan["package"]
+            )
         )
     if problems:
         raise ValueError(_PROBLEM_SEPARATOR.join(problems))
@@ -1189,19 +1202,63 @@ def backup_dependency_files(root: Path, plan: dict) -> dict[str, str | None]:
     return originals
 
 
+def _parsed_yaml_digest(raw: bytes) -> str | None:
+    """Hash parsed YAML settings, or return None when the bytes are not YAML."""
+    try:
+        data = YAML(typ="safe", pure=True).load(raw.decode("utf-8"))
+    except (YAMLError, UnicodeDecodeError):
+        return None
+    canonical = json.dumps(data, sort_keys=True, default=str, ensure_ascii=False)
+    return (
+        _PARSED_YAML_DIGEST_PREFIX
+        + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    )
+
+
+def _dependency_digest(relative: str, raw: bytes) -> str:
+    """Fingerprint a dependency file, ignoring a package manager's YAML relayout."""
+    if Path(relative).name in _LAYOUT_INSENSITIVE_MANIFESTS:
+        digest = _parsed_yaml_digest(raw)
+        if digest is not None:
+            return digest
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_dependency(root: Path, relative: str) -> bytes | None:
+    """Read one updater-owned file inside the checkout, or None when it is absent."""
+    path = resolve_inside(root, relative)
+    if path is None:
+        raise ValueError(_RAISE_DEPENDENCY_FILE_MOVED_OUTSIDE_THE_REPOSITORY)
+    return _read_bounded(path, MAX_TREE_BYTES) if path.exists() else None
+
+
+def _digest_matches(relative: str, raw: bytes | None, expected: str | None) -> bool:
+    """Compare with the stored digest; a raw SHA-256 from an older receipt still counts."""
+    if raw is None or expected is None:
+        return raw is None and expected is None
+    if expected.startswith(_PARSED_YAML_DIGEST_PREFIX):
+        return _dependency_digest(relative, raw) == expected
+    return hashlib.sha256(raw).hexdigest() == expected
+
+
 def dependency_file_hashes(root: Path, paths: dict) -> dict[str, str | None]:
     """Fingerprint updater-owned files so rollback never overwrites later edits."""
     hashes = {}
     for relative in paths:
-        path = resolve_inside(root, relative)
-        if path is None:
-            raise ValueError(_RAISE_DEPENDENCY_FILE_MOVED_OUTSIDE_THE_REPOSITORY)
+        raw = _read_dependency(root, relative)
         hashes[relative] = (
-            hashlib.sha256(_read_bounded(path, MAX_TREE_BYTES)).hexdigest()
-            if path.exists()
-            else None
+            _dependency_digest(relative, raw) if raw is not None else None
         )
     return hashes
+
+
+def changed_dependency_files(root: Path, expected: dict) -> list[str]:
+    """Return the updater-owned files whose content no longer matches the stored digest."""
+    return [
+        relative
+        for relative, digest in expected.items()
+        if not _digest_matches(relative, _read_dependency(root, relative), digest)
+    ]
 
 
 def rollback_dependency_files(root: Path, receipt: dict) -> dict:
@@ -1216,16 +1273,13 @@ def rollback_dependency_files(root: Path, receipt: dict) -> dict:
         }
     for relative, original in originals.items():
         try:
-            current = dependency_file_hashes(root, {relative: None})[relative]
-            if relative not in expected or current != expected[relative]:
+            raw = _read_dependency(root, relative)
+            if relative not in expected or not _digest_matches(
+                relative, raw, expected[relative]
+            ):
                 preserved.append(relative)
                 continue
-            previous = (
-                hashlib.sha256(original.encode("utf-8")).hexdigest()
-                if original is not None
-                else None
-            )
-            if current == previous:
+            if raw == (original.encode("utf-8") if original is not None else None):
                 continue
             path = resolve_inside(root, relative)
             if path is None:
@@ -1290,9 +1344,13 @@ def validate_edits(
         if expected_dependencies is None
         else expected_dependencies
     )
-    if expected and dependency_file_hashes(root, expected) != expected:
+    changed_dependencies = changed_dependency_files(root, expected or {})
+    if changed_dependencies:
         raise ValueError(
             _RAISE_DEPENDENCY_FILES_CHANGED_BEYOND_THE_APPLIED_VERSION_EDIT
+            + _CHANGED_DEPENDENCY_FILES_SUFFIX.format(
+                _CHANGED_DEPENDENCY_FILES_SEPARATOR.join(changed_dependencies)
+            )
         )
     allowed = set(allowed_files)
     canonical_allowed = {

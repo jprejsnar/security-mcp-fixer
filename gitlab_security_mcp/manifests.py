@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from xml.etree.ElementTree import ParseError
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
+from ruamel.yaml.tokens import CommentToken
 
 from gitlab_security_mcp.util import (
     atomic_write_text,
@@ -25,6 +27,10 @@ from gitlab_security_mcp.versions import bump_npm_spec, parse_version, range_all
 
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_TOML_PLUGIN_CATALOG = "Could not read Gradle plugin catalog %s: %s"
+# ruamel.yaml keeps a key's end-of-line comment and following blank lines here.
+_YAML_POST_VALUE_COMMENT = 2
+_YAML_NEWLINE = "\n"
+_YAML_CARRIAGE_RETURN = "\r"
 
 _RAISE_UNRECOGNIZED_GITHUB_VERSIONS_MD_PINS_TABLE_MANUAL_POLICY = (
     "Unrecognized .github/versions.md pins table; manual policy mapping is required"
@@ -1112,6 +1118,43 @@ def _json_layout(text: str) -> tuple[str | int, str]:
     return (indent if "\t" in indent else len(indent)), newline
 
 
+def _append_before_trailing_gap(
+    mapping: dict, key: str, value: str, newline: str
+) -> None:
+    """Add a key at the end of a YAML block, before the blank lines that close it.
+
+    ruamel.yaml stores those blank lines on the previous last key, so a plain
+    append lands after them. pnpm then rewrites the file into its own layout,
+    which changes the hash recorded for the reviewed edit.
+    """
+    keys = list(mapping)
+    comments = getattr(mapping, "ca", None)
+    previous = (
+        comments.items.get(keys[-1])
+        if comments is not None and keys and key not in mapping
+        else None
+    )
+    mapping[key] = value
+    token = previous[_YAML_POST_VALUE_COMMENT] if previous else None
+    if token is None or _YAML_NEWLINE not in token.value:
+        return
+    line_end = token.value.index(_YAML_NEWLINE)
+    gap = token.value[line_end + 1 :]
+    if not gap:
+        return
+    comment = token.value[:line_end].rstrip(_YAML_CARRIAGE_RETURN)
+    # A fresh mark at column 0 keeps ruamel from padding the new line out to the
+    # inline comment's column; the shared original mark is left untouched.
+    moved = CommentToken(newline + gap, copy.copy(token.start_mark))
+    moved.column = 0
+    if comment.strip():
+        # A CRLF file leaves "\r" in the token; ruamel adds its own line break.
+        token.value = comment + _YAML_NEWLINE
+    else:
+        previous[_YAML_POST_VALUE_COMMENT] = None
+    comments.items[key] = [None, None, moved, None]
+
+
 def add_npm_override(
     root: Path, package: str, version: str, manager: str, manifest: str = "package.json"
 ) -> str:
@@ -1146,7 +1189,7 @@ def add_npm_override(
                         _RAISE_CONFLICTING_LEGACY_WORKSPACE_PNPM_OVERRIDES_REQUIRE_REVIEW
                     )
                 overrides.setdefault(name, value)
-            overrides[package] = version
+            _append_before_trailing_gap(overrides, package, version, yaml.line_break)
             with StringIO() as stream:
                 yaml.dump(data, stream)
                 rendered = stream.getvalue()

@@ -14,6 +14,7 @@ from gitlab_security_mcp.commands import CommandResult, assert_allowed
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.qualification import (
     capture_version_alignment,
+    dependency_file_hashes,
     load_policy,
     review_major_upgrade,
     review_package,
@@ -3073,3 +3074,69 @@ def test_failed_dependency_restore_is_logged_and_preserved(
     assert target.read_text(encoding="utf-8") == _ROLLBACK_CHANGED
     assert _ROLLBACK_DISK in caplog.text
     assert any(record.exc_info for record in caplog.records)
+
+
+_WORKSPACE = "pnpm-workspace.yaml"
+_WORKSPACE_ORIGINAL = "overrides:\n  'parse5@8': ^8.1.1\n\npeerDependencyRules: {}\n"
+_WORKSPACE_APPLIED = (
+    "overrides:\n  'parse5@8': ^8.1.1\n\n  glob: 15.0.0\npeerDependencyRules: {}\n"
+)
+_WORKSPACE_PNPM_LAYOUT = (
+    "overrides:\n  'parse5@8': ^8.1.1\n  glob: 15.0.0\n\npeerDependencyRules: {}\n"
+)
+_WORKSPACE_LATER_EDIT = (
+    "overrides:\n  'parse5@8': ^8.1.1\n  glob: 16.0.0\n\npeerDependencyRules: {}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rewritten,changed",
+    [(_WORKSPACE_PNPM_LAYOUT, False), (_WORKSPACE_LATER_EDIT, True)],
+)
+def test_pnpm_workspace_relayout_is_not_a_dependency_change(
+    tmp_path, rewritten, changed
+):
+    """pnpm's own relayout of the reviewed override must not strand the rollback."""
+    # Arrange
+    workspace = tmp_path / _WORKSPACE
+    workspace.write_text(_WORKSPACE_ORIGINAL, encoding="utf-8", newline="")
+    receipt = {"tree": tree_snapshot(tmp_path)}
+    workspace.write_text(_WORKSPACE_APPLIED, encoding="utf-8", newline="")
+    receipt["dependency_before"] = {_WORKSPACE: _WORKSPACE_ORIGINAL}
+    receipt["applied_dependency_hashes"] = dependency_file_hashes(
+        tmp_path, receipt["dependency_before"]
+    )
+    workspace.write_text(rewritten, encoding="utf-8", newline="")
+
+    # Act
+    if changed:
+        with pytest.raises(ValueError, match=r"\(changed: pnpm-workspace\.yaml\)"):
+            validate_edits(tmp_path, receipt, [_WORKSPACE])
+    else:
+        validate_edits(tmp_path, receipt, [_WORKSPACE])
+    result = rollback_dependency_files(tmp_path, receipt)
+
+    # Assert
+    restored = workspace.read_text(encoding="utf-8")
+    assert result["status"] == ("MANUAL_REVIEW_REQUIRED" if changed else "ROLLED_BACK")
+    assert restored == (rewritten if changed else _WORKSPACE_ORIGINAL)
+
+
+def test_raw_hash_from_an_older_receipt_still_matches_the_workspace(tmp_path):
+    """A receipt stored before the parsed fingerprint still restores its own edit."""
+    # Arrange
+    workspace = tmp_path / _WORKSPACE
+    workspace.write_text(_WORKSPACE_APPLIED, encoding="utf-8", newline="")
+    receipt = {
+        "dependency_before": {_WORKSPACE: _WORKSPACE_ORIGINAL},
+        "applied_dependency_hashes": {
+            _WORKSPACE: hashlib.sha256(_WORKSPACE_APPLIED.encode("utf-8")).hexdigest()
+        },
+    }
+
+    # Act
+    result = rollback_dependency_files(tmp_path, receipt)
+
+    # Assert
+    assert result["status"] == "ROLLED_BACK"
+    assert workspace.read_text(encoding="utf-8") == _WORKSPACE_ORIGINAL
