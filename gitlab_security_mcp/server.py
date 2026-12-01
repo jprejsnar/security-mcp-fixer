@@ -1668,18 +1668,32 @@ def _offer_recovery_window() -> None:
 
 
 _FINDING_INDEX_NOTE = (
-    "Read-only index of active findings. Descriptions, solutions, and scanner "
-    "bodies stay on the server. Call verify_security_finding with one id to "
-    "load that record."
+    "Read-only index of findings that need host source review. Descriptions, "
+    "solutions, and scanner bodies stay on the server. Dependency, container, "
+    "and other scanner findings are only counted in server_verified: "
+    "select_security_fixes verifies them on the server and names any id it "
+    "could not decide. Call verify_security_finding with one listed id to load "
+    "that record."
 )
 _FINDING_INDEX_LOCATION_KEYS = ("file", "startLine", "endLine", "image")
+_UNKNOWN_FINDING_CATEGORY = "unknown"
 
 
 def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
-    """Return ids and locations. The engine keeps the full finding records."""
+    """List host-review ids and locations; count the findings the server verifies.
+
+    One row per dependency finding cost the host about 110 tokens each for
+    findings it never acts on individually.
+    """
     rows = []
+    server_verified: dict[str, int] = {}
     for finding in result.get("findings") or []:
         if not isinstance(finding, dict):
+            continue
+        category = finding.get("category")
+        if category not in _HOST_REVIEW_CATEGORIES:
+            key = str(category or _UNKNOWN_FINDING_CATEGORY)
+            server_verified[key] = server_verified.get(key, 0) + 1
             continue
         location = finding.get("location") or {}
         rows.append(
@@ -1687,7 +1701,7 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
                 "id": finding.get("id"),
                 "title": finding.get("title"),
                 "severity": finding.get("severity"),
-                "category": finding.get("category"),
+                "category": category,
                 "component": finding.get("component"),
                 "installedVersion": finding.get("installedVersion"),
                 "location": {
@@ -1698,7 +1712,12 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
                 },
             }
         )
-    return {**result, "findings": rows, "note": _FINDING_INDEX_NOTE}
+    return {
+        **result,
+        "findings": rows,
+        "server_verified": server_verified,
+        "note": _FINDING_INDEX_NOTE,
+    }
 
 
 def _run(
@@ -2498,7 +2517,8 @@ _FINDING_REVIEW_MESSAGE = (
     "reachability is not a false positive."
 )
 _LOG_SERVER_VERIFICATION = (
-    "Server verified %s finding(s) on %s without host calls; %s still need the host"
+    "Server verified %s finding(s) on %s without host calls; %s still need the "
+    "host; %s source finding(s) await host review"
 )
 _SERVER_VERIFICATION = "server-side verification of finding {}"
 
@@ -2528,11 +2548,17 @@ async def _verify_without_host(selected: Engine) -> None:
         return
     await asyncio.to_thread(map_ordered, partial(_verify_on_server, selected), pending)
     remaining = sum(finding_id not in state.decisions for finding_id in pending)
+    host_review = sum(
+        item.get("category") in _HOST_REVIEW_CATEGORIES
+        and item["id"] not in state.decisions
+        for item in state.findings
+    )
     logger.info(
         _LOG_SERVER_VERIFICATION,
         len(pending) - remaining,
         selected.repo_root,
         remaining,
+        host_review,
     )
 
 

@@ -5,7 +5,7 @@ It retrieves active findings, verifies installed dependencies against public
 advisories, qualifies compatible package updates, applies supported minimal edits,
 and produces local Markdown and JSON reports.
 
-The MCP host starts this Python process and calls its seventeen tools over stdio.
+The MCP host starts this Python process and calls its eighteen tools over stdio.
 One process can hold several application checkouts at once. Each checkout keeps
 its own run, and later calls select it with `repo_root` when more than one is
 active. There is no HTTP listener. "Local" describes execution and where edits
@@ -681,6 +681,7 @@ Start with [installation](#installing-the-local-mcp-server), choose your
 
 ## Contents
 
+- [Changes delivered on December 1, 2026](#changes-delivered-on-december-1-2026)
 - [Changes delivered on November 13, 2026](#changes-delivered-on-november-13-2026)
 - [How it works: complete flow and state transitions](#how-it-works-complete-flow-and-state-transitions)
 - [Architecture](#architecture)
@@ -702,7 +703,23 @@ Start with [installation](#installing-the-local-mcp-server), choose your
 - [Development and tests](#development-and-tests)
 - [Troubleshooting](#troubleshooting)
 
-## Changes delivered on November 13, 2026
+## Changes delivered on December 1, 2026
+
+These changes came from real runs' logs. A wheel built before them does not
+contain them; rebuild and reinstall to deploy them.
+
+| Area | Current behavior |
+| --- | --- |
+| One run owner per checkout | `run_prechecks` claims `gitlab-security-mcp.owner.lock` in the directory `git rev-parse --git-dir` returns, so each linked worktree has its own lock. A live owner in another window returns `RUN_ACTIVE_ELSEWHERE`; a lock I/O error returns `RUN_OWNER_LOCK_ERROR`. Neither changes run state. The lock is released when job 7 finishes or the process exits. |
+| Interrupted runs | Each finished job saves `.security-mcp/resume/checkpoint.json`. A file the server cannot read, such as an Office `~$` owner file, is listed under `preserved` instead of failing the checkpoint. The next launch offers **Continue**, **Abort**, or **Decide later**. |
+| Shutdown | The SDK lifespan cancels and awaits approval tasks and audit heartbeats, then closes engines, checkout locks, and the progress console. A hard kill runs no cleanup; the last checkpoint is the recovery point. |
+| Job 1 handoffs | A passed precheck names `pull_main_twice` as `next_tool`, and successful pulls name `create_security_branch`, so the host never asks for findings before the branch exists. |
+| Job 2 token cost | `list_security_findings` returns index rows only for findings that need host source review (SAST, secret detection, DAST, fuzzing). Every other finding is a per-category count in `server_verified`. On an 89-finding run this cut about 40 KB, roughly 10,000 estimated tokens, from one result. |
+| Job 3 server-side verification | Before the package form opens, the server verifies every unassessed non-source finding on up to eight workers, with no host call per finding. Only a finding it cannot decide is returned in `FINDING_REVIEW_REQUIRED`. Its log line also counts source findings still waiting for host review. |
+| Package reviews | `PACKAGE_REVIEW_REQUIRED` lists every missing piece at once, including license and `major_upgrade` caller fields. Reviews that pass are kept, so a retry sends only the listed findings. The host never sends `sha256`; the server hashes each reviewed path. A transitive npm major update must cite installed files under the checkout's `node_modules`; copies extracted outside the checkout are rejected with that instruction. |
+| pnpm workspace overrides | A new override goes at the end of the `overrides` block, before the blank line that closes it, which is the layout pnpm itself writes. `pnpm-workspace.yaml` is fingerprinted by its parsed settings, so a pnpm relayout is not a later edit; rollback still restores the original bytes. A real settings change is rejected and the message names each changed file. |
+| Run ZIP `server.log` | One MCP process can serve several checkouts. Each run's ZIP now holds only the spool lines written since that checkout claimed its owner lock, not another repository's earlier run. |
+| Diagnostics | Git warnings are logged even when Git exits zero; routine `core.autocrlf` notices are INFO. Gradle deprecations are reported once as a non-blocking caveat. A successful finding verification returns only its final progress line. |
 
 This summary covers changes through 1.0.40. Earlier wheels do not contain
 all of these changes; updating source files does not update an installed wheel.
@@ -849,27 +866,82 @@ job. Nothing is committed, pushed, or merged.
 ### End-to-end flowchart
 
 The picture is the job order. Decisions, empty selections, and failures do not
-jump over a later job. Those outcomes are named under the chart and in the three
-state diagrams that follow.
+jump over a later job. Each job box lists the tools it accepts and the results
+that keep it open; the outcomes are described under the chart and in the three
+state diagrams that follow. Every finished job saves a resume checkpoint.
 
 ```mermaid
 flowchart TD
-  request["Chat request: run gitlab-security on this repo"] --> j1["1 Pre-checks"]
-  j1 --> j2["2 Download GitLab security findings"]
-  j2 --> j3["3 Select and apply package updates"]
-  j3 --> j4["4 Review and upload false positives"]
-  j4 --> j5["5 Select and fix GitLab source findings"]
-  j5 --> j6{"6 Optional deep-dive software audit and selected fixes"}
-  j6 -->|Yes| audit["Prompt, coverage, unchecked choices. Checked fixes need a reproduced root cause. A false positive is not patched."]
-  j6 -->|No or cancel| j7["7 Display unresolved remediation report"]
-  audit --> j7
-  j7 --> zip["Zip generated evidence and redacted server.log"]
+  request["Chat request: run gitlab-security on this repo"] --> recovery{"Checkpoint from an interrupted run?"}
+  recovery -->|"Yes"| prompt["Window: Continue, Abort, or Decide later. Tools return PRIOR_RUN_INTERRUPTED until resolve_interrupted_run"]
+  prompt -->|"Continue: restore files changed by the half-done job"| resumeJob["Restart the interrupted job, 1 to 7; earlier jobs and approvals kept"]
+  prompt -->|"Abort: stash changes, back to main"| j1
+  recovery -->|"No"| j1
+
+  subgraph job1["1 Pre-checks"]
+    j1["run_prechecks"] --> lock{"Claim owner lock in the Git directory"}
+    lock -->|"Live owner or lock I/O error"| lockStop["RUN_ACTIVE_ELSEWHERE or RUN_OWNER_LOCK_ERROR. Run state unchanged"]
+    lock -->|"Claimed; server.log start marked"| checks["main or today's branch, clean tree, corporate DNS"]
+    checks -->|"next_tool"| pulls["pull_main_twice: two fast-forward pulls"]
+    pulls -->|"next_tool"| branch["create_security_branch: create or reuse security-fixes-YYYY-MM-DD"]
+  end
+
+  subgraph job2["2 Download GitLab findings"]
+    list["list_security_findings: tracked main pages, 8 MiB cap, bounded read retries"]
+    list --> index["Host gets index rows for SAST, secret, DAST, fuzzing findings; server_verified counts the rest"]
+  end
+
+  subgraph job3["3 Package updates"]
+    serverVerify["Server verifies every non-source finding on up to 8 workers, no host call each"]
+    serverVerify --> reviews["Host supplies package_reviews; PACKAGE_REVIEW_REQUIRED lists every gap, passing reviews kept"]
+    reviews --> pkgForm["Unchecked package checkboxes"]
+    pkgForm -->|"Checked updates"| apply["Read publisher docs, qualify, apply, refresh lockfile"]
+    apply --> build["Production builds and resolved-version proof; no unit tests"]
+    build -->|"Failure"| isolate["Isolate failing groups, guarded rollback, keep passing subset"]
+    pkgForm -->|"None checked or cancel"| j3done["No package edits"]
+  end
+
+  subgraph job4["4 False positives"]
+    sourceReview["Host source review: cited source sent once, server hashes reviewed paths"]
+    sourceReview --> fpForm["Unchecked dismissal checkboxes with exact reasons"]
+    fpForm -->|"Checked"| dismiss["GitLab FALSE_POSITIVE dismissal, then independent read-back"]
+  end
+
+  subgraph job5["5 GitLab source fixes"]
+    srcForm["Unchecked source and config checkboxes"]
+    srcForm -->|"Checked"| srcFix["Server line fixes after a fresh docs read; host fixes the rest; server runs the production build"]
+  end
+
+  subgraph job6["6 Optional software audit"]
+    consent{"Yes or No"}
+    consent -->|"Yes"| audit["Prompt, batched sources, coverage appendix, unchecked audit fixes. A fix needs a reproduced root cause"]
+  end
+
+  subgraph job7["7 Final report and archive"]
+    reportOut["Unresolved remediation report plus Markdown and JSON reports"]
+    reportOut --> zip["ZIP evidence and this run's server.log; clear checkpoint; release owner lock"]
+  end
+
+  branch --> list
+  index --> serverVerify
+  isolate --> sourceReview
+  build -->|"Pass"| sourceReview
+  j3done --> sourceReview
+  fpForm -->|"None checked or cancel"| srcForm
+  dismiss --> srcForm
+  srcForm -->|"None checked or cancel"| consent
+  srcFix --> consent
+  consent -->|"No or cancel"| reportOut
+  audit --> reportOut
   zip --> human["Human reviews reports and the diff, then commits and pushes manually"]
 ```
 
 What each job still does:
 
-- **Job 1.** `run_prechecks` requires a Git checkout on `main` or today's exact
+- **Job 1.** `run_prechecks` first claims this checkout's owner lock. Another
+  live server returns `RUN_ACTIVE_ELSEWHERE`, and a lock I/O error returns
+  `RUN_OWNER_LOCK_ERROR`; neither changes run state. It then requires a Git
+  checkout on `main` or today's exact
   security branch, a clean tree, no merge or rebase, and corporate DNS.
   `pull_main_twice` runs `git pull --ff-only` twice. `create_security_branch`
   creates `security-fixes-YYYY-MM-DD` or reuses that exact name after log
@@ -888,7 +960,10 @@ What each job still does:
   429, 500, 502, 503, and 504 up to four times, waiting 1, 2, then 4 seconds.
   A `Retry-After` longer than 4 seconds fails on that first response. Dismissal
   writes are not retried. A successful list advances to job 3. The tool
-  result is an index of id, title, severity, category, package, and location.
+  result is an index of id, title, severity, category, package, and location
+  for findings that need host source review (SAST, secret detection, DAST, and
+  fuzzing). Other findings appear only as per-category counts in
+  `server_verified`, because job 3 verifies them on the server.
   Descriptions, solutions, and scanner bodies stay on the server.
   `verify_security_finding` loads one full record. `ERROR` or a status ending
   in `_FAILED` blocks the run the same way as job 1. Verification starts in
@@ -991,7 +1066,8 @@ What each job still does:
   creating another ZIP. Checkout logs are removed only after a stable snapshot is
   archived; failed writes or changing artifacts preserve the checkout evidence.
   The same ZIP is refreshed after saving its completion receipt, so archived
-  run state includes the final archive result.
+  run state includes the final archive result. Finishing job 7 removes the
+  resume checkpoint and releases the owner lock.
   Reverted package updates name the actual failed check, expected and resolved
   dependency versions/configurations, production-build outcome and log paths.
   They explicitly say unit/integration tests were not run. Successful checks
@@ -1058,9 +1134,14 @@ stateDiagram-v2
   RUNNING --> FINISHED : job work complete
   RUNNING --> SKIPPED : audit declined, or a later job after a blocker
   RUNNING --> FAILED : blocking error or manual cleanup required
+  RUNNING --> RUNNING : Continue after an interruption restarts this job
   FINISHED --> [*]
   SKIPPED --> [*]
   FAILED --> [*]
+  note right of FINISHED
+    checkpoint.json saved as a resume point;
+    after job 7 it is removed and the owner lock released
+  end note
 ```
 
 The checklist item stays `RUNNING` while progress reports `WAITING_FOR_HUMAN` or
@@ -1079,7 +1160,9 @@ for that checkout; rerun `run_prechecks` after resolving the cause.
 ```mermaid
 stateDiagram-v2
   [*] --> NOT_STARTED
-  NOT_STARTED --> PRECHECK_PASSED : run_prechecks
+  NOT_STARTED --> NOT_STARTED : RUN_ACTIVE_ELSEWHERE or RUN_OWNER_LOCK_ERROR, owner lock not claimed
+  NOT_STARTED --> NOT_STARTED : PRIOR_RUN_INTERRUPTED until resolve_interrupted_run
+  NOT_STARTED --> PRECHECK_PASSED : run_prechecks, owner lock claimed
   NOT_STARTED --> PRECHECK_FAILED : dirty tree, wrong branch, Git operation, DNS
   PRECHECK_PASSED --> PULLS_SUCCEEDED : pull_main_twice
   PRECHECK_PASSED --> PULL_FAILED : pull failed or tree changed
@@ -1103,6 +1186,11 @@ stateDiagram-v2
   BRANCH_CREATION_FAILED --> [*]
   REPORT_GENERATED --> [*]
 ```
+
+`RUN_ACTIVE_ELSEWHERE`, `RUN_OWNER_LOCK_ERROR`, and `PRIOR_RUN_INTERRUPTED` are
+tool results, not run statuses: the status stays `NOT_STARTED`. **Continue**
+restores the checkpointed run state, so the run returns at the status saved
+when its last job finished. **Abort** resets the state to `NOT_STARTED`.
 
 ### Software audit states (job 6)
 
@@ -1187,7 +1275,7 @@ corporate approval. Repository scripts execute locally and must be trusted.
 ```mermaid
 flowchart TB
   reviewer["Human reviewer"] --> host["MCP host and AI agent"]
-  host <-->|"MCP requests and results over stdio"| server["Local Python MCP process"]
+  host <-->|"MCP requests and compact results over stdio; non-source findings verified on the server"| server["Local Python MCP process"]
   host -->|"Read exact-version package docs and compatibility guides"| publisher["Official publisher documentation"]
   host -->|"Open a caller only when the verification result does not include it"| checkout["One or more application checkouts"]
   host -->|"Submit path and assessment; the server hashes each file"| server
@@ -1220,8 +1308,9 @@ flowchart TB
   commands -->|"Necessary dependency refresh and production builds; no test execution"| product["Installed toolchains and package managers"]
   server -->|"Read exact-version approvals and check definitions"| policy["Corporate-controlled JSON policy"]
   approver["Corporate approvers"] -->|"Provision independently"| policy
-  server -->|"After approval outcome: final reports, snapshots and audit"| artifacts["Target checkout: .security-mcp"]
-  server -->|"Final report: zip generated evidence and redacted server.log"| logZip["~/softwareSecurityAuditReports"]
+  server -->|"After approval outcome: final reports, snapshots, audit and resume checkpoint"| artifacts["Target checkout: .security-mcp"]
+  server -->|"Claim one run owner per checkout or linked worktree"| ownerLock["Git directory: gitlab-security-mcp.owner.lock"]
+  server -->|"Final report: zip generated evidence and this run's redacted server.log"| logZip["~/softwareSecurityAuditReports"]
   artifacts --> reviewer
   logZip --> reviewer
   checkout -->|"Review diff and publish manually"| reviewer
@@ -1267,7 +1356,7 @@ runs one allowlisted command at a time.
 
 ```mermaid
 flowchart TB
-  launcher["Root server.py: source launcher"] --> tools["Package server.py: seventeen MCP tools and error boundary"]
+  launcher["Root server.py: source launcher"] --> tools["Package server.py: eighteen MCP tools and error boundary"]
   tools --> desktop["desktop_approval.py: Windows fix-selection and false-positive windows"]
   tools --> progress["Request-scoped progress middleware"]
   progress --> hostDisplay["Severity positions, Windows console, notifications and bounded transcript"]
@@ -1303,8 +1392,14 @@ flowchart TB
   tools --> sourceEvidence
   sourceEvidence --> hostReview["Calling host AI traces source; no MCP sampling"]
   hostReview -->|"Submit source_review for each finding"| tools
-  engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup"]
-  engine --> qualification["qualification.py: review, approvals, snapshots and check evidence"]
+  engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup; ZIP only this run's spool lines"]
+  engine --> qualification["qualification.py: review, approvals, snapshots, check evidence; pnpm-workspace.yaml fingerprinted by parsed settings"]
+  tools --> serverVerify["Server-side verification: non-source findings, at most 8 workers, no host call each"]
+  serverVerify --> engine
+  tools --> workflowGate["workflow.py: seven-job order, next_tool handoffs, checkpoint after each job"]
+  workflowGate --> recovery["run_recovery.py: Git-directory owner lock, checkpoint, continue or abort"]
+  recovery --> spool["util.py: process log spool; owner-lock claim marks this run's start"]
+  artifactsReview --> spool
   engine --> remediation["remediate.py: scored plans and supported edits"]
   remediation --> configFindings
   remediation --> manifests
@@ -1335,17 +1430,22 @@ flowchart TB
   aaa --> atomic
 ```
 
-The snapshot is not a resume database. A restarted process creates a new
-`RunState`; it never reloads the saved snapshot. There is no cross-process lock,
-job scheduler, general-purpose rollback, or multi-file transaction. Failed fix
-candidates have guarded restoration of unchanged updater-owned files; later user
-edits are preserved rather than overwritten.
+The inspection snapshot `.security-mcp/run-state.json` is not a resume database;
+it is never reloaded as permission. Resume uses only
+`.security-mcp/resume/checkpoint.json`, written when a job finishes and
+restored only after the user chooses **Continue** (see
+[Interrupted runs](#interrupted-runs-ide-shutdown-or-crash)). The one
+cross-process lock is the per-checkout run owner lock in the Git directory.
+There is no job scheduler, general-purpose rollback, or multi-file transaction.
+Failed fix candidates have guarded restoration of unchanged updater-owned files;
+later user edits are preserved rather than overwritten.
 Raw dependency rollback text and original AI version-alignment documents stay in
 memory. Inspection snapshots instead expose
 `dependency_backup_manifest` with UTF-8 byte counts and SHA-256 hashes, or `null`
 for a previously absent file, and `version_alignment_backup_manifest` for the
 original AI documents. They do not repeatedly serialize document contents and
-cannot restore files after a restart.
+cannot restore files after a restart; the resume checkpoint keeps changed file
+content separately.
 
 ## Workflow
 
@@ -1371,7 +1471,7 @@ checkout is active.
 | `run_prechecks(repo_root=None)` | Require clean `main` or today's exact `security-fixes-YYYY-MM-DD` branch; reject Git operations in progress. Prior log errors are reported and do not block a fresh run or preserve the previous snapshot as permission. |
 | `pull_main_twice(repo_root=None)` | Perform two fast-forward-only pulls on `main`. Dependency preparation is deferred until an approved update/build needs it. |
 | `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, safely clean generated untracked outputs, and prepare pnpm on a reused branch. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
-| `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
+| `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location for host source-review findings, plus `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
 | `select_package_version(finding_id, review=None, repo_root=None)` | Read the public npm/NuGet/Maven stable-release catalog, then submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
@@ -1385,6 +1485,7 @@ checkout is active.
 | `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
 | `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
 | `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
+| `resolve_interrupted_run(action, repo_root=None)` | Apply the user's answer to `PRIOR_RUN_INTERRUPTED`. `action="continue"` restores the last checkpoint and restarts the interrupted job, naming `next_tool`; it is refused if the branch or HEAD moved. `action="abort"` stashes the run's changes, returns to `main`, and resets the run. Ask the user; never choose for them. |
 
 Software audit reports use clickable filename-and-line links (`#L12`) for VS Code
 and Cursor. The host resolves links from the saved report's home-directory
@@ -2296,8 +2397,8 @@ another process briefly blocks (for example the editor or antivirus reading
 is logged at INFO and only an exhausted retry reaches the caller's warning.
 Command readers stop
 even when descendants retain inherited pipes. This does not guarantee cleanup
-of detached descendant processes, coordinate multiple MCP processes editing
-the same checkout, or make the Markdown/JSON report pair a single transaction.
+of detached descendant processes, coordinate MCP processes beyond the one run
+owner lock per checkout, or make the Markdown/JSON report pair a single transaction.
 
 ## Requirements and qualification
 
@@ -2500,9 +2601,9 @@ scans, documentation attestations, builds, and tests cannot establish 100%
 compatibility for every execution path.
 
 Automatic major updates permit no source/test adaptations. `source_fixes` must
-be empty, reviewed caller files must have current SHA256 evidence, and all
+be empty, the server hashes every reviewed caller file, and all
 identified source references must be assessed. Transitive npm updates also
-require installed `node_modules` consumer source evidence. The server rejects
+require installed `node_modules` consumer source evidence inside the checkout. The server rejects
 stale scans and source/test changes, and records the reviewed evidence. A failed
 or skipped required build or unit-test check never becomes a validated fix.
 Passing tests do not prove compatibility for every execution path. Lint is
@@ -2530,20 +2631,29 @@ sequenceDiagram
 
   Approver->>Policy: Provision exact-version approvals and mandatory checks
   Host->>MCP: run_prechecks then pull_main_twice
+  MCP->>Repo: Claim the run owner lock, or return RUN_ACTIVE_ELSEWHERE without changes
   MCP->>Repo: Pull main twice, no clean or install before approved work
   alt Pull or preparation fails
     MCP-->>Host: Stop before branch creation and security checks
   else Checkout prepared
   Host->>MCP: create_security_branch then list_security_findings
-  loop Read-only assessment of every finding
-  Host->>MCP: verify_security_finding(finding_id)
+  MCP-->>Host: Index rows for source-review findings and server_verified counts
+  Host->>MCP: select_security_fixes(package_reviews)
+  loop Server-side verification of each unassessed non-source finding, at most 8 workers
   MCP->>Repo: Inspect installed package and local evidence
   Note over Host,MCP: Missing public advisory data does not veto a concrete newer GitLab target
-  MCP-->>Host: CHANGE_REQUIRED and proposed exact target
-  Host->>Docs: Read release notes, APIs, compatibility and license terms
-  Docs-->>Host: Target-version documentation
   end
-  Host->>MCP: select_security_fixes
+  opt A finding the server could not decide
+  MCP-->>Host: FINDING_REVIEW_REQUIRED with only those ids
+  Host->>MCP: verify_security_finding for every listed id in the same turn
+  end
+  opt Package reviews missing or incomplete
+  MCP-->>Host: PACKAGE_REVIEW_REQUIRED listing every gap, passing reviews are kept
+  Host->>Docs: Read exact-target release notes, APIs, compatibility and license terms
+  Docs-->>Host: Target-version documentation
+  Host->>MCP: select_security_fixes with only the listed reviews
+  end
+  Note over Host,MCP: Caller evidence cites files inside the checkout, including installed node_modules for transitive npm majors. The server hashes them
   MCP-->>Reviewer: Unchecked choices with current and proposed versions, scope and risk
   alt Windows native selection
   MCP-->>Host: AWAITING_HUMAN, request ends, no human-review deadline
@@ -2594,6 +2704,7 @@ sequenceDiagram
   else Failed batch
     loop Split failed groups, test accepted plus candidate subsets
       MCP->>Repo: Guarded dependency restore and reviewed subset replay
+      Note over MCP,Repo: pnpm-workspace.yaml is compared by parsed settings. A pnpm relayout is restored, while a real later edit is preserved and named
       MCP->>Repo: Diagnostic production builds, resolution and test-free policy checks
     end
     MCP->>Repo: Verify final passing subset, or restored baseline if all rejected
@@ -3541,7 +3652,7 @@ installation.
    For a native Copilot connection, stop/start is the restart operation; for an
    editor-managed connection, use **Restart Server** when available.
 5. Check that tool discovery includes `complete_security_run` and
-   `review_false_positives` among the seventeen tools. Run the read-only status
+   `review_false_positives` among the eighteen tools. Run the read-only status
    check in the [VS Code run guide](#running-within-vs-code-and-github-copilot).
    A fresh process normally reports `NOT_STARTED`; review any existing local
    edits before requesting a new run. Its `server_version` must match
@@ -3561,7 +3672,7 @@ installation.
 4. Reopen Cursor and enable/reload the server. Review connection logs and trust
    prompts. If a conversation still has a stale tool list after restarting,
    start a fresh Agent chat; do not treat an old chat response as tool discovery.
-5. Confirm the seventeen tools include `select_security_fixes`, `complete_security_run`,
+5. Confirm the eighteen tools include `select_security_fixes`, `complete_security_run`,
    `submit_false_positive_approvals`, and `choose_software_audit_action`, then run the read-only status check below. Start a
    new remediation run only after reviewing preserved edits and prechecks.
 
@@ -4398,7 +4509,7 @@ for deployment and restart differences.
 | `VALIDATION_INCOMPLETE` or `VALIDATION_FAILED` | Inspect failures and rollback results. Do not adapt production/tests. Provision missing checks before requalification; preserved user edits require manual cleanup. |
 | Restart loses the active run | Expected: snapshots are inspection-only. Review existing edits/branch before preparing a new clean-main run; no automatic resume or rollback exists. |
 | Source hotfix appears ignored | Confirm the host uses the root source launcher and restart the MCP process between runs. |
-| An installed wheel still shows old behavior or fewer than seventeen tools | Verify `pip show gitlab-security-mcp` in the exact configured environment, confirm the launcher path, and stop/start the correct host/harness connection. A source-clone update does not replace an installed wheel. Start a fresh Agent chat if discovery remains stale. |
+| An installed wheel still shows old behavior or fewer than eighteen tools | Verify `pip show gitlab-security-mcp` in the exact configured environment, confirm the launcher path, and stop/start the correct host/harness connection. A source-clone update does not replace an installed wheel. Start a fresh Agent chat if discovery remains stale. |
 | `WinError 32` during installation | Close all VS Code/Cursor windows, including Agents/background windows, and retry the helper from standalone PowerShell. It detects a lock before pip changes the installation; it never terminates applications automatically. |
 | `Unexpected token 'install'` or a quoted pip path in PowerShell | Use the installer helper as one command, or run venv creation and pip installation as separate commands. An executable path in quotes needs PowerShell's `&` invocation operator. Do not join the two examples into one expression. |
 | `Ignoring invalid distribution ~itlab-security-mcp` | An interrupted install left recovery directories. The helper reports exact leftover paths without deleting them; resolve the file lock and repair the installation before manually reviewing any leftovers. A newer-pip notice is informational. |

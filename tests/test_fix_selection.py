@@ -57,7 +57,7 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
         "id": "f1",
         "title": "lodash advisory",
         "severity": "high",
-        "category": "dependency_scanning",
+        "category": "sast",
         "component": "lodash",
         "installedVersion": "4.17.20",
         "location": {"file": "package-lock.json", "startLine": 10},
@@ -92,12 +92,13 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
             "id": "f1",
             "title": "lodash advisory",
             "severity": "high",
-            "category": "dependency_scanning",
+            "category": "sast",
             "component": "lodash",
             "installedVersion": "4.17.20",
             "location": {"file": "package-lock.json", "startLine": 10},
         }
     ]
+    assert result["server_verified"] == {}
     assert result["note"] == server._FINDING_INDEX_NOTE
     assert engine.state.findings[0]["scannerEvidence"]["request"]["body"] == (
         "secret-body"

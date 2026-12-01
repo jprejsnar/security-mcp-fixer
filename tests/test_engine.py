@@ -4285,3 +4285,30 @@ def test_tool_schema_compaction_preserves_validation_and_explicit_titles():
     }
     assert schema["title"] == "exampleArguments"
     assert schema["properties"]["repo_root"]["title"] == "Repo Root"
+
+
+def test_finding_index_lists_only_host_review_findings_and_counts_the_rest():
+    """Dependency rows cost host tokens for findings the server verifies itself."""
+    # Arrange
+    from gitlab_security_mcp import server
+
+    listed = {
+        "status": "OK",
+        "findings": [
+            {"id": "sast-1", "category": "sast", "location": {"file": "app.py"}},
+            {"id": "dep-1", "category": "dependency_scanning", "component": "lodash"},
+            {"id": "dep-2", "category": "dependency_scanning", "component": "qs"},
+            {"id": "img-1", "category": "container_scanning", "component": "tar"},
+        ],
+    }
+
+    # Act
+    result = server._index_listed_findings(listed)
+
+    # Assert
+    assert [row["id"] for row in result["findings"]] == ["sast-1"]
+    assert result["findings"][0]["location"] == {"file": "app.py"}
+    assert result["server_verified"] == {
+        "dependency_scanning": 2,
+        "container_scanning": 1,
+    }
