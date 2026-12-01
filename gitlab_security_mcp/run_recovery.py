@@ -15,6 +15,7 @@ returns to main, deletes the run's own merged branch, and resets the run state.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import logging
 import os
@@ -26,7 +27,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from gitlab_security_mcp import __version__
-from gitlab_security_mcp.git_ops import is_metadata_path
+from gitlab_security_mcp.commands import CommandRunner
+from gitlab_security_mcp.git_ops import GitOps, is_metadata_path
 from gitlab_security_mcp.progress import publish
 from gitlab_security_mcp.state import RunState
 from gitlab_security_mcp.util import (
@@ -42,7 +44,18 @@ logger = logging.getLogger("gitlab_security_mcp")
 
 RESUME_DIRECTORY = Path(".security-mcp") / "resume"
 _CHECKPOINT_NAME = "checkpoint.json"
-_OWNER_LOCK_NAME = "owner.lock"
+_LEGACY_OWNER_LOCK_NAME = "owner.lock"
+_OWNER_LOCK_NAME = "gitlab-security-mcp.owner.lock"
+_LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
+RUN_ACTIVE_ELSEWHERE = "RUN_ACTIVE_ELSEWHERE"
+RUN_OWNER_LOCK_ERROR = "RUN_OWNER_LOCK_ERROR"
+PRIOR_RUN_INTERRUPTED = "PRIOR_RUN_INTERRUPTED"
+LOCK_RESOLVE_GIT_DIRECTORY = "resolve Git directory"
+LOCK_ACQUIRE = "open and acquire lock"
+_LOCK_PROBE_LEGACY = "probe legacy lock"
+_LOCK_CLOSE_PROBE = "close ownership probe"
+_LOCK_RELEASE = "release lock"
+_WINDOWS_ERROR_ATTRIBUTE = "winerror"
 _CHECKPOINT_FORMAT = 1
 _LOCK_BYTES = 1
 # A checkpoint that would copy more changed-file content than this is saved
@@ -126,9 +139,19 @@ _LOG_CHECKPOINT_TOO_LARGE = (
     "Changed files under %s exceed %s bytes; this checkpoint can be aborted but "
     "not resumed"
 )
-_LOG_OWNER_LOCK_FAILED = "Could not claim the run-owner lock for %s: %s"
+_LOG_OWNER_LOCK_FAILED = "Run-owner lock failed operation=%s checkout=%s lock=%s pid=%s errno=%s winerror=%s: %s"
 _LOG_RUN_ACTIVE_ELSEWHERE = (
-    "A run on %s is owned by another live server process; not prompting"
+    "Run-owner lock busy checkout=%s lock=%s pid=%s errno=%s winerror=%s"
+)
+_LOG_OWNER_LOCK_ACQUIRED = "Run-owner lock acquired checkout=%s lock=%s pid=%s"
+_LOG_OWNER_LOCK_RELEASED = "Run-owner lock released checkout=%s lock=%s pid=%s"
+_LOCK_BUSY_MESSAGE = (
+    "Another server owns this checkout. Finish its run or close that editor window "
+    "before retrying. Do not delete the lock file."
+)
+_LOCK_ERROR_MESSAGE = (
+    "Could not take ownership of this checkout. Verify the Git checkout and its "
+    "metadata permissions, then check server stderr for the failing operation."
 )
 _LOG_CHECKPOINT_SAVED = (
     "Saved interrupted-run checkpoint for %s at job %s (%s changed file(s), "
@@ -153,7 +176,7 @@ _LOG_RESUMED = "Resumed interrupted run on %s at job %s; restored %s file(s)"
 _LOG_ABORTED = "Aborted interrupted run on %s; stash=%s branch_deleted=%s"
 _LOG_BRANCH_KEPT = "Kept security branch %s because Git reports unmerged work on it"
 
-_owned: dict[Path, int] = {}
+_owned: dict[Path, tuple[int, Path]] = {}
 _owned_lock = threading.Lock()
 
 
@@ -175,57 +198,119 @@ def _lock(handle: int) -> None:
     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _unlock(handle: int) -> None:
-    """Release a lock this process holds."""
-    os.lseek(handle, 0, os.SEEK_SET)
-    if sys.platform == "win32":
-        import msvcrt
+def _lock_file(root: Path, path: Path, *, create: bool) -> int | None:
+    """Open and lock a file, distinguishing contention from open or lock errors."""
+    handle = os.open(path, os.O_RDWR | (os.O_CREAT if create else 0))
+    try:
+        _lock(handle)
+    except OSError as exc:
+        os.close(handle)
+        if exc.errno not in _LOCK_BUSY_ERRNOS:
+            raise
+        logger.warning(
+            _LOG_RUN_ACTIVE_ELSEWHERE,
+            root,
+            path,
+            os.getpid(),
+            exc.errno,
+            getattr(exc, _WINDOWS_ERROR_ATTRIBUTE, None),
+        )
+        return None
+    return handle
 
-        msvcrt.locking(handle, msvcrt.LK_UNLCK, _LOCK_BYTES)
-        return
-    import fcntl
 
-    fcntl.flock(handle, fcntl.LOCK_UN)
+def _log_lock_failure(
+    operation: str, root: Path, path: Path | None, exc: BaseException
+) -> None:
+    """Include the OS codes when the failure comes from an OS call."""
+    logger.warning(
+        _LOG_OWNER_LOCK_FAILED,
+        operation,
+        root,
+        path,
+        os.getpid(),
+        exc.errno if isinstance(exc, OSError) else None,
+        getattr(exc, _WINDOWS_ERROR_ATTRIBUTE, None),
+        exc,
+        exc_info=exc,
+    )
 
 
-def claim_run(root: Path) -> bool:
+def claim_run(
+    root: Path, git: GitOps | None = None, *, probe: bool = False
+) -> dict[str, Any] | None:
     """Own this checkout's run until release or process exit.
 
-    Returns False when another live server process owns it. The OS drops the
-    lock when this process ends, including a forced kill.
+    Return a structured blocker or None on success. A probe does not retain
+    ownership. Never unlink the lock.
     """
     root = root.resolve()
-    with _owned_lock:
-        if root in _owned:
-            return True
-        directory = _resume_directory(root)
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            handle = os.open(directory / _OWNER_LOCK_NAME, os.O_CREAT | os.O_RDWR)
-        except OSError as exc:
-            logger.warning(_LOG_OWNER_LOCK_FAILED, root, exc, exc_info=exc)
-            return False
-        try:
-            _lock(handle)
-        except OSError:
-            os.close(handle)
-            return False
-        _owned[root] = handle
-        return True
+    if owns_run(root):
+        return None
+    path: Path | None = None
+    operation = LOCK_RESOLVE_GIT_DIRECTORY
+    try:
+        directory = (git or GitOps(root, CommandRunner(root))).git_directory()
+        with _owned_lock:
+            if root in _owned:
+                return None
+            path = _resume_directory(root) / _LEGACY_OWNER_LOCK_NAME
+            operation = _LOCK_PROBE_LEGACY
+            try:
+                legacy = _lock_file(root, path, create=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if legacy is None:
+                    return _busy_result(root, path)
+                os.close(legacy)
+            path = directory / _OWNER_LOCK_NAME
+            operation = LOCK_ACQUIRE
+            handle = _lock_file(root, path, create=True)
+            if handle is None:
+                return _busy_result(root, path)
+            if probe:
+                operation = _LOCK_CLOSE_PROBE
+                os.close(handle)
+            else:
+                _owned[root] = (handle, path)
+                logger.info(_LOG_OWNER_LOCK_ACQUIRED, root, path, os.getpid())
+    except GIT_OPERATION_FAILURES as exc:
+        _log_lock_failure(operation, root, path, exc)
+        return {
+            "status": RUN_OWNER_LOCK_ERROR,
+            "repo_root": str(root),
+            "lock_path": str(path) if path is not None else None,
+            "operation": operation,
+            "reason": str(exc),
+            "message": _LOCK_ERROR_MESSAGE,
+        }
+    return None
+
+
+def _busy_result(root: Path, path: Path) -> dict[str, Any]:
+    """Tell the caller to wait without treating contention as a crashed run."""
+    return {
+        "status": RUN_ACTIVE_ELSEWHERE,
+        "repo_root": str(root),
+        "lock_path": str(path),
+        "message": _LOCK_BUSY_MESSAGE,
+    }
 
 
 def release_run(root: Path) -> None:
     """Give up ownership of this checkout's run, if this process holds it."""
     with _owned_lock:
-        handle = _owned.pop(root.resolve(), None)
-    if handle is None:
-        return
-    try:
-        _unlock(handle)
-    except OSError as exc:
-        logger.warning(_LOG_OWNER_LOCK_FAILED, root, exc, exc_info=exc)
-    finally:
-        os.close(handle)
+        ownership = _owned.pop(root.resolve(), None)
+        if ownership is None:
+            return
+        handle, path = ownership
+        try:
+            os.close(handle)
+        except OSError as exc:
+            _log_lock_failure(_LOCK_RELEASE, root, path, exc)
+        else:
+            logger.info(_LOG_OWNER_LOCK_RELEASED, root, path, os.getpid())
 
 
 def owns_run(root: Path) -> bool:
@@ -344,8 +429,7 @@ def _job(checkpoint: dict) -> tuple[int, str]:
 def interrupted_run(root: Path) -> dict | None:
     """Describe an interrupted run on this checkout, or None.
 
-    None also covers a run this process owns and a run another live server
-    process owns, so an active editor window is never asked about its run.
+    A live owner or failed lock operation returns a blocker, not a recovery prompt.
     """
     root = root.resolve()
     if owns_run(root):
@@ -353,14 +437,14 @@ def interrupted_run(root: Path) -> dict | None:
     checkpoint = _read_checkpoint(root)
     if checkpoint is None:
         return None
-    if not claim_run(root):
-        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
+    if blocker := claim_run(root, probe=True):
+        return blocker
+    if owns_run(root):
         return None
-    release_run(root)
     number, label = _job(checkpoint)
     logger.info(_LOG_INTERRUPTED_FOUND, root, number, label, checkpoint.get("saved_at"))
     return {
-        "status": "PRIOR_RUN_INTERRUPTED",
+        "status": PRIOR_RUN_INTERRUPTED,
         "repo_root": str(root),
         "interrupted_job": number,
         "job": label,
@@ -449,9 +533,8 @@ def resume_run(engine: Engine) -> dict[str, Any]:
     if checkpoint is None:
         logger.info(_LOG_NO_CHECKPOINT, root, "resume")
         return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
-    if not claim_run(root):
-        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
-        return {"status": "RUN_ACTIVE_ELSEWHERE", "repo_root": str(root)}
+    if blocker := claim_run(root, engine.git):
+        return blocker
     try:
         saved_git = checkpoint["git"]
         if not saved_git.get("restorable"):
@@ -523,9 +606,8 @@ def abort_run(engine: Engine) -> dict[str, Any]:
     """Stash the interrupted run's edits, return to main, and reset the run."""
     root = engine.repo_root.resolve()
     checkpoint = _read_checkpoint(root)
-    if not claim_run(root):
-        logger.info(_LOG_RUN_ACTIVE_ELSEWHERE, root)
-        return {"status": "RUN_ACTIVE_ELSEWHERE", "repo_root": str(root)}
+    if blocker := claim_run(root, engine.git):
+        return blocker
     try:
         operation = engine.git.in_progress_operation()
         if operation:

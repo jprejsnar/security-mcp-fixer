@@ -52,6 +52,9 @@ def summarize_trees(value: object, key: str = "") -> object:
     return value
 
 
+REPORT_GENERATED = "REPORT_GENERATED"
+
+
 @dataclass
 class RunState:
     """Everything one remediation run has decided so far.

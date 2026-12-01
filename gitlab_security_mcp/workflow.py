@@ -51,9 +51,8 @@ _JOB_ORDER_MESSAGE = (
 def start(engine: Engine) -> None:
     """Create one sequential run; disk receipts are never loaded as permission."""
     with engine._lock:
-        # A new run replaces any earlier checkpoint and owns the checkout.
-        run_recovery.clear_checkpoint(engine.repo_root)
-        run_recovery.claim_run(engine.repo_root)
+        if run_recovery.owns_run(engine.repo_root):
+            run_recovery.clear_checkpoint(engine.repo_root)
         engine.state.workflow = {
             "current": 1,
             "jobs": [

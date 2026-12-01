@@ -240,7 +240,7 @@ def test_server_recovers_configuration_error(
     from gitlab_security_mcp import server
 
     receipt = re.compile(
-        r"^Run receipt status=(ERROR|PRECHECK_FAILED) "
+        r"^Run receipt status=(ERROR|RUN_OWNER_LOCK_ERROR) "
         r"finished=\d+ failed=\d+ skipped=\d+ archive=- "
         r"at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00$"
     )
@@ -271,12 +271,13 @@ def test_server_recovers_configuration_error(
         failed_receipts = [
             record.message
             for record in caplog.records
-            if record.message.startswith("Run receipt status=PRECHECK_FAILED ")
+            if record.message.startswith("Run receipt status=RUN_OWNER_LOCK_ERROR ")
         ]
         assert len(failed_receipts) == 1
         assert receipt.fullmatch(failed_receipts[0])
         assert "glpat-" not in failed_receipts[0]
-        assert other["status"] == "PRECHECK_FAILED"
+        assert other["status"] == "RUN_OWNER_LOCK_ERROR"
+        assert other["operation"] == "resolve Git directory"
         assert (
             server.get_run_status(repo_root=str(cloned_repo))["status"]
             == "PRECHECK_PASSED"
@@ -477,6 +478,7 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
                     "".join(json.dumps(message) + "\n" for message in messages),
                     timeout=20,
                 )
+                assert process.returncode == 0
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -496,7 +498,57 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
         assert "get_run_status" in names
         assert "complete_security_run" in names
         assert "serving stdio" in stderr
+        assert "MCP shutdown started" in stderr
+        assert "MCP shutdown finished" in stderr
         assert "\x1b[" not in stderr
+
+
+def test_server_lifespan_drains_owned_tasks_before_closing_engines(
+    tmp_path, monkeypatch
+):
+    """Wait for cancelled approval coroutines to persist their final state."""
+    # Arrange
+    import asyncio
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp import server
+
+    approval_cleaned_up = "approval cleaned up"
+    engine_closed = "engine closed"
+    console_closed = "console closed"
+    events = []
+    engine = Mock(repo_root=tmp_path)
+    engine.close.side_effect = lambda: events.append(engine_closed)
+    console = Mock()
+    console.close.side_effect = lambda: events.append(console_closed)
+    monkeypatch.setattr(server, "_engines", {tmp_path: engine})
+    monkeypatch.setattr(server, "_progress_console", console)
+    monkeypatch.setattr(server, "_desktop_approval_tasks", {})
+
+    async def exercise():
+        """Stop the lifespan while an owned approval is waiting."""
+        ready = asyncio.Event()
+
+        async def approval():
+            """Record cleanup only after yielding to the event loop."""
+            try:
+                ready.set()
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                events.append(approval_cleaned_up)
+
+        async with server._server_lifespan(server.mcp):
+            task = asyncio.create_task(approval())
+            server._desktop_approval_tasks["approval"] = task
+            await ready.wait()
+        assert task.cancelled()
+
+    # Act
+    asyncio.run(exercise())
+
+    # Assert
+    assert events == [approval_cleaned_up, engine_closed, console_closed]
 
 
 def test_non_git_precheck_does_not_persist_run_state(tmp_path, caplog):
@@ -1947,7 +1999,9 @@ def test_console_counts_findings_per_severity_in_processing_order(
             return await asyncio.to_thread(engine.verify_security_finding, finding_id)
 
         context = SimpleNamespace(
-            method="tools/call", session=SimpleNamespace(report_progress=report)
+            method="tools/call",
+            params={"name": "verify_security_finding"},
+            session=SimpleNamespace(report_progress=report),
         )
         return await server._progress_middleware(context, call_next)
 
@@ -1971,16 +2025,19 @@ def test_console_counts_findings_per_severity_in_processing_order(
         (results[0], *results[2:]), (1, 2, 3, 4, 5, 5), strict=True
     ):
         assert result["decision"] == "CHANGE_REQUIRED"
-        assert all(
-            f"Processing {ordinal} of 21 {label}" in text
-            for text in result["progress_output"]
-        )
+        (summary,) = result["progress_output"]
+        assert f"Processing {ordinal} of 21 {label}" in summary
+        assert "finished: CHANGE_REQUIRED" in summary
+        assert summary in notifications
     other_label = "lows" if severity != "low" else "criticals"
     assert all(
         f"Processing 1 of 1 {other_label}" in text
         for text in results[1]["progress_output"]
     )
+    full_failure_transcript_lines = 2
+    assert len(invalid["progress_output"]) == full_failure_transcript_lines
     assert all("Processing " not in text for text in invalid["progress_output"])
+    assert any("Assessing scanner category" in text for text in notifications)
     assert [call.args[0] for call in console.write.call_args_list] == notifications
 
 
@@ -3168,6 +3225,8 @@ def test_full_local_run_reports_every_required_section(cloned_repo):
     assert "## Skipped (require user input / not resolved by online lookups)" in human
     assert "ask:" in human
     assert report["git_diff_cached_empty"] is True
+    saved_report = json.loads(Path(report["json_report"]).read_text(encoding="utf-8"))
+    assert saved_report["run_status"] == report["status"] == status["status"]
     assert status["false_positives_count"] == 1
 
 

@@ -9,6 +9,8 @@ from urllib.parse import unquote, urlsplit
 
 from gitlab_security_mcp.commands import (
     ABORT_STASH_PATHSPEC,
+    GIT_DIRECTORY_FLAG,
+    GIT_REV_PARSE,
     CommandResult,
     CommandRunner,
 )
@@ -229,12 +231,18 @@ class GitOps:
         ).stdout
         return meaningful_status(porcelain)
 
+    def git_directory(self) -> Path:
+        """Return this worktree's Git metadata directory, not its shared directory."""
+        result = self._git([GIT_REV_PARSE, GIT_DIRECTORY_FLAG])
+        git_dir_raw = result.stdout.strip()
+        if not git_dir_raw or result.truncated:
+            raise RuntimeError(_RAISE_THIS_DIRECTORY_IS_NOT_A_GIT_WORKING_TREE)
+        git_dir = Path(git_dir_raw)
+        return (self.repo_root / git_dir).resolve()
+
     def in_progress_operation(self) -> str | None:
         """Return the marker of a merge, rebase, cherry-pick, revert, or bisect in progress."""
-        git_dir_raw = self._git(["rev-parse", "--git-dir"]).stdout.strip()
-        git_dir = Path(git_dir_raw)
-        if not git_dir.is_absolute():
-            git_dir = self.repo_root / git_dir
+        git_dir = self.git_directory()
         for name in IN_PROGRESS:
             if (git_dir / name).exists():
                 return name

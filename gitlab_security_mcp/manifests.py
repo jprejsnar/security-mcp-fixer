@@ -124,6 +124,11 @@ SKIP_DIRS = {
 }
 MAX_FILES = 5000
 _MAX_GRADLE_WARNING_LENGTH = 500
+_GRADLE_DEPRECATION_SUMMARY = "Deprecated Gradle features were used"
+_GRADLE_DEPRECATION_DETAILS = (
+    "This is scheduled to be removed in Gradle ",
+    "This will fail with an error in Gradle ",
+)
 DEPENDENCY_SECTIONS = (
     "dependencies",
     "devDependencies",
@@ -794,20 +799,27 @@ def _gradle_hit(root: Path, path: Path, name: str, version: str) -> PackageHit:
     )
 
 
+def gradle_deprecation_warnings(output: str) -> list[str]:
+    """Keep distinct Gradle summary or inline deprecation messages."""
+    return list(
+        dict.fromkeys(
+            line.strip()[:_MAX_GRADLE_WARNING_LENGTH]
+            for line in output.splitlines()
+            if line.startswith(_GRADLE_DEPRECATION_SUMMARY)
+            or any(detail in line for detail in _GRADLE_DEPRECATION_DETAILS)
+        )
+    )
+
+
 def parse_gradle_report(report: str) -> GradleReport:
     """Index actual selections once, preserving independent Gradle classpaths."""
-    parsed = GradleReport()
+    parsed = GradleReport(warnings=gradle_deprecation_warnings(report))
     task = re.compile(r"^> Task ((?::[\w.-]+)*):dependencies(?:\s|$)")
     header = re.compile(r"^([A-Za-z][\w.-]*)(?: - .*)?(?: \(n\))?$")
     dependency = re.compile(r"^[ |+\\-]+([^:\s]+:[^:\s]+)(?::|\s+->\s+)(.+)$")
     arrow = re.compile(r"\s+->\s+")
     project, configuration, resolvable = "", "unscoped", True
     for line in report.splitlines():
-        if line.startswith("Deprecated Gradle features were used"):
-            warning = line.strip()[:_MAX_GRADLE_WARNING_LENGTH]
-            if warning not in parsed.warnings:
-                parsed.warnings.append(warning)
-            continue
         if match := task.match(line):
             project, configuration, resolvable = match.group(1), "unscoped", True
             continue

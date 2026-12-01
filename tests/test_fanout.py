@@ -326,21 +326,30 @@ def test_parallel_gradle_findings_share_one_dependency_inspection(
     from gitlab_security_mcp.engine import Engine
     from gitlab_security_mcp.report import render
 
+    show_all_warnings = "--warning-mode=all"
     parse = Mock(wraps=engine_module.parse_gradle_report)
     monkeypatch.setattr(engine_module, "parse_gradle_report", parse)
 
     (tmp_path / "build.gradle").write_text("dependencies { }\n", encoding="utf-8")
     barrier = threading.Barrier(5)
     runner = Mock()
+    stdout_warning = (
+        "Legacy dependency notation has been deprecated. "
+        "This is scheduled to be removed in Gradle 10."
+    )
+    stderr_warning = (
+        "Invocation of Task.project at execution time has been deprecated. "
+        "This will fail with an error in Gradle 10."
+    )
     runner.run.return_value = CommandResult(
-        ["gradle", "--no-daemon", "dependencies"],
+        ["gradle", "--no-daemon", show_all_warnings, "dependencies"],
         exit_code,
         "checkstyle - Tool classpath.\r\n"
         "+--- io.example:library:0.9.0\r\n"
         "runtimeClasspath - Application classpath.\r\n"
         f"+--- io.example:{'library' if configuration == 'runtimeClasspath' else 'other'}:1.0.0\r\n"
-        "Deprecated Gradle features were used in this build, making it incompatible with Gradle 10.\r\n",
-        "",
+        f"{stdout_warning}\r\n",
+        f"{stdout_warning}\r\n{stderr_warning}\r\n",
         0,
         False,
         "out",
@@ -383,6 +392,7 @@ def test_parallel_gradle_findings_share_one_dependency_inspection(
     # Assert
     inspections = 1 if exit_code or configuration == "runtimeClasspath" else 2
     assert runner.run.call_count == inspections
+    assert all(show_all_warnings in call.args[0] for call in runner.run.call_args_list)
     assert parse.call_count == (0 if exit_code else inspections)
     assert advisory.lookup.call_count == 5
     expected = "MANUAL_REVIEW" if exit_code else "NO_SAFE_FIX"
@@ -394,8 +404,11 @@ def test_parallel_gradle_findings_share_one_dependency_inspection(
     )
     if not exit_code:
         payload, markdown = render(engine.state, staged=[], diff_stat="", diff_files="")
-        assert len(payload["validation_caveats"]) == 1
-        assert "Gradle 10" in payload["final_summary_markdown"]
+        assert [item["detail"] for item in payload["validation_caveats"]] == [
+            stdout_warning,
+            stderr_warning,
+        ]
+        assert stderr_warning in payload["final_summary_markdown"]
         assert configuration in markdown
         assert all(
             list(finding["dependencyResolution"]["configuration_versions"])

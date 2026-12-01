@@ -46,7 +46,13 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
 ):
     """Send the host ids and locations. Scanner bodies stay off that result."""
     # Arrange
-    engine = _ordered_engine(tmp_path, monkeypatch, job=2)
+    engine = _ordered_engine(tmp_path, monkeypatch, job=1)
+    engine.state.status = "PULLS_SUCCEEDED"
+    monkeypatch.setattr(
+        engine,
+        "create_security_branch",
+        Mock(return_value={"status": "BRANCH_CREATED"}),
+    )
     stored = {
         "id": "f1",
         "title": "lodash advisory",
@@ -73,9 +79,14 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
     )
 
     # Act
+    early = server.list_security_findings(repo_root=str(tmp_path))
+    branch = server.create_security_branch(repo_root=str(tmp_path))
     result = server.list_security_findings(repo_root=str(tmp_path))
 
     # Assert
+    assert early["status"] == "JOB_ORDER_REQUIRED"
+    assert early["next_tool"] == "create_security_branch"
+    assert branch["next_tool"] == "list_security_findings"
     assert result["findings"] == [
         {
             "id": "f1",
@@ -173,6 +184,9 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
     """Verify real MCP entry points initialize and advance the sequential run."""
     # Arrange
     engine = _engine(tmp_path)
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    monkeypatch.setattr(engine.git, "git_directory", lambda: git_dir)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setattr(
         engine, "run_prechecks", Mock(return_value={"status": "PRECHECK_PASSED"})
@@ -203,6 +217,7 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
     # Assert
     assert denied["status"] == "JOB_ORDER_REQUIRED"
     assert engine.state.workflow["current"] == 3
+    engine.close()
     assert [item["status"] for item in engine.state.workflow["jobs"]] == [
         "FINISHED",
         "FINISHED",

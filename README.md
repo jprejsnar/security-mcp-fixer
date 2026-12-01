@@ -1359,7 +1359,7 @@ checkout is active.
 | --- | --- |
 | `run_prechecks(repo_root=None)` | Require clean `main` or today's exact `security-fixes-YYYY-MM-DD` branch; reject Git operations in progress. Prior log errors are reported and do not block a fresh run or preserve the previous snapshot as permission. |
 | `pull_main_twice(repo_root=None)` | Perform two fast-forward-only pulls on `main`. Dependency preparation is deferred until an approved update/build needs it. |
-| `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, safely clean generated untracked outputs, and prepare pnpm on a reused branch. |
+| `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, safely clean generated untracked outputs, and prepare pnpm on a reused branch. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
 | `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
@@ -2181,9 +2181,15 @@ Cancellation and partial reader startup also terminate and reap the owned
 process tree and release its pipes, logs and job handle. Containment failures
 are explicit errors, not an uncontained fallback.
 
-MCP defines no shutdown request. A stdio client closes the server's stdin, then
-sends `SIGTERM`, then `SIGKILL`; on Windows a forced stop is `TerminateProcess`,
-which runs no Python cleanup. So helper processes the server starts outside the
+MCP defines no shutdown request. A stdio client closes the server's stdin,
+waits, then may forcibly terminate a server that has not exited. The SDK
+lifespan logs shutdown, cancels and waits for owned approval tasks and audit
+heartbeats, then closes engines and their checkout locks and the progress
+console. An active synchronous operation may need time to finish. VS Code,
+Cursor, or Grok Build controls whether the MCP server receives EOF and how
+long it can shut down before the editor exits or updates.
+On Windows a forced stop such as `TerminateProcess` runs no Python cleanup.
+So helper processes the server starts outside the
 command runner — the approval and choice windows, the Windows progress console,
 and the editor CLI that lists and installs the progress extension — start
 suspended and join one server-lifetime kill-on-close job. Windows closes that
@@ -2192,8 +2198,9 @@ editor CLI is left running to hold files during an editor update. If the job
 cannot be created or a helper cannot join it, a warning names the helper and it
 still runs. A normal exit also stops any short helper still running. On macOS
 and Linux, `SIGTERM` runs the same cleanup as Ctrl+C: engines close, owned
-windows and the console close, and HTTP clients are released; `SIGKILL` cannot
-be handled by any process.
+windows and the console close, and HTTP clients are released. No hook can run
+after a hard crash or `SIGKILL`; interrupted-run recovery uses the last
+successful checkpoint at the next launch.
 If the editor started the server with its working directory inside the editor's
 own installation folder (for example a window with no folder open), the server
 moves to that folder's parent and logs the move, because Windows cannot replace
@@ -2204,10 +2211,17 @@ the workspace folder by default, so this applies only to that edge case.
 ### Interrupted runs (IDE shutdown or crash)
 
 A run owns its checkout through an operating-system lock on
-`.security-mcp/resume/owner.lock`. The OS releases that lock when the server
-process ends for any reason, so the next server can tell an interrupted run from
-one still active in another editor window, which is never offered for
-recovery. Each time a job finishes, the server saves
+`gitlab-security-mcp.owner.lock` inside the directory returned by
+`git rev-parse --git-dir`. Each linked worktree has its own lock. Git working-tree
+cleanup cannot remove it, and the OS releases it when the server exits.
+Do not delete the lock file: its presence does not indicate an active run.
+The server honors an active legacy `.security-mcp/resume/owner.lock` during
+upgrade. Close older server instances before starting the upgraded server.
+Prechecks stop before changing run state with `RUN_ACTIVE_ELSEWHERE` for a
+live owner, or `RUN_OWNER_LOCK_ERROR` for an ownership I/O error. Stderr records
+the operation, checkout, lock path when known, server PID, and OS error codes.
+Git warnings are logged even when Git exits zero, with a bounded, redacted
+stderr excerpt. Each time a job finishes, the server saves
 `.security-mcp/resume/checkpoint.json`: the complete run state and the content
 of every changed checkout file. A finished run, an aborted run, or a new run
 removes it. A checkpoint whose changed files exceed 64 MiB keeps no content; that
@@ -3785,7 +3799,9 @@ the finding's original position. Counts are scoped to the checkout and reset on
 a successful fresh finding list. They indicate processing position, not completed
 remediation; totals describe retrieved findings and may be partial when retrieval
 is flagged as truncated. These messages appear in the Windows progress console,
-stderr, MCP notifications and returned progress transcripts.
+stderr, and MCP notifications. A successful finding verification returns only
+its final progress line alongside the full decision and evidence. Failed
+verification calls still return the bounded progress transcript.
 
 Long commands also emit live text bars through MCP `notifications/progress`
 when the client supplies a progress token, with the same command messages on
@@ -3816,7 +3832,8 @@ environment for CI/headless runs, `on` to force the Windows console, or leave
 the default `auto` to retain ordinary terminal output when stderr is interactive.
 Restart the MCP server after changing code or this setting.
 
-Completed tools drain queued MCP progress for at most one second. If a host
+Completed tools drain queued MCP progress for at most one second, including
+when the final finding result contains only a progress summary. If a host
 stops acknowledging notifications, the server logs the timeout, cancels and
 awaits its sender task, and retains the bounded transcript in the result.
 Late callbacks cannot reuse a finished request's MCP progress token. Owned
@@ -4009,6 +4026,13 @@ checkout folder name when no project is known.
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
 | Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+
+For SQE diagnostics, use the ZIP at Job 7's `log_archive.path`. A ZIP of the
+checkout's `.security-mcp` folder taken after archival won't contain the
+archived logs. The emitted remediation JSON records `REPORT_GENERATED` as its
+`run_status`; `validation_status` separately says whether validation ran.
+Gradle dependency inspection requests `--warning-mode=all` and reports distinct
+deprecation messages from command output as non-blocking validation caveats.
 | `.security-mcp/lint-issues.json` | Best-effort initial lint diagnostics and raw output, with completeness recorded. Informational only; never gates security fixes. |
 | `.security-mcp/lint-rules.json` | Observed violation rule names, counts and severities for managing project lint configuration. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |

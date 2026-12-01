@@ -33,6 +33,9 @@ from gitlab_security_mcp.advisory import (
 )
 from gitlab_security_mcp.alpine_packages import AlpinePackages, ApkPins
 from gitlab_security_mcp.commands import (
+    GRADLE_DEPENDENCIES,
+    GRADLE_NO_DAEMON,
+    GRADLE_SHOW_ALL_WARNINGS,
     CommandRunner,
     progress_sink,
     resolve_tool,
@@ -50,6 +53,7 @@ from gitlab_security_mcp.manifests import (
     GradleReport,
     PackageHit,
     detect_stack,
+    gradle_deprecation_warnings,
     gradle_report_package,
     iter_files,
     java_project_root,
@@ -93,7 +97,7 @@ from gitlab_security_mcp.source_findings import (
     audit_false_positive_comment,
     pending_source_reviews,
 )
-from gitlab_security_mcp.state import RunState
+from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
     GIT_OPERATION_FAILURES,
     PROGRESS_PUBLISH_FAILURES,
@@ -338,7 +342,7 @@ AFTER_BRANCH = {
     "VALIDATION_COMPLETE",
     "VALIDATION_INCOMPLETE",
     "VALIDATION_FAILED",
-    "REPORT_GENERATED",
+    REPORT_GENERATED,
 }
 
 PROGRESS_SEVERITIES = {
@@ -3626,14 +3630,14 @@ class Engine:
             diff_stat = f"Could not read git diff: {exc}"
         written = write_report(
             self.repo_root,
-            self.state,
+            replace(self.state, status=REPORT_GENERATED),
             staged=staged,
             diff_stat=diff_stat,
             diff_files=diff_files,
         )
         self.state.report_path = written["human_report"]
         self.state.json_report_path = written["json_report"]
-        self.state.status = "REPORT_GENERATED"
+        self.state.status = written["status"]
         self._remember()
         return written
 
@@ -3991,7 +3995,12 @@ class Engine:
                 "configuration": configuration or "all",
                 "status": "UNRESOLVED",
             }
-            argv = [tool, "--no-daemon", "dependencies"]
+            argv = [
+                tool,
+                GRADLE_NO_DAEMON,
+                GRADLE_SHOW_ALL_WARNINGS,
+                GRADLE_DEPENDENCIES,
+            ]
             if configuration is not None:
                 argv.extend(["--configuration", configuration])
             result = self.runner.run(
@@ -4056,8 +4065,13 @@ class Engine:
                     }
                     for coordinate, scopes in parsed.versions.items()
                 }
-            if parsed.warnings:
-                row["warnings"] = parsed.warnings
+            warnings = list(
+                dict.fromkeys(
+                    [*parsed.warnings, *gradle_deprecation_warnings(result.stderr)]
+                )
+            )
+            if warnings:
+                row["warnings"] = warnings
             self._gradle_reports[key] = (
                 before,
                 parsed,
