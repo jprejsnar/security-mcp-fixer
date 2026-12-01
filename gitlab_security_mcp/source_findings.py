@@ -295,8 +295,8 @@ def assess_source(root: Path, finding: dict, review: dict | None = None) -> dict
         "languages": source_languages(str(location.get("file") or "")),
         "steps": [
             "Open a caller only when this result does not already include it. "
-            "Do not open the cited file again; source.context is that read. "
-            "A filename or a missing CVE is not a verdict.",
+            "Do not open the cited file again; its cited lines and context are in "
+            "this result. A filename or a missing CVE is not a verdict.",
             "For nginx, read includes and the active server. For Dockerfiles, read "
             "the stages and the final image. For a non-literal pattern, read the "
             "values that reach it and their bounds.",

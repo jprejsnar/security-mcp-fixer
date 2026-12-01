@@ -71,6 +71,7 @@ _GIT_WARNING_LOG = (
 )
 _GIT_WARNING_PREFIX = "warning:"
 _GIT_WARNING_SEPARATOR = " | "
+_GIT_LINE_ENDING_NOTICE = re.compile(r"\b(?:CR)?LF will be replaced by (?:CR)?LF\b")
 _COMMAND_LOG_LOCATIONS = " stdout_log={} stderr_log={}"
 _COMMAND_READER_FAILURE = "Command output reader failed stream=%s: %s"
 _RAISE_COMMAND_PIPES_WERE_NOT_OPENED = "Command pipes were not opened"
@@ -1149,25 +1150,36 @@ def _log_failed_command(result: CommandResult, cwd: Path) -> None:
 
 
 def _log_git_warnings(result: CommandResult, cwd: Path) -> None:
-    """Keep warnings even when Git exits successfully."""
+    """Keep warnings even when Git exits successfully.
+
+    ``core.autocrlf`` line-ending notices are routine on Windows checkouts and
+    are logged at INFO so they do not read as failures.
+    """
     warnings = [
         line.strip()
         for line in result.stderr.splitlines()
         if line.lstrip().lower().startswith(_GIT_WARNING_PREFIX)
     ]
-    if warnings:
-        logging.getLogger(_LOGGER_NAME).warning(
-            _GIT_WARNING_LOG,
-            result.argv[1],
-            result.exit_code,
-            cwd,
-            result.duration_ms,
-            result.truncated,
-            result.stderr_log_path,
-            redact(_GIT_WARNING_SEPARATOR.join(warnings), environment_secrets())[
-                :_COMMAND_EXCERPT_LIMIT
-            ],
-        )
+    if not warnings:
+        return
+    level = (
+        logging.INFO
+        if all(_GIT_LINE_ENDING_NOTICE.search(line) for line in warnings)
+        else logging.WARNING
+    )
+    logging.getLogger(_LOGGER_NAME).log(
+        level,
+        _GIT_WARNING_LOG,
+        result.argv[1],
+        result.exit_code,
+        cwd,
+        result.duration_ms,
+        result.truncated,
+        result.stderr_log_path,
+        redact(_GIT_WARNING_SEPARATOR.join(warnings), environment_secrets())[
+            :_COMMAND_EXCERPT_LIMIT
+        ],
+    )
 
 
 def _read_capped(

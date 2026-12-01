@@ -1672,7 +1672,9 @@ and an honest `blocked_reason`; that choice is labeled blocked and never edited.
 A `PACKAGE_REVIEW_REQUIRED` reason lists every missing piece at once: the review
 itself, the complete package documentation fields, each required manager
 documentation source, and, when no corporate policy file is configured, every
-missing `review.license` field, so one corrected call can satisfy it. Each
+missing `review.license` field, and every missing `major_upgrade` caller-review
+field, so one corrected call can satisfy it. Reviews that pass are kept on the
+finding, so a retry sends only the listed findings. Each
 listed item returns only the plan identity the review must match (ecosystem,
 manager, package, installed and target versions, files), not the release
 review or qualifiers the host already sent. The reason also says
@@ -2234,7 +2236,8 @@ Prechecks stop before changing run state with `RUN_ACTIVE_ELSEWHERE` for a
 live owner, or `RUN_OWNER_LOCK_ERROR` for an ownership I/O error. Stderr records
 the operation, checkout, lock path when known, server PID, and OS error codes.
 Git warnings are logged even when Git exits zero, with a bounded, redacted
-stderr excerpt. Each time a job finishes, the server saves
+stderr excerpt. Routine `core.autocrlf` line-ending notices are logged at INFO;
+any other Git warning stays at WARNING. Each time a job finishes, the server saves
 `.security-mcp/resume/checkpoint.json`: the complete run state and the content
 of every changed checkout file. A finished run, an aborted run, or a new run
 removes it. A checkpoint whose changed files exceed 64 MiB keeps no content; that
@@ -2729,8 +2732,14 @@ package update with the concrete API incompatibility instead of editing code.
 Guessed SAST rewrites remain unsupported.
 
 For `proposed_fix.major_upgrade=true`, also include the following review object.
-Use the scan ID returned by verification and actual SHA256 hashes of the files
-read. These example values are placeholders, not compatibility evidence:
+Use the scan ID returned by verification. Do not send `sha256`; the server hashes
+each reviewed path, and a supplied hash only detects a file that changed after
+review. A manifest or lockfile listed in `reviewed_files` is accepted as context
+but does not count as a caller. If the checkout changed since verification, the
+plan adopts the current caller scan and the reason names its new `scan_id` and
+caller paths, so the host updates the review without re-verifying. Every missing
+piece, including each unreviewed scan reference by path, is reported in one
+response. These example values are placeholders, not compatibility evidence:
 
 ```json
 {
@@ -2744,7 +2753,6 @@ read. These example values are placeholders, not compatibility evidence:
     "dependency_assessment": "Actual transitive consumers and their runtime requirements reviewed",
     "reviewed_files": [{
       "path": "frontend/src/actual-caller.ts",
-      "sha256": "ACTUAL_FILE_SHA256",
       "assessment": "Concrete API compatibility findings for this caller"
     }]
   }
@@ -4099,6 +4107,10 @@ not package-advisory findings. `verify_security_finding` returns
 `SOURCE_REVIEW_REQUIRED` with `source_workflow`; the MCP tool additionally returns
 the cited path, the server's full-file SHA-256, line, cited text, and a short
 window in `ai_source_review.cited_source`, with `status: "HOST_REVIEW_REQUIRED"`.
+Those cited lines are sent once there, not repeated in `source_workflow.source`.
+After an accepted review, the result's `source_workflow` keeps only status,
+location, languages, and documentation receipts; the host already holds the
+steps and cited source from its first call.
 The file body is not returned. The host uses that cited window and does not
 open the cited file again. It opens a caller only when the result does not
 include that caller, and traces configuration and inputs. The

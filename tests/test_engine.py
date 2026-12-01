@@ -438,14 +438,21 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
     # Arrange
     import os
     import subprocess
+    import threading
 
+    session_timeout_seconds = 20
+    kill_wait_seconds = 5
     clients = (
         ("cursor", "2025-11-25"),
         ("vscode-copilot", "2025-03-26"),
     )
 
     def session(client_name: str, protocol: str) -> tuple[str, str]:
-        """Run one stdio handshake and return stdout and stderr text."""
+        """Run one stdio handshake and return stdout and stderr text.
+
+        Stdin stays open until both responses arrive, as a real client keeps
+        it; closing it early lets the SDK cancel the pending tools/list.
+        """
         initialize = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -473,17 +480,33 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
             env={**os.environ, "PROGRESS_CONSOLE": "off"},
             cwd=tmp_path,
         ) as process:
+            stderr_lines: list[str] = []
+            drain = threading.Thread(
+                target=lambda: stderr_lines.extend(process.stderr), daemon=True
+            )
+            drain.start()
+            deadline = threading.Timer(session_timeout_seconds, process.kill)
+            deadline.start()
             try:
-                stdout, stderr = process.communicate(
-                    "".join(json.dumps(message) + "\n" for message in messages),
-                    timeout=20,
+                process.stdin.write(
+                    "".join(json.dumps(message) + "\n" for message in messages)
                 )
-                assert process.returncode == 0
+                process.stdin.flush()
+                received = []
+                for line in process.stdout:
+                    received.append(line)
+                    if line.strip() and json.loads(line).get("id") == tools["id"]:
+                        break
+                process.stdin.close()
+                received.extend(process.stdout)
+                assert process.wait(timeout=session_timeout_seconds) == 0
             finally:
+                deadline.cancel()
                 if process.poll() is None:
                     process.kill()
-                    process.communicate(timeout=5)
-        return stdout, stderr
+                    process.wait(timeout=kill_wait_seconds)
+                drain.join(timeout=kill_wait_seconds)
+        return "".join(received), "".join(stderr_lines)
 
     # Act
     results = [session(name, protocol) for name, protocol in clients]

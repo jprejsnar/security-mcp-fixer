@@ -1838,7 +1838,6 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
         "reviewed_files": [
             {
                 "path": "app.ts",
-                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                 "assessment": "Unchanged call signature",
             }
         ],
@@ -1850,6 +1849,8 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
     # Assert
     assert accepted["scan"]["source_files_scanned"] == 1
     assert accepted["scan"]["references"] == [{"path": "app.ts", "lines": [1, 2]}]
+    reviewed = package_review["major_upgrade"]["reviewed_files"][0]
+    assert reviewed["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     package_review["source_fixes"] = [{"path": "app.ts", "reason": "Adapt API"}]
     with pytest.raises(ValueError, match="cannot adjust"):
         review_major_upgrade(tmp_path, plan, package_review)
@@ -1857,6 +1858,89 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
     source.write_text("changed();", encoding="utf-8")
     with pytest.raises(ValueError, match="scan changed"):
         review_major_upgrade(tmp_path, plan, package_review)
+
+
+def test_major_upgrade_review_reports_every_gap_in_one_error(tmp_path, package_review):
+    """A host following one error at a time paid for a full resend per gap."""
+    # Arrange
+    source = tmp_path / "app.ts"
+    source.write_text('import example from "example";\n', encoding="utf-8")
+    plan = {
+        "major_upgrade": True,
+        "ecosystem": "npm",
+        "package": "example",
+        "installed": "1.0.0",
+        "target": "2.0.0",
+        "strategy": "manifest_bump",
+        "files": ["package.json"],
+    }
+    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
+    package_review["major_upgrade"] = {
+        "scan_id": plan["caller_scan"]["scan_id"],
+        "compatible_without_code_changes": True,
+        "caller_breakages_found": False,
+        "migration_sources": ["https://example.test/migration/2"],
+        "caller_assessment": "Reviewed",
+        "dependency_assessment": "Reviewed",
+        "reviewed_files": [{"path": "missing.ts", "assessment": "Reviewed"}],
+    }
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        review_major_upgrade(tmp_path, plan, package_review)
+
+    # Assert
+    message = str(raised.value)
+    assert "api_comparison" in message
+    assert "missing.ts" in message
+    assert "add reviewed_files for: app.ts" in message
+
+
+def test_major_upgrade_ignores_manifests_and_adopts_a_changed_scan(
+    tmp_path, package_review
+):
+    """A reviewed manifest is context, and a changed scan is returned, not re-verified."""
+    # Arrange
+    source = tmp_path / "app.ts"
+    source.write_text('import example from "example";\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    plan = {
+        "major_upgrade": True,
+        "ecosystem": "npm",
+        "package": "example",
+        "installed": "1.0.0",
+        "target": "2.0.0",
+        "strategy": "manifest_bump",
+        "files": ["package.json"],
+    }
+    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
+    package_review["major_upgrade"] = {
+        "scan_id": plan["caller_scan"]["scan_id"],
+        "compatible_without_code_changes": True,
+        "caller_breakages_found": False,
+        "migration_sources": ["https://example.test/migration/2"],
+        "api_comparison": "Reviewed",
+        "caller_assessment": "Reviewed",
+        "dependency_assessment": "Reviewed",
+        "reviewed_files": [
+            {"path": "package.json", "assessment": "Manifest context"},
+            {"path": "app.ts", "assessment": "Default import unchanged"},
+        ],
+    }
+    accepted = review_major_upgrade(tmp_path, plan, package_review)
+    source.write_text('import example from "example";\nexample();\n', encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        review_major_upgrade(tmp_path, plan, package_review)
+    package_review["major_upgrade"]["scan_id"] = plan["caller_scan"]["scan_id"]
+    package_review["major_upgrade"]["reviewed_files"][1].pop("sha256")
+    readopted = review_major_upgrade(tmp_path, plan, package_review)
+
+    # Assert
+    assert accepted is not None
+    assert plan["caller_scan"]["scan_id"] in str(raised.value)
+    assert readopted["scan"] == plan["caller_scan"]
 
 
 def test_caller_scan_does_not_confuse_glob_with_global(tmp_path):

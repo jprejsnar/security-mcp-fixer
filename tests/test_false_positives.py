@@ -1472,6 +1472,13 @@ def test_sdk_reviews_all_supported_source_and_configuration_types(
     assert cited["cited_text"] in source.read_text(encoding="utf-8")
     assert cited["path"].replace("\\", "/") == name
     assert cited["sha256"] == review["reviewed_files"][0]["sha256"]
+    assert "source" not in initial["source_workflow"]
+    assert set(result["source_workflow"]) <= {
+        "status",
+        "location",
+        "languages",
+        "documentation",
+    }
     engine.gitlab.dismiss_false_positive.assert_not_called()
 
 

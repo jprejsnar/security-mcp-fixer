@@ -165,11 +165,14 @@ _REVIEW_RETRY_PLAN_KEYS = (
     "files",
 )
 _PROBLEM_SEPARATOR = " "
+# A review that passed in a batch with other rejected reviews; reused on retry.
+_ACCEPTED_PACKAGE_REVIEW = "acceptedPackageReview"
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
     "Before the unchecked selection form opens, write one review per listed finding "
     "in the qualification review schema from the server instructions (official docs, "
     "framework/API compatibility, license terms), then call select_security_fixes with "
-    "package_reviews keyed by finding ID. Each listed reason names every missing piece. "
+    "package_reviews keyed by finding ID. Send reviews only for the listed findings; "
+    "accepted reviews are kept. Each listed reason names every missing piece. "
     "Do not call qualify_package_update now: it is refused until the human selects, and "
     "the Windows form qualifies, applies, and validates the selected updates itself. "
     "For a package that cannot safely qualify, send its exact ecosystem/package/target "
@@ -1272,6 +1275,7 @@ class Engine:
         finding["assessment"] = assessment
         finding["proposedFix"] = proposed
         finding.pop("packageQualification", None)
+        finding.pop(_ACCEPTED_PACKAGE_REVIEW, None)
         finding["evidence"] = evidence
         finding.pop("sourceReview", None)
         if isinstance(source_review, dict) and (
@@ -1748,7 +1752,9 @@ class Engine:
                 continue
             review = reviews.get(item["id"])
             if not isinstance(review, dict):
-                stored = (finding.get("packageQualification") or {}).get("review")
+                stored = (finding.get("packageQualification") or {}).get(
+                    "review"
+                ) or finding.get(_ACCEPTED_PACKAGE_REVIEW)
                 if isinstance(stored, dict):
                     review = stored
             try:
@@ -1775,13 +1781,17 @@ class Engine:
                             _RAISE_A_BLOCKED_PACKAGE_REQUIRES_AN_EXPLICIT_EVIDENCE_BASED
                         )
                     prepared[item["id"]] = deepcopy(review)
+                    finding[_ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
                     continue
                 problems = _package_review_problems(
                     plan, review, license_required=license_required
                 )
+                try:
+                    review_major_upgrade(self.repo_root, plan, review)
+                except ValueError as exc:
+                    problems.append(str(exc))
                 if problems:
                     raise ValueError(_PROBLEM_SEPARATOR.join(problems))
-                review_major_upgrade(self.repo_root, plan, review)
                 policy = self._package_policy(plan, review)
                 self._require_package_version(plan)
                 warnings[item["id"]] = policy.get("warnings", [])
@@ -1797,6 +1807,8 @@ class Engine:
                 )
             else:
                 prepared[item["id"]] = deepcopy(review)
+                # A later retry may resend only the rejected reviews.
+                finding[_ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
         if required:
             self._remember()
             return {

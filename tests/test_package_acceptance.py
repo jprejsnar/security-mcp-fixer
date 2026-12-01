@@ -744,6 +744,44 @@ def test_native_preparation_reports_license_gaps_with_manager_gaps(tmp_path):
     assert set(required["plan"]) == {"ecosystem", "manager", "package", "target"}
 
 
+def test_native_preparation_keeps_accepted_reviews_for_the_retry(tmp_path, monkeypatch):
+    """A retry resends only the rejected review; accepted ones are not paid for twice."""
+    # Arrange
+    plans = {
+        name: {
+            "ecosystem": "Maven",
+            "package": f"example:{name}",
+            "target": "1.0.1",
+            "manager": "gradle",
+        }
+        for name in ("good", "bad")
+    }
+    engine = Engine(
+        tmp_path, gitlab=Mock(), advisory=Mock(), docs=Mock(), runner=Mock()
+    )
+    engine.state.status = "FINDINGS_LISTED"
+    engine.state.findings = [
+        {"id": name, "proposedFix": plan} for name, plan in plans.items()
+    ]
+    engine.state.decisions = {name: {"decision": "CHANGE_REQUIRED"} for name in plans}
+    # Release selection is tested separately; this test covers review reuse only.
+    monkeypatch.setattr(engine, "_require_package_version", lambda plan: None)
+    good = _review(plans["good"]["package"], "Maven")
+    bad = _review(plans["bad"]["package"], "Maven")
+    del bad["api_changes"]
+    candidates = engine.fix_selection_candidates()["candidates"]
+    first = engine.prepare_package_updates(candidates, {"good": good, "bad": bad})
+    bad["api_changes"] = "No caller changes"
+
+    # Act
+    retried = engine.prepare_package_updates(candidates, {"bad": bad})
+
+    # Assert
+    assert [item["finding_id"] for item in first["required_reviews"]] == ["bad"]
+    assert retried["status"] == "READY"
+    assert set(retried["reviews"]) == {"good", "bad"}
+
+
 def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path):
     """A registry without the advisory endpoint is reported once, then skipped."""
     # Arrange

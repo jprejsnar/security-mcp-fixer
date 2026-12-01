@@ -1595,6 +1595,27 @@ def test_successful_git_command_logs_redacted_stderr_warnings(
     assert _WARNING_TEST_SECRET not in caplog.text
 
 
+def test_git_line_ending_notice_is_informational(tmp_path, caplog):
+    """core.autocrlf notices are routine on Windows and must not read as failures."""
+    # Arrange
+    from gitlab_security_mcp.commands import CommandResult, _log_git_warnings
+
+    notice = (
+        "warning: in the working copy of 'frontend/pnpm-lock.yaml', "
+        "LF will be replaced by CRLF the next time Git touches it"
+    )
+    result = CommandResult(["git", "diff", "--stat"], 0, "", notice, 1, False, "", "")
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        _log_git_warnings(result, tmp_path)
+
+    # Assert
+    (record,) = [row for row in caplog.records if "Git warning" in row.message]
+    assert record.levelno == logging.INFO
+    assert "pnpm-lock.yaml" in record.message
+
+
 def test_command_start_failure_has_diagnostic_context(tmp_path, monkeypatch, caplog):
     """Log the safe tool, checkout and traceback when no result can be produced."""
     # Arrange

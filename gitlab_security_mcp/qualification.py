@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from subprocess import SubprocessError
@@ -69,12 +70,15 @@ _RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW = (
     "Major update requires API comparison and caller review evidence"
 )
 _RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND = (
-    "Caller scan changed or is missing; reverify and review current callers"
+    "Caller scan changed or is missing; set major_upgrade.scan_id={} and review "
+    "the current callers: {}"
 )
+_NO_REFERENCES = "none"
 _RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW = "Caller breakages or uncertain API compatibility require review, not an automatic major update"
 _RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS = "Review actual caller source files, including dependency callers for transitive packages"
 _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER = (
-    "Review every source reference identified by the caller scan"
+    "Review every source reference identified by the caller scan; add reviewed_files "
+    "for: {}"
 )
 _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER = (
     "Transitive npm major updates require installed dependency caller source review"
@@ -146,14 +150,23 @@ _RAISE_MAJOR_UPGRADES_REQUIRE_CONFIRMED_API_CALLER_COMPATIBILITY_NOT = (
     "Major upgrades require confirmed API/caller compatibility, not a build-only trial"
 )
 _RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256 = (
-    "Caller evidence must name a source path, SHA256, and assessment"
+    "Caller evidence must be an object with a source path and assessment"
 )
 _RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE = (
-    "Reviewed caller must be an existing source file inside the checkout"
+    "Reviewed caller {} must be an existing file inside the checkout"
 )
 _RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS = (
-    "Reviewed caller source changed or its SHA256 is missing"
+    "Reviewed caller {} changed after review; read it again. Omit sha256; the "
+    "server hashes each path"
 )
+_MAJOR_MIGRATION_SOURCES_LABEL = "Major-version API/migration references"
+_MAJOR_EVIDENCE_TEXT_FIELDS = (
+    "api_comparison",
+    "caller_assessment",
+    "dependency_assessment",
+)
+_CALLER_ASSESSMENT_LABEL = "Caller API assessment"
+_PATH_SEPARATOR = ", "
 _RAISE_LICENSE_MUST_BE_TRUE_OR_EXPLICITLY_NULL_WHEN = (
     "License {} must be true or explicitly null when unverified"
 )
@@ -605,68 +618,112 @@ def review_major_upgrade(root: Path, plan: dict, review: dict) -> dict | None:
             )
     if not plan.get("major_upgrade"):
         return None
+    problems = []
+
+    def check(validate: Callable[[], object]) -> None:
+        """Record one independent evidence gap instead of stopping at it."""
+        try:
+            validate()
+        except ValueError as exc:
+            problems.append(str(exc))
+
     if review.get("source_fixes") != []:
-        raise ValueError(_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST)
+        problems.append(_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST)
     evidence = review.get("major_upgrade")
     if not isinstance(evidence, dict):
-        raise ValueError(_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW)
+        problems.append(_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW)
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
     scan = scan_package_callers(root, plan)
     if evidence.get("scan_id") != scan["scan_id"] or scan != plan.get("caller_scan"):
-        raise ValueError(_RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND)
+        # Adopt the current scan so the host can review it without re-verifying.
+        plan["caller_scan"] = scan
+        problems.append(
+            _RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND.format(
+                scan["scan_id"],
+                _PATH_SEPARATOR.join(item["path"] for item in scan["references"])
+                or _NO_REFERENCES,
+            )
+        )
     if (
         evidence.get("compatible_without_code_changes") is not True
         or evidence.get("caller_breakages_found") is not False
     ):
-        raise ValueError(
+        problems.append(
             _RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW
         )
-    _sources(
-        evidence.get("migration_sources"), "Major-version API/migration references"
+    check(
+        lambda: _sources(
+            evidence.get("migration_sources"),
+            _MAJOR_MIGRATION_SOURCES_LABEL,
+        )
     )
-    for key in ("api_comparison", "caller_assessment", "dependency_assessment"):
-        _text(evidence.get(key), key)
+    for key in _MAJOR_EVIDENCE_TEXT_FIELDS:
+        check(lambda key=key: _text(evidence.get(key), key))
     reviewed = evidence.get("reviewed_files")
     if (
         not isinstance(reviewed, list)
         or not reviewed
         or len(reviewed) > _MAX_REVIEWED_FILES
     ):
-        raise ValueError(
+        problems.append(
             _RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS
         )
+        reviewed = []
     reviewed_paths = set()
     dependency_callers = set()
     for item in reviewed:
         if not isinstance(item, dict):
-            raise ValueError(_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256)
-        relative = _text(item.get("path"), "Reviewed caller path")
-        path = resolve_inside(root, relative)
-        if (
-            path is None
-            or path.suffix.lower() not in SOURCE_SUFFIXES
-            or not path.is_file()
-        ):
-            raise ValueError(_RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE)
+            problems.append(_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256)
+            continue
+        relative = item.get("path")
+        path = (
+            resolve_inside(root, relative)
+            if isinstance(relative, str) and relative.strip()
+            else None
+        )
+        if path is None or not path.is_file():
+            problems.append(
+                _RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE.format(relative)
+            )
+            continue
+        if path.suffix.lower() not in SOURCE_SUFFIXES:
+            # A manifest or lockfile read for context is not a caller; it neither
+            # counts toward caller coverage nor fails the review.
+            continue
         contents = _read_bounded(path, MAX_SOURCE_BYTES)
-        if hashlib.sha256(contents).hexdigest() != item.get("sha256"):
-            raise ValueError(_RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS)
-        _text(item.get("assessment"), "Caller API assessment")
+        # The server hashes each reviewed path; a supplied hash only detects drift.
+        digest = hashlib.sha256(contents).hexdigest()
+        supplied = item.get("sha256") or ""
+        if supplied and supplied != digest:
+            problems.append(
+                _RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS.format(relative)
+            )
+            continue
+        item["sha256"] = digest
+        check(lambda item=item: _text(item.get("assessment"), _CALLER_ASSESSMENT_LABEL))
         canonical = path.relative_to(root.resolve()).as_posix()
         reviewed_paths.add(canonical)
         if "node_modules" in path.parts and _package_reference(plan["package"]).search(
             contents.decode("utf-8")
         ):
             dependency_callers.add(canonical)
-    if not {item["path"] for item in scan["references"]}.issubset(reviewed_paths):
-        raise ValueError(_RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER)
+    unreviewed = sorted({item["path"] for item in scan["references"]} - reviewed_paths)
+    if unreviewed:
+        problems.append(
+            _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER.format(
+                _PATH_SEPARATOR.join(unreviewed)
+            )
+        )
     if (
         plan.get("ecosystem") == "npm"
         and plan.get("strategy") == "override"
         and not dependency_callers
     ):
-        raise ValueError(
+        problems.append(
             _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER
         )
+    if problems:
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
     return {"scan": scan, "evidence": evidence}
 
 

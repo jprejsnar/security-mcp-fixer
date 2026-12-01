@@ -1876,6 +1876,21 @@ def list_security_findings(
     return _run(_TOOL_LIST_SECURITY_FINDINGS, project_id, repo_root=repo_root)
 
 
+_WORKFLOW_SOURCE = "source"
+_DECISION_SOURCE_REVIEW_REQUIRED = "SOURCE_REVIEW_REQUIRED"
+# After an accepted review the host already holds the steps and cited source.
+_REVIEWED_WORKFLOW_KEYS = ("status", "location", "languages", "documentation")
+
+
+def _compact_reviewed_workflow(result: dict[str, Any]) -> None:
+    """Drop instructions and source the host received with its first call."""
+    workflow = result.get("source_workflow")
+    if isinstance(workflow, dict):
+        result["source_workflow"] = {
+            key: workflow[key] for key in _REVIEWED_WORKFLOW_KEYS if key in workflow
+        }
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Verify security finding", read_only_hint=True, open_world_hint=True
@@ -1894,7 +1909,11 @@ async def verify_security_finding(
         repo_root=repo_root,
         source_review=source_review.model_dump() if source_review is not None else None,
     )
-    if source_review is not None or result.get("decision") != "SOURCE_REVIEW_REQUIRED":
+    if source_review is not None:
+        if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
+            _compact_reviewed_workflow(result)
+        return result
+    if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
         return result
     if not (result.get("source_workflow") or {}).get("source"):
         result["ai_source_review"] = {"status": "FAILED", "reason": result["reason"]}
@@ -1923,6 +1942,8 @@ async def verify_security_finding(
             "cited_source": cited_lines(cited, cited["content"]),
             "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
         }
+        # cited_source carries the same validated lines; send them once.
+        (result.get("source_workflow") or {}).pop(_WORKFLOW_SOURCE, None)
         return result
     except (OSError, ValueError) as exc:
         reason = (
@@ -2469,7 +2490,6 @@ async def _open_fix_selection(
 _HOST_REVIEW_CATEGORIES = frozenset(
     {"sast", "secret_detection", "dast", "coverage_fuzzing", "api_fuzzing"}
 )
-_DECISION_SOURCE_REVIEW_REQUIRED = "SOURCE_REVIEW_REQUIRED"
 _STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
 _FINDING_REVIEW_MESSAGE = (
     "Call verify_security_finding for each id, all in this turn; do not end the "
