@@ -15,13 +15,13 @@ Sites: https://www.python.org/ and https://docs.python.org/
 
 ## MCP servers
 
-Site: https://github.com/helopilot18/cursor-mcp-servers/blob/main/MCP_SERVER_GUIDE.md
+Site: https://py.sdk.modelcontextprotocol.io/
 
 - An MCP server exposes tools, and may expose resources and prompts. This repository's product is its Python tools.
 - A tool needs a stable name, a description of what it returns, validated inputs, and a structured error. Do not catch an error and return success.
-- The client launches the server with an absolute command. stdio traffic stays on stdout. Diagnostics stay on stderr.
-- Do not call a deprecated or scheduled-for-removal MCP API. Use the current Python SDK surface, including `MCPServer` rather than the removed `FastMCP` import.
-- The linked guide demonstrates a TypeScript LiteMCP sample. Use it for those protocol rules only. Do not port this server to Node, add a second transport, or replace the Python SDK because that sample uses LiteMCP.
+- The client launches the server with an absolute command. stdio traffic stays on stdout. Diagnostics stay on stderr. `mcp.run()` serves stdio when no transport is given. Do not add Streamable HTTP, and do not build on the superseded SSE transport.
+- Do not call a deprecated or scheduled-for-removal MCP API. Use `MCPServer` from `mcp.server`. Importing `FastMCP` raises `ModuleNotFoundError`.
+- A TypeScript or LiteMCP sample is not this server. Do not port it to Node or replace the Python SDK.
 
 ## GitLab
 
