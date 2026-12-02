@@ -987,7 +987,10 @@ What each job still does:
   whose message tells the host to verify every listed id in the same turn.
   The download index also returns `package_finding_ids`; calling
   `select_package_version` for one of these IDs first verifies that dependency
-  on the server if necessary, without repeating a concurrent assessment.
+  on the server if necessary, without repeating a concurrent assessment. The
+  host can send the initial calls in parallel; the server bounds verification
+  concurrency. Completed package selection returns only its final progress
+  line while retaining live notifications; failures retain the transcript.
   `verify_security_finding` may
   overlap for up to eight findings. Each one uses local manifests, lockfiles,
   Gradle or Maven trees, then OSV, GitHub, and NVD, plus named CVE and CWE

@@ -194,7 +194,9 @@ A request to run gitlab-security on this repo uses seven sequential jobs:
 2. Download: call list_security_findings only after create_security_branch
    returns BRANCH_CREATED.
 3. Package updates: call select_package_version for each package_finding_ids
-   entry; it assesses unverified dependency findings on the server, then
+   entry; send the initial calls in parallel when the host supports it. The
+   server bounds verification concurrency and assesses unverified dependency
+   findings, then
    select_security_fixes shows only frontend/backend package updates. Execute
    only human selections and validate before complete_security_run.
 4. False positives: finish source/finding verification, then offer separate
@@ -478,6 +480,12 @@ _STATUS_ERROR = "ERROR"
 _STATUS_OK = "OK"
 _STATUS_REMEDIATION_RUNNING = "REMEDIATION_RUNNING"
 _STATUS_BRANCH_CREATED = "BRANCH_CREATED"
+_STATUS_RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
+_STATUS_VERSION_SELECTED = "VERSION_SELECTED"
+_STATUS_NO_SAFE_FIX = "NO_SAFE_FIX"
+_PACKAGE_SELECTION_COMPLETED_STATUSES = frozenset(
+    {_STATUS_VERSION_SELECTED, _STATUS_NO_SAFE_FIX}
+)
 _PROGRESS_FINISHED = "FINISHED"
 _TERMINAL_STATUS_SUFFIXES = ("_FAILED", "_INCOMPLETE")
 _WINDOWS_OS_NAME = "nt"
@@ -1411,12 +1419,29 @@ async def _progress_middleware(
             if console is not None:
                 await asyncio.to_thread(console.close)
     if transcript:
-        if (
-            name == _TOOL_VERIFY_SECURITY_FINDING
-            and tool_outcome == _PROGRESS_FINISHED
+        completed_package_selection = (
+            name == _TOOL_SELECT_PACKAGE_VERSION
             and isinstance(payload, dict)
-            and payload.get("decision")
-        ):
+            and (
+                payload.get("decision")
+                or (
+                    isinstance(status, str)
+                    and status in _PACKAGE_SELECTION_COMPLETED_STATUSES
+                )
+                or (
+                    status == _STATUS_RELEASE_REVIEW_REQUIRED
+                    and isinstance(payload.get("catalog"), dict)
+                )
+            )
+        )
+        if (
+            (
+                name == _TOOL_VERIFY_SECURITY_FINDING
+                and isinstance(payload, dict)
+                and payload.get("decision")
+            )
+            or completed_package_selection
+        ) and tool_outcome == _PROGRESS_FINISHED:
             output = [transcript[-1]]
         else:
             output = list(transcript)

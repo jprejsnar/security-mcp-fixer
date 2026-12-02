@@ -22,6 +22,8 @@ from gitlab_security_mcp.commands import (
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.git_ops import branch_name_for
 
+_PROGRESS_MANUAL_REVIEW = "MANUAL_REVIEW"
+
 
 def test_corporate_dns_failure_blocks_prechecks_without_work(tmp_path, corporate_dns):
     """Fail before Git or file changes, then allow retry after VPN connects."""
@@ -1640,6 +1642,80 @@ def test_progress_mcp_text_is_bounded_and_keeps_report_last():
     assert result.structured_content["progress_output"] == [
         f"Progress {index}" for index in range(70 - server._TRANSCRIPT_LINES, 70)
     ]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "compact"),
+    [
+        ("assessment", True),
+        ("catalog", True),
+        ("selected", True),
+        ("blocked", True),
+        ("review_error", False),
+        ("error", False),
+    ],
+)
+def test_package_selection_compacts_completed_verification_only(scenario, compact):
+    """Keep live updates, but retain the full transcript when release review fails."""
+    # Arrange
+    import asyncio
+    from types import SimpleNamespace
+
+    from mcp.types import CallToolResult, TextContent
+
+    from gitlab_security_mcp import server
+    from gitlab_security_mcp.commands import progress_sink
+
+    outcomes = {
+        "assessment": {
+            "status": _PROGRESS_MANUAL_REVIEW,
+            "decision": _PROGRESS_MANUAL_REVIEW,
+        },
+        "catalog": {
+            "status": server._STATUS_RELEASE_REVIEW_REQUIRED,
+            "catalog": {"versions": []},
+        },
+        "selected": {"status": server._STATUS_VERSION_SELECTED},
+        "blocked": {"status": server._STATUS_NO_SAFE_FIX},
+        "review_error": {
+            "status": server._STATUS_RELEASE_REVIEW_REQUIRED,
+            "reason": "Catalog unavailable",
+        },
+        "error": {"status": server._STATUS_ERROR},
+    }
+    messages = ["Verifying dependency", "Reading releases", "Finished"]
+    delivered = []
+
+    async def report(progress, total, message):
+        """Capture every live progress notification."""
+        delivered.append(message)
+
+    async def call_next(context):
+        """Produce an SDK result after the implicit verification updates."""
+        for message in messages:
+            progress_sink.get()(message)
+        return CallToolResult(
+            content=[TextContent(text="Result")],
+            structuredContent=outcomes[scenario],
+        )
+
+    context = SimpleNamespace(
+        method="tools/call",
+        params={"name": server._TOOL_SELECT_PACKAGE_VERSION},
+        session=SimpleNamespace(report_progress=report),
+    )
+
+    # Act
+    result = asyncio.run(server._progress_middleware(context, call_next))
+
+    # Assert
+    expected = messages[-1:] if compact else messages
+    assert delivered == messages
+    assert result.structured_content["progress_output"] == expected
+    assert result.content[0].text == "## Execution Progress\n```text\n" + (
+        "\n".join(expected) + "\n```"
+    )
+    assert result.content[-1].text == "Result"
 
 
 def test_returned_progress_skips_repeats_and_clips_long_lines():
