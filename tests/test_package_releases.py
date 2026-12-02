@@ -1,11 +1,14 @@
 """Verify latest-supported targeting and paid/unknown licensing boundaries."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Event
 from unittest.mock import Mock
 
 import httpx
 import pytest
 
+from gitlab_security_mcp import server
 from gitlab_security_mcp.advisory import AdvisoryLookup
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.package_releases import (
@@ -16,6 +19,11 @@ from gitlab_security_mcp.package_releases import (
 from gitlab_security_mcp.qualification import reviewed_license_policy
 from gitlab_security_mcp.report import render
 from tests.conftest import documentation_client, manager_doc_sources
+
+_TEST_WAIT_SECONDS = 5
+_TEST_WORKER_COUNT = 2
+_MANUAL_REVIEW = "MANUAL_REVIEW"
+_RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
 
 
 def _support(**changes):
@@ -263,6 +271,127 @@ def release_engine(tmp_path, monkeypatch, request):
     )
     yield engine
     engine.close()
+
+
+def test_release_selection_verifies_unassessed_dependency_on_server(
+    release_engine, monkeypatch
+):
+    """Release review can begin before the selection form runs verification."""
+    # Arrange
+    engine = release_engine
+    engine.state.decisions.pop("one")
+    engine.state.findings[0].pop("remediationDecision")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    engine.advisory.lookup.reset_mock()
+
+    # Act
+    result = server.select_package_version("one")
+
+    # Assert
+    assert result["status"] == _RELEASE_REVIEW_REQUIRED
+    assert engine.state.decisions["one"]["decision"] == server._DECISION_CHANGE_REQUIRED
+    engine.advisory.lookup.assert_called_once()
+
+
+def test_release_selection_shares_an_inflight_server_assessment(
+    release_engine, monkeypatch
+):
+    """A concurrent background verification must not reassess the same finding."""
+    # Arrange
+    engine = release_engine
+    engine.state.decisions.pop("one")
+    engine.state.findings[0].pop("remediationDecision")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    started = Event()
+    release = Event()
+    second_attempt = Event()
+    original_decide = engine._decide
+    original_verify = engine.verify_security_finding
+    calls = []
+
+    def decide(*args, **kwargs):
+        """Hold the first assessment until the other call reaches verification."""
+        started.set()
+        assert release.wait(_TEST_WAIT_SECONDS)
+        return original_decide(*args, **kwargs)
+
+    def verify(*args, **kwargs):
+        """Signal when both calls have requested the same assessment."""
+        calls.append(args[0])
+        if len(calls) == _TEST_WORKER_COUNT:
+            second_attempt.set()
+        return original_verify(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_decide", decide)
+    monkeypatch.setattr(engine, "verify_security_finding", verify)
+    engine.advisory.lookup.reset_mock()
+
+    # Act
+    with ThreadPoolExecutor(max_workers=_TEST_WORKER_COUNT) as pool:
+        first = pool.submit(server._verify_on_server, engine, "one")
+        try:
+            assert started.wait(_TEST_WAIT_SECONDS)
+            second = pool.submit(server.select_package_version, "one")
+            assert second_attempt.wait(_TEST_WAIT_SECONDS)
+        finally:
+            release.set()
+        first.result()
+        result = second.result()
+
+    # Assert
+    assert result["status"] == _RELEASE_REVIEW_REQUIRED
+    engine.advisory.lookup.assert_called_once()
+
+
+def test_release_selection_reports_nonfixable_assessment_without_catalog(
+    release_engine, monkeypatch
+):
+    """A manual-review outcome is returned rather than treated as a package fix."""
+    # Arrange
+    engine = release_engine
+    engine.state.decisions.pop("one")
+    engine.state.findings[0].pop("remediationDecision")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setattr(
+        engine,
+        "_decide",
+        lambda *args: (_MANUAL_REVIEW, "Unresolved evidence", [], None, None),
+    )
+    catalog = Mock()
+    monkeypatch.setattr(engine, "_release_catalog", catalog)
+
+    # Act
+    result = server.select_package_version("one")
+
+    # Assert
+    assert result["status"] == _MANUAL_REVIEW
+    assert result["reason"] == "Unresolved evidence"
+    assert result["next_tool"] == server._TOOL_SELECT_SECURITY_FIXES
+    catalog.assert_not_called()
+
+
+def test_release_selection_reports_unexpected_verification_failure(
+    release_engine, monkeypatch, caplog
+):
+    """A failed assessment never proceeds to release selection."""
+    # Arrange
+    engine = release_engine
+    engine.state.decisions.pop("one")
+    engine.state.findings[0].pop("remediationDecision")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    engine.advisory.lookup.side_effect = RuntimeError("Synthetic advisory failure")
+    catalog = Mock()
+    monkeypatch.setattr(engine, "_release_catalog", catalog)
+
+    # Act
+    result = server.select_package_version("one")
+
+    # Assert
+    assert result["status"] == server._STATUS_ERROR
+    assert "Synthetic advisory failure" in result["error"]
+    assert "Synthetic advisory failure" in caplog.text
+    assert "one" not in engine.state.decisions
+    catalog.assert_not_called()
 
 
 @pytest.mark.parametrize("release_engine", ["npm", "NuGet", "Maven"], indirect=True)

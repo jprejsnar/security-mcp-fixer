@@ -193,7 +193,8 @@ A request to run gitlab-security on this repo uses seven sequential jobs:
 1. Pre-checks: run_prechecks, pull_main_twice, create_security_branch.
 2. Download: call list_security_findings only after create_security_branch
    returns BRANCH_CREATED.
-3. Package updates: assess package findings, select_package_version, then
+3. Package updates: call select_package_version for each package_finding_ids
+   entry; it assesses unverified dependency findings on the server, then
    select_security_fixes shows only frontend/backend package updates. Execute
    only human selections and validate before complete_security_run.
 4. False positives: finish source/finding verification, then offer separate
@@ -236,7 +237,9 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    Then call select_security_fixes with package_reviews keyed by finding ID: one
    qualification review (schema below) for every proposed package update. It
    opens the unchecked selection form only when every review is present. Do not
-   call qualify_package_update before the human selects; it is refused until then.
+   just read manager_documentation: include every returned URL in
+   documentation.sources and explain the update strategy in documentation.summary.
+   Do not call qualify_package_update before the human selects; it is refused until then.
    After the human selects, the Windows form qualifies, applies, and validates
    the selected updates itself. Otherwise call qualify_package_update once for
    each human-selected finding, then select_security_fixes again with repo_root
@@ -304,6 +307,28 @@ If a batch fails, isolate
 and revert offending updates while retaining passing updates. Missing tools are not success;
 an already-failing baseline requires explicit investigation, not a green claim.
 Do not modify source, unit tests or check scripts to make a package update pass.
+When the host AI edits pnpm-workspace.yaml, pnpm-lock.yaml or package.json:
+  Keep the existing layout, indentation, line endings, comments and unrelated
+  content; do not reflow the file. Keep the blank line between overrides and
+  allowBuilds when both sections are present. package.json must remain strict
+  JSON: no comments or trailing commas. YAML must remain valid for pnpm.
+  For a new transitive override needed by one consumer, use its actual
+  parent>package selector. Use an unscoped override only after verifying every
+  resolved consumer is already on the target major and the target satisfies
+  each consumer's declared range. Do not guess parents, versions or ranges;
+  when the necessary evidence is unavailable, leave the change unresolved.
+  Preserve supported compatibility checks even for scoped overrides. State the
+  installed version or versions, target, and each affected consumer's declared
+  range in the change summary.
+  For a workspace override change, regenerate pnpm-lock.yaml with the project's
+  supported pnpm, not by hand. Both files must be part of the same change and,
+  if a commit is separately authorized, the same commit. If the lockfile cannot
+  be updated, report the blocker rather than claiming it changed. Describe each
+  file only in a diff or review thread that actually includes that file.
+  Validate changed JSON and YAML and use the project's supported pnpm frozen
+  lockfile check. Report unavailable or failed checks; never claim they passed.
+  Do not duplicate server-owned work: review its resulting changes and report
+  any violation rather than claiming these host instructions enforce them.
 For a non-major update, unknown transitive caller behavior is not a proven
 incompatibility. After reading current package/manager docs and license terms,
 use review.validation_mode="build_only", compatible=null,
@@ -1670,13 +1695,19 @@ def _offer_recovery_window() -> None:
 _FINDING_INDEX_NOTE = (
     "Read-only index of findings that need host source review. Descriptions, "
     "solutions, and scanner bodies stay on the server. Dependency, container, "
-    "and other scanner findings are only counted in server_verified: "
-    "select_security_fixes verifies them on the server and names any id it "
-    "could not decide. Call verify_security_finding with one listed id to load "
-    "that record."
+    "and other scanner findings are counted in server_verified. Dependency ids "
+    "are also in package_finding_ids for select_package_version, which verifies "
+    "each unassessed dependency on the server. select_security_fixes verifies "
+    "remaining findings on the server and names any id it "
+    "could not decide. Call verify_security_finding for a host-review id when "
+    "requested to load that record."
 )
 _FINDING_INDEX_LOCATION_KEYS = ("file", "startLine", "endLine", "image")
 _UNKNOWN_FINDING_CATEGORY = "unknown"
+_CATEGORY_DEPENDENCY_SCANNING = "dependency_scanning"
+_TOOL_SELECT_PACKAGE_VERSION = "select_package_version"
+_TOOL_SELECT_SECURITY_FIXES = "select_security_fixes"
+_DECISION_CHANGE_REQUIRED = "CHANGE_REQUIRED"
 
 
 def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
@@ -1687,6 +1718,7 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
     """
     rows = []
     server_verified: dict[str, int] = {}
+    package_finding_ids = []
     for finding in result.get("findings") or []:
         if not isinstance(finding, dict):
             continue
@@ -1694,6 +1726,8 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
         if category not in _HOST_REVIEW_CATEGORIES:
             key = str(category or _UNKNOWN_FINDING_CATEGORY)
             server_verified[key] = server_verified.get(key, 0) + 1
+            if category == _CATEGORY_DEPENDENCY_SCANNING:
+                package_finding_ids.append(finding.get("id"))
             continue
         location = finding.get("location") or {}
         rows.append(
@@ -1716,6 +1750,7 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
         **result,
         "findings": rows,
         "server_verified": server_verified,
+        "package_finding_ids": package_finding_ids,
         "note": _FINDING_INDEX_NOTE,
     }
 
@@ -1747,6 +1782,27 @@ def _run(
         )
         if blocked:
             return blocked
+        if tool_name == _TOOL_SELECT_PACKAGE_VERSION:
+            finding_id = args[0]
+            with selected._lock:
+                finding = selected._finding(finding_id)
+                needs_verification = (
+                    finding is not None
+                    and finding.get("category") == _CATEGORY_DEPENDENCY_SCANNING
+                    and finding_id not in selected.state.decisions
+                )
+            if needs_verification:
+                assessment = selected.verify_security_finding(
+                    finding_id, _only_if_unassessed=True
+                )
+                if assessment.get("status") == _STATUS_ERROR:
+                    return assessment
+                if assessment.get("decision") != _DECISION_CHANGE_REQUIRED:
+                    return {
+                        **assessment,
+                        "status": assessment["decision"],
+                        "next_tool": _TOOL_SELECT_SECURITY_FIXES,
+                    }
         if (
             tool_name == _TOOL_RUN_PRECHECKS
             and selected.state.workflow
@@ -1834,7 +1890,7 @@ def _run(
 def select_package_version(
     finding_id: str, review: dict[str, Any] | None = None, repo_root: str | None = None
 ) -> dict[str, Any]:
-    """Read releases; submit workflow-schema review to select the latest eligible target before approval."""
+    """Verify an unassessed dependency, then read releases or select a reviewed target before approval."""
     return _run("select_package_version", finding_id, review, repo_root=repo_root)
 
 
@@ -2526,7 +2582,7 @@ _SERVER_VERIFICATION = "server-side verification of finding {}"
 def _verify_on_server(selected: Engine, finding_id: str) -> None:
     """Assess one finding on a worker. A failure leaves it for the host to verify."""
     try:
-        selected.verify_security_finding(finding_id)
+        selected.verify_security_finding(finding_id, _only_if_unassessed=True)
     except Exception as exc:
         log_unexpected(exc, _SERVER_VERIFICATION.format(finding_id))
 

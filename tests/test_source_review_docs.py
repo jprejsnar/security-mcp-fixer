@@ -20,6 +20,18 @@ from gitlab_security_mcp.source_findings import (
 )
 from tests.conftest import documentation_client
 
+_PACKAGE_EDIT_INSTRUCTION_FRAGMENTS = (
+    "parent>package selector",
+    "every resolved consumer is already on the target major",
+    "each consumer's declared range",
+    "blank line between overrides and allowBuilds",
+    "package.json must remain strict JSON",
+    "regenerate pnpm-lock.yaml with the project's supported pnpm",
+    "the same commit",
+    "diff or review thread that actually includes that file",
+    "supported pnpm frozen lockfile check",
+)
+
 
 def _engine(tmp_path, name, content, identifiers=None):
     """List one SAST finding against a cited fixture file."""
@@ -58,6 +70,35 @@ def _engine(tmp_path, name, content, identifiers=None):
         ],
     }
     return engine, review
+
+
+def test_mcp_initialization_delivers_package_edit_safeguards():
+    """Deliver the formatting, scope and lockfile rules to an actual MCP host."""
+
+    async def initialize():
+        """Read the instructions returned by the real MCP initialization."""
+        async with create_client_server_memory_streams() as (client, remote):
+            async with anyio.create_task_group() as tasks:
+                lowlevel = server.mcp._lowlevel_server
+                tasks.start_soon(
+                    partial(
+                        lowlevel.run, *remote, lowlevel.create_initialization_options()
+                    )
+                )
+                async with ClientSession(*client) as session:
+                    result = await session.initialize()
+                tasks.cancel_scope.cancel()
+                return result.instructions
+
+    # Arrange
+    expected = _PACKAGE_EDIT_INSTRUCTION_FRAGMENTS
+
+    # Act
+    instructions = " ".join((anyio.run(initialize) or "").split())
+
+    # Assert
+    for requirement in expected:
+        assert requirement in instructions
 
 
 def test_source_review_tool_advertises_decisions_and_required_file_assessments():

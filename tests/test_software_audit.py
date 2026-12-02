@@ -37,6 +37,9 @@ _NOT_APPLICABLE = {
     phase: "The fixture checkout has no file for this phase."
     for phase in sorted(REVIEW_PHASES)
 }
+_STRICT_JSON_FIX_RULE = (
+    "Do not add comments to strict JSON or hand-edit generated lockfiles"
+)
 
 
 def _receipt(
@@ -609,6 +612,7 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "## Usage notes" in text and "Paste this prompt" not in text
     assert "show the human one unchecked box per false positive" in rules
     assert "what defect the change corrects and why" in rules
+    assert _STRICT_JSON_FIX_RULE in rules
     assert "Do not call `submit_false_positive_approvals` from this audit job" in rules
     assert "the check is a command that exercises the changed line" in rules
     assert "complete_security_run(code_results=" in rules

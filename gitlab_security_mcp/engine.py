@@ -1238,7 +1238,11 @@ class Engine:
 
     @_serialized
     def verify_security_finding(
-        self, finding_id: str, *, source_review: dict | None = None
+        self,
+        finding_id: str,
+        *,
+        source_review: dict | None = None,
+        _only_if_unassessed: bool = False,
     ) -> dict:
         """Assess source findings locally, or compare dependencies with advisories."""
         with self._lock:
@@ -1250,6 +1254,11 @@ class Engine:
             current = self._finding(finding_id)
             if current is None:
                 return {"status": "ERROR", "reason": "Finding not found"}
+            if _only_if_unassessed and finding_id in self.state.decisions:
+                return {
+                    "finding_id": finding_id,
+                    **deepcopy(self.state.decisions[finding_id]),
+                }
             if any(
                 change["finding_id"] == finding_id for change in self._package_changes()
             ):

@@ -891,11 +891,12 @@ flowchart TD
 
   subgraph job2["2 Download GitLab findings"]
     list["list_security_findings: tracked main pages, 8 MiB cap, bounded read retries"]
-    list --> index["Host gets index rows for SAST, secret, DAST, fuzzing findings; server_verified counts the rest"]
+    list --> index["Host gets source-review rows, dependency IDs and server_verified counts"]
   end
 
   subgraph job3["3 Package updates"]
-    serverVerify["Server verifies every non-source finding on up to 8 workers, no host call each"]
+    releases["Select package versions: verify each unassessed dependency and review its release catalog"]
+    releases --> serverVerify["Selection verifies remaining non-source findings on up to 8 workers"]
     serverVerify --> reviews["Host supplies package_reviews; PACKAGE_REVIEW_REQUIRED lists every gap, passing reviews kept"]
     reviews --> pkgForm["Unchecked package checkboxes"]
     pkgForm -->|"Checked updates"| apply["Read publisher docs, qualify, apply, refresh lockfile"]
@@ -971,8 +972,9 @@ What each job still does:
   writes are not retried. A successful list advances to job 3. The tool
   result is an index of id, title, severity, category, package, and location
   for findings that need host source review (SAST, secret detection, DAST, and
-  fuzzing). Other findings appear only as per-category counts in
-  `server_verified`, because job 3 verifies them on the server.
+  fuzzing). Other findings appear as per-category counts in
+  `server_verified`; dependency IDs also appear in `package_finding_ids` for
+  release selection. Job 3 verifies them on the server.
   Descriptions, solutions, and scanner bodies stay on the server.
   `verify_security_finding` loads one full record. `ERROR` or a status ending
   in `_FAILED` blocks the run the same way as job 1. Verification starts in
@@ -983,6 +985,9 @@ What each job still does:
   eight workers. It does not send one host call per finding. A finding whose
   server verification fails is logged and returned in `FINDING_REVIEW_REQUIRED`,
   whose message tells the host to verify every listed id in the same turn.
+  The download index also returns `package_finding_ids`; calling
+  `select_package_version` for one of these IDs first verifies that dependency
+  on the server if necessary, without repeating a concurrent assessment.
   `verify_security_finding` may
   overlap for up to eight findings. Each one uses local manifests, lockfiles,
   Gradle or Maven trees, then OSV, GitHub, and NVD, plus named CVE and CWE
@@ -994,7 +999,9 @@ What each job still does:
   `NO_SAFE_FIX`, and `REPRODUCTION_REQUIRED` stay recorded for the later job
   that handles them. `select_package_version` chooses the latest supported
   stable release. The host reviews that exact version's docs, API compatibility,
-  and license. `select_security_fixes` shows unchecked package boxes.
+  and license, includes every returned manager-documentation URL in
+  `documentation.sources`, and explains the strategy in `documentation.summary`.
+  `select_security_fixes` shows unchecked package boxes.
   `PACKAGE_SELECTION_REQUIRED` means the boxes are not done.
   `PACKAGE_FIXES_REQUIRED` means a checked update is not applied or recorded as
   blocked. Checked updates are qualified and applied, then production builds
@@ -1478,10 +1485,10 @@ checkout is active.
 | `run_prechecks(repo_root=None)` | Require clean `main` or today's exact `security-fixes-YYYY-MM-DD` branch; reject Git operations in progress. Prior log errors are reported and do not block a fresh run or preserve the previous snapshot as permission. |
 | `pull_main_twice(repo_root=None)` | Perform two fast-forward-only pulls on `main`. Dependency preparation is deferred until an approved update/build needs it. |
 | `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, and safely clean generated untracked outputs. pnpm preparation is deferred until approved work needs it. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
-| `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location for host source-review findings, plus `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
+| `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result contains source-review index rows, `package_finding_ids` for release selection, and `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
-| `select_package_version(finding_id, review=None, repo_root=None)` | Read the public npm/NuGet/Maven stable-release catalog, then submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
+| `select_package_version(finding_id, review=None, repo_root=None)` | Verify an unassessed dependency finding, then read the public npm/NuGet/Maven stable-release catalog and submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
 | `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection and exact-target API/license review. Enforce corporate approval evidence now; if no lint baseline exists, record an empty one and defer product commands until final validation. |
 | `apply_minimal_fix(finding_id, repo_root=None)` | For human-selected issues only, read the required publisher pages, then apply the supported plan. Package edits also require fresh qualification and validation of prior package edits. `DOCS_REQUIRED` writes nothing. |
 | `generate_aaa_test(finding_id, repo_root=None)` | For human-selected issues only, generate supported base-image tests when a suitable oracle and framework exist; not generic package API tests. |
@@ -2535,6 +2542,18 @@ Node, .NET, Java, NGINX, and Docker
 are needed only for the validation paths that apply to that checkout. Platform
 support does not mean every toolchain or Python runtime has been certified.
 
+The MCP instructions tell the host AI to preserve JSON and YAML layout, keep
+the blank line before `allowBuilds:`, scope a single-consumer pnpm override,
+and use an unscoped override only with evidence that every resolved consumer
+already uses the target major and accepts the target range. The host must
+regenerate the pnpm lockfile for workspace override changes, validate formats
+and frozen-lockfile compatibility, and report installed versions, target,
+consumer ranges and any blockers. Both workspace and lockfile changes belong
+together if a commit is later authorized; descriptions must match the files
+actually shown in a diff or review thread. These are instructions for host-led
+edits, not automatic enforcement: the server's own override writer can still
+produce unscoped pins, so its output requires independent review.
+
 ### Package Update Qualification
 
 Before human fix selection, call `select_package_version(finding_id)` to read
@@ -2711,7 +2730,13 @@ sequenceDiagram
     MCP-->>Host: Stop before branch creation and security checks
   else Checkout prepared
   Host->>MCP: create_security_branch then list_security_findings
-  MCP-->>Host: Index rows for source-review findings and server_verified counts
+  MCP-->>Host: Source-review index, package_finding_ids and server_verified counts
+  loop Each dependency ID
+  Host->>MCP: select_package_version to assess the finding and read the catalog
+  MCP-->>Host: Release catalog and manager documentation, or assessment blocker
+  Host->>Docs: Review eligible release support and runtime compatibility
+  Host->>MCP: select_package_version with release review
+  end
   Host->>MCP: select_security_fixes(package_reviews)
   loop Server-side verification of each unassessed non-source finding, at most 8 workers
   MCP->>Repo: Inspect installed package and local evidence

@@ -4312,3 +4312,4 @@ def test_finding_index_lists_only_host_review_findings_and_counts_the_rest():
         "dependency_scanning": 2,
         "container_scanning": 1,
     }
+    assert result["package_finding_ids"] == ["dep-1", "dep-2"]

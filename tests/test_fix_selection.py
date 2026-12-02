@@ -244,7 +244,7 @@ def test_server_verifies_package_findings_instead_of_one_host_call_each(
     ] + [{"id": "code", "category": "sast"}]
     verified = []
 
-    def verify(finding_id):
+    def verify(finding_id, *, _only_if_unassessed=False):
         """Record a deterministic decision, except for one unexpected failure."""
         verified.append(finding_id)
         if finding_id == "image-2":
