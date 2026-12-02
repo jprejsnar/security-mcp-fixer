@@ -13,7 +13,8 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
+from time import time as wall_clock
 from urllib.parse import unquote
 
 import httpx
@@ -24,6 +25,9 @@ from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.util import (
     ADVISORY_READ_FAILURES,
     PROGRESS_PUBLISH_FAILURES,
+    atomic_write_text,
+    cross_process_lock,
+    json_object,
     log_unexpected,
     read_bounded_response,
     redact,
@@ -71,12 +75,25 @@ CVE_RECORD = "https://cveawg.mitre.org/api/cve/{ident}"
 MAX_CACHE_ENTRIES = 256
 _MAX_ADVISORY_BYTES = 2_000_000
 _NVD_LOCK = threading.Lock()
-_nvd_last_request: float | None = None
+# Process-local copy of the machine-wide schedule, in wall-clock seconds. It is
+# used alone only when the shared schedule file cannot be read or written.
+_nvd_next_at = 0.0
 _nvd_retry_until = 0.0
 _NVD_ATTEMPTS = 3
 _MAX_NVD_RETRY_WAIT = 60.0
 _NVD_INTERVAL_WITH_KEY_SECONDS = 0.61
 _NVD_INTERVAL_WITHOUT_KEY_SECONDS = 6.1
+# NVD limits requests per client address or API key, not per process, so every
+# editor window's server shares one schedule.
+_NVD_SCHEDULE_FILE = "nvd-schedule.json"
+_NVD_SCHEDULE_LOCK_FILE = "nvd-schedule.lock"
+_NVD_NEXT_AT = "next_at"
+_NVD_RETRY_UNTIL = "retry_until"
+# A stored time this far ahead came from a changed clock, not a real queue.
+_MAX_NVD_SCHEDULE_AHEAD_SECONDS = 3600.0
+_OPERATION_SHARED_NVD_SCHEDULE = (
+    "sharing NVD request pacing with other server processes; pacing this process only"
+)
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 _HTTP_TIMEOUT_SECONDS = 30.0
 _HTTP_NOT_FOUND = 404
@@ -89,37 +106,104 @@ _LOG_NVD_TRANSIENT_REQUEST_FAILURE_RETRYING_ATTEMPT_OF = (
 )
 
 
-def _nvd_wait(has_key: bool) -> None:
-    """Space NVD requests across checkout clients, including retries, in this process."""
-    global _nvd_last_request
+def nvd_schedule_directory() -> Path:
+    """Return the per-user folder whose schedule every server process shares."""
+    return Path.home() / ".cache" / "gitlab-security-mcp"
+
+
+def _stored_time(value: object, now: float) -> float:
+    """Accept a recent scheduled time; ignore a malformed or far-future one."""
+    if not isinstance(value, int | float) or value > (
+        now + _MAX_NVD_SCHEDULE_AHEAD_SECONDS
+    ):
+        return 0.0
+    return float(value)
+
+
+def _update_nvd_schedule(
+    update: Callable[[float, float, float], tuple[float, float, float]],
+) -> float:
+    """Apply ``update(next_at, retry_until, now)`` to the machine-wide NVD schedule.
+
+    ``update`` returns the new next request time, the new cooldown end, and
+    the value to return. The OS lock is held only while the file is read and
+    replaced, never while a caller sleeps for its reserved slot.
+    """
+    global _nvd_next_at, _nvd_retry_until
     with _NVD_LOCK:
-        interval = (
-            _NVD_INTERVAL_WITH_KEY_SECONDS
-            if has_key
-            else _NVD_INTERVAL_WITHOUT_KEY_SECONDS
+        now = wall_clock()
+        try:
+            directory = nvd_schedule_directory()
+            directory.mkdir(parents=True, exist_ok=True)
+            with cross_process_lock(directory / _NVD_SCHEDULE_LOCK_FILE):
+                path = directory / _NVD_SCHEDULE_FILE
+                stored = (
+                    json_object(path.read_text(encoding="utf-8"))
+                    if path.is_file()
+                    else {}
+                )
+                next_at, retry_until, result = update(
+                    max(_stored_time(stored.get(_NVD_NEXT_AT), now), _nvd_next_at),
+                    max(
+                        _stored_time(stored.get(_NVD_RETRY_UNTIL), now),
+                        _nvd_retry_until,
+                    ),
+                    now,
+                )
+                atomic_write_text(
+                    path,
+                    json.dumps({_NVD_NEXT_AT: next_at, _NVD_RETRY_UNTIL: retry_until}),
+                )
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, _OPERATION_SHARED_NVD_SCHEDULE)
+            next_at, retry_until, result = update(_nvd_next_at, _nvd_retry_until, now)
+        _nvd_next_at, _nvd_retry_until = next_at, retry_until
+        return result
+
+
+def _extend_nvd_cooldown(delay: float) -> None:
+    """Share a server Retry-After with every process that calls NVD."""
+    _update_nvd_schedule(
+        lambda next_at, retry_until, now: (
+            next_at,
+            max(retry_until, now + delay),
+            0.0,
         )
-        earliest = max(
-            _nvd_retry_until,
-            (_nvd_last_request + interval) if _nvd_last_request is not None else 0,
+    )
+
+
+def _nvd_wait(has_key: bool) -> None:
+    """Reserve this request's NVD slot across every server process, then wait for it."""
+    interval = (
+        _NVD_INTERVAL_WITH_KEY_SECONDS if has_key else _NVD_INTERVAL_WITHOUT_KEY_SECONDS
+    )
+
+    def reserve(
+        next_at: float, retry_until: float, now: float
+    ) -> tuple[float, float, float]:
+        """Take the earliest free slot unless it is beyond the per-call wait limit."""
+        slot = max(now, next_at, retry_until)
+        if slot - now > _MAX_NVD_RETRY_WAIT:
+            return next_at, retry_until, slot - now
+        return slot + interval, retry_until, slot - now
+
+    delay = _update_nvd_schedule(reserve)
+    if delay > _MAX_NVD_RETRY_WAIT:
+        raise httpx.RequestError(
+            _RAISE_NVD_SERVER_COOLDOWN_REQUIRES_1F_S_RETRY_THIS.format(delay)
         )
-        delay = earliest - monotonic()
-        if delay > _MAX_NVD_RETRY_WAIT:
-            raise httpx.RequestError(
-                _RAISE_NVD_SERVER_COOLDOWN_REQUIRES_1F_S_RETRY_THIS.format(delay)
-            )
-        if delay > 0:
-            message = f"NVD API pacing: waiting {delay:.1f}s before the next request."
-            logger.info(message)
-            sink = progress_sink.get()
-            if sink is not None:
-                try:
-                    sink(message)
-                except PROGRESS_PUBLISH_FAILURES:
-                    logger.warning(
-                        _LOG_COULD_NOT_PUBLISH_NVD_PACING_PROGRESS, exc_info=True
-                    )
-            sleep(delay)
-        _nvd_last_request = monotonic()
+    if delay > 0:
+        message = f"NVD API pacing: waiting {delay:.1f}s before the next request."
+        logger.info(message)
+        sink = progress_sink.get()
+        if sink is not None:
+            try:
+                sink(message)
+            except PROGRESS_PUBLISH_FAILURES:
+                logger.warning(
+                    _LOG_COULD_NOT_PUBLISH_NVD_PACING_PROGRESS, exc_info=True
+                )
+        sleep(delay)
 
 
 def _nvd_retry_delay(error: httpx.HTTPError, attempt: int) -> float | None:
@@ -530,7 +614,6 @@ class AdvisoryClient:
 
     def _nvd(self, cve: str, errors: list[str], sources: list[str]) -> dict | None:
         """Recover bounded transient NVD failures or explicitly retain the final error."""
-        global _nvd_retry_until
         headers = {"apiKey": self.nvd_api_key} if self.nvd_api_key else {}
         try:
             for attempt in range(_NVD_ATTEMPTS):
@@ -542,10 +625,7 @@ class AdvisoryClient:
                 except httpx.HTTPError as exc:
                     delay = _nvd_retry_delay(exc, attempt)
                     if delay is not None:
-                        with _NVD_LOCK:
-                            _nvd_retry_until = max(
-                                _nvd_retry_until, monotonic() + delay
-                            )
+                        _extend_nvd_cooldown(delay)
                         if delay > _MAX_NVD_RETRY_WAIT:
                             raise httpx.RequestError(
                                 _RAISE_NVD_REQUESTED_A_1F_S_RETRY_AFTER_COOLDOWN.format(

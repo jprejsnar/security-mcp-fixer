@@ -288,6 +288,51 @@ def _close_server_log() -> None:
     path.unlink(missing_ok=True)
 
 
+_FILE_LOCK_BYTES = 1
+
+
+@contextmanager
+def cross_process_lock(path: Path) -> Generator[None, None, None]:
+    """Hold an exclusive OS lock on ``path`` shared by every server process.
+
+    Windows ``LK_LOCK`` retries for about 10 seconds, then raises ``OSError``;
+    POSIX ``flock`` waits. Keep the guarded section short.
+    """
+    handle = os.open(path, os.O_CREAT | os.O_RDWR)
+    try:
+        _lock_handle(handle)
+        try:
+            yield
+        finally:
+            _unlock_handle(handle)
+    finally:
+        os.close(handle)
+
+
+def _lock_handle(handle: int) -> None:
+    """Block until this process owns the lock on any supported OS."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(handle, msvcrt.LK_LOCK, _FILE_LOCK_BYTES)
+        return
+    import fcntl
+
+    fcntl.flock(handle, fcntl.LOCK_EX)
+
+
+def _unlock_handle(handle: int) -> None:
+    """Release a lock this process acquired."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, _FILE_LOCK_BYTES)
+        return
+    import fcntl
+
+    fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 CHECKOUT_FILE_ID_LENGTH = 12
 
 

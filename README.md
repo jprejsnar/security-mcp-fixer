@@ -10,8 +10,9 @@ One process can hold several application checkouts at once. Each checkout keeps
 its own run, and later calls select it with `repo_root` when more than one is
 active. There is no HTTP listener. "Local" describes execution and where edits
 are kept, not offline operation: GitLab, advisory, and publisher-page reads,
-Git pulls, and product checks can use the network. Before every edit the server
-reads the current required publisher pages. It does not commit, push, open merge
+Git pulls, and product checks can use the network. Before each supported
+server-applied edit the server reads the current required publisher pages.
+It does not commit, push, open merge
 requests, or publish code changes. GitLab findings remain read-only except for
 the optional human-approved false-positive dismissal flow described below.
 
@@ -70,17 +71,18 @@ does not promise production validation for a rejected edit. pnpm provenance
 rejections remain blocking; the server does not disable supply-chain checks or
 automatically discard and regenerate the lockfile.
 
-**In-editor progress requires both release files:** install the Python wheel.
-Reloading the MCP server on Windows, macOS, or Linux installs the progress
-extension into that VS Code or Cursor window. The wheel alone cannot force an
+**In-editor progress uses the extension bundled in the Python wheel.**
+When the server detects a supported editor CLI, startup installs the extension
+into VS Code or Cursor on Windows, macOS, or Linux. The wheel alone cannot force an
 editor status bar or persistent notification. See [the progress extension](editor-progress/README.md).
 The server also mirrors progress to `~/.cache/gitlab-security-mcp/progress/`.
 A window with open folders shows a run only when that checkout is one of those
 folders, or a directory inside one of them. A window with no open folder still
-shows the newest mirror for each checkout. Another VS Code or Cursor window can
-run a different repository at the same time.
+shows the newest mirror for each checkout. Other VS Code or Cursor/Grok
+Build windows can run different repositories at the same time; see
+[Running many editor windows at once](#running-many-editor-windows-at-once).
 
-Current changes after 1.0.61 (unreleased):
+Current implementation highlights:
 - Each MCP task logs an estimated host-token breakdown by area, including
   the server instructions, the tool catalog, tool arguments, and the result
   fields that dominate context. `billed_tokens` and `reasoning_tokens` stay
@@ -682,13 +684,13 @@ Start with [installation](#installing-the-local-mcp-server), choose your
 ## Contents
 
 - [Changes delivered on December 1, 2026](#changes-delivered-on-december-1-2026)
-- [Changes delivered on November 13, 2026](#changes-delivered-on-november-13-2026)
 - [How it works: complete flow and state transitions](#how-it-works-complete-flow-and-state-transitions)
 - [Architecture](#architecture)
 - [Workflow](#workflow)
 - [Safety boundaries](#safety-boundaries)
 - [Reducing AI context overhead](#reducing-ai-context-overhead)
 - [Requirements and qualification](#requirements-and-qualification)
+  - [Tools IT provisions and what the wheel installs](#tools-it-provisions-and-what-the-wheel-installs)
 - [Building the local MCP server](#building-the-local-mcp-server)
 - [Installing the local MCP server](#installing-the-local-mcp-server)
 - [MCP configuration](#mcp-configuration)
@@ -718,15 +720,15 @@ contain them; rebuild and reinstall to deploy them.
 | Job 3 server-side verification | Before the package form opens, the server verifies every unassessed non-source finding on up to eight workers, with no host call per finding. Only a finding it cannot decide is returned in `FINDING_REVIEW_REQUIRED`. Its log line also counts source findings still waiting for host review. |
 | Package reviews | `PACKAGE_REVIEW_REQUIRED` lists every missing piece at once, including license and `major_upgrade` caller fields. Reviews that pass are kept, so a retry sends only the listed findings. The host never sends `sha256`; the server hashes each reviewed path. A transitive npm major update must cite installed files under the checkout's `node_modules`; copies extracted outside the checkout are rejected with that instruction. |
 | pnpm workspace overrides | A new override goes at the end of the `overrides` block, before the blank line that closes it, which is the layout pnpm itself writes. `pnpm-workspace.yaml` is fingerprinted by its parsed settings, so a pnpm relayout is not a later edit; rollback still restores the original bytes. A real settings change is rejected and the message names each changed file. |
-| Run ZIP `server.log` | One MCP process can serve several checkouts. Each run's ZIP now holds only the spool lines written since that checkout claimed its owner lock, not another repository's earlier run. |
+| Run ZIP `server.log` | One MCP process can serve several checkouts. Each run's ZIP starts with the spool lines written since that checkout claimed its owner lock, excluding earlier activity but not concurrent activity from another checkout. |
 | Diagnostics | Git warnings are logged even when Git exits zero; routine `core.autocrlf` notices are INFO. Gradle deprecations are reported once as a non-blocking caveat. A successful finding verification returns only its final progress line. |
 
-This summary covers changes through 1.0.40. Earlier wheels do not contain
+The following historical summary covers changes through 1.0.40. Earlier wheels do not contain
 all of these changes; updating source files does not update an installed wheel.
 
 | Area | Current behavior |
 | --- | --- |
-| One-request completion | `select_security_fixes` obtains separate human consent before remediation edits. `complete_security_run` saves the report, automatically invokes the false-positive checkbox form once, and refreshes the report with actual outcomes. It reuses current assessments without another scan. There are sixteen tools. |
+| One-request completion | `select_security_fixes` obtains separate human consent before remediation edits. `complete_security_run` saves the report, automatically invokes the false-positive checkbox form once, and refreshes the report with actual outcomes. It reuses current assessments without another scan. That release had sixteen tools; the current tool reference lists eighteen. |
 | Source-backed AI assessments | The calling host AI reviews Java, .NET/C#, TypeScript/Node.js, Python, JavaScript, Dockerfiles and nginx configurations against the current Oracle Java, Microsoft C#/.NET, TypeScript, JavaScript, Node.js, Python, Dockerfile and nginx pages. TypeScript reviews also apply the utility-type limits (Partial, Pick, Omit, and the rest are compile-time only). A conclusion is accepted only after those pages and any cited CVE and CWE pages are read. Missing source, a scanner flag, or an advisory miss never proves a false positive. |
 | Deprecated sampling removed | Source review always uses the calling host AI and its code tools, not deprecated MCP sampling or a separate model/API key. `HOST_REVIEW_REQUIRED` means the AI must continue the workflow, not ask the user to analyze code. |
 | Human-only GitLab dismissal | Completion automatically offers initially unchecked approvals for eligible assessments. Cancel to keep reviewing, then explicitly request `submit_false_positive_approvals` to reopen. Only selected findings are dismissed as `FALSE_POSITIVE`, using the exact displayed reason. Identity, project, source freshness and independently read-back state/reason are checked; unknown outcomes are not automatically retried. |
@@ -832,7 +834,7 @@ No IDE settings are changed automatically, and no model API or tokenizer
 dependency is added.
 
 Software-audit continuation responses omit the already-delivered prompt,
-full inventory, and past receipts. They return up to 20 next paths, the actual
+full inventory, and past receipts. They return batches of up to 25 next paths, the actual
 remaining count/phases, and registered generated exclusions. Incomplete-report
 responses also bound their path list and explicitly flag when more paths remain;
 changed-file gaps remain review targets. Initial audit handoffs still include
@@ -865,17 +867,18 @@ job. Nothing is committed, pushed, or merged.
 
 ### End-to-end flowchart
 
-The picture is the job order. Decisions, empty selections, and failures do not
-jump over a later job. Each job box lists the tools it accepts and the results
-that keep it open; the outcomes are described under the chart and in the three
-state diagrams that follow. Every finished job saves a resume checkpoint.
+The picture is the job order. Empty selections advance in order; a blocking
+failure skips remaining work to the final report. Each job box lists its main
+steps; the outcomes are described under the chart and in the three state
+diagrams that follow. Completed jobs save resume checkpoints until job 7
+finishes and removes the checkpoint.
 
 ```mermaid
 flowchart TD
   request["Chat request: run gitlab-security on this repo"] --> recovery{"Checkpoint from an interrupted run?"}
   recovery -->|"Yes"| prompt["Window: Continue, Abort, or Decide later. Tools return PRIOR_RUN_INTERRUPTED until resolve_interrupted_run"]
   prompt -->|"Continue: restore files changed by the half-done job"| resumeJob["Restart the interrupted job, 1 to 7; earlier jobs and approvals kept"]
-  prompt -->|"Abort: stash changes, back to main"| j1
+  prompt -->|"Abort: stash changes, back to main; start a new run"| j1
   recovery -->|"No"| j1
 
   subgraph job1["1 Pre-checks"]
@@ -923,8 +926,14 @@ flowchart TD
   end
 
   branch --> list
+  checks -->|"Blocking failure"| blocked["complete_security_run: mark this job FAILED and later jobs SKIPPED"]
+  pulls -->|"Blocking failure"| blocked
+  branch -->|"Blocking failure"| blocked
+  list -->|"Blocking failure"| blocked
+  blocked --> reportOut
   index --> serverVerify
-  isolate --> sourceReview
+  isolate -->|"Recovery succeeds"| sourceReview
+  isolate -->|"Manual cleanup required"| blocked
   build -->|"Pass"| sourceReview
   j3done --> sourceReview
   fpForm -->|"None checked or cancel"| srcForm
@@ -1111,30 +1120,28 @@ Running alongside every job:
   count and one SHA-256 digest, not one hash per file. INFO and higher server logs go to stderr and to a process
   temp spool. Job 7 copies the checkout logs and the spool lines written since
   that checkout's run claimed its owner lock into the home zip named above, as
-  `server.log`, then deletes the checkout files. Another checkout's earlier run
-  in the same server process is not copied. The spool is
+  `server.log`, then deletes the checkout log copies. Earlier activity is
+  excluded, but concurrent activity from another checkout in the same process
+  can be included. The spool is
   removed when the process exits.
 - **Audit continuation hooks (opt-in):** Cursor and Copilot stop hooks continue
   an unfinished approved audit for the same session, up to 24 turns (8 for
-  Copilot), and stop when no new progress is recorded.
+  Copilot), and stop after the bounded number of turns without new progress.
 
 ### Workflow job states
 
-Each of the seven jobs moves through these states. Only one job is `RUNNING` at
-a time, and finishing a job starts the next one.
+Each checklist job moves through these states. Only one job is `RUNNING` at
+a time, and finishing a job starts the next one. Human and AI waits are
+separate progress-activity statuses, not checklist job states.
 
 ```mermaid
 stateDiagram-v2
   [*] --> PENDING
   PENDING --> RUNNING : previous job finished
-  RUNNING --> WAITING_FOR_HUMAN : unchecked selection or Yes/No window open
-  WAITING_FOR_HUMAN --> RUNNING : human submits or cancels
-  RUNNING --> WAITING_FOR_AI : host AI must review, fix, or report outcomes
-  WAITING_FOR_AI --> RUNNING : host submits progress or outcomes
   RUNNING --> FINISHED : job work complete
   RUNNING --> SKIPPED : audit declined, or a later job after a blocker
   RUNNING --> FAILED : blocking error or manual cleanup required
-  RUNNING --> RUNNING : Continue after an interruption restarts this job
+  RUNNING --> RUNNING : waiting for human or AI, or resumed after interruption
   FINISHED --> [*]
   SKIPPED --> [*]
   FAILED --> [*]
@@ -1288,7 +1295,7 @@ flowchart TB
     gitlab["GitLab vulnerability report and approved dismissals"]
     osv["OSV identifiers, requested together"]
     github["GitHub Advisory identifiers, requested together"]
-    nvd["NVD fallback with shared pacing and bounded retries"]
+    nvd["NVD fallback with per-user cross-process pacing and bounded retries"]
     publisherPages["Required publisher and directive documentation"]
     securityPages["Named CVE records and CWE definitions"]
   end
@@ -1392,7 +1399,7 @@ flowchart TB
   tools --> sourceEvidence
   sourceEvidence --> hostReview["Calling host AI traces source; no MCP sampling"]
   hostReview -->|"Submit source_review for each finding"| tools
-  engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup; ZIP only this run's spool lines"]
+  engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup; ZIP spool from this run's start"]
   engine --> qualification["qualification.py: review, approvals, snapshots, check evidence; pnpm-workspace.yaml fingerprinted by parsed settings"]
   tools --> serverVerify["Server-side verification: non-source findings, at most 8 workers, no host call each"]
   serverVerify --> engine
@@ -1404,7 +1411,7 @@ flowchart TB
   remediation --> configFindings
   remediation --> manifests
   engine --> aaa["aaa.py: supported base-image regression tests"]
-  engine --> validation["validate.py: informational lint before edits; production builds after the batch"]
+  engine --> validation["validate.py: production builds and dependency checks after the batch"]
   validation --> manifests
   engine --> gitOps["git_ops.py: main, branch and diff operations"]
 
@@ -1434,8 +1441,8 @@ The inspection snapshot `.security-mcp/run-state.json` is not a resume database;
 it is never reloaded as permission. Resume uses only
 `.security-mcp/resume/checkpoint.json`, written when a job finishes and
 restored only after the user chooses **Continue** (see
-[Interrupted runs](#interrupted-runs-ide-shutdown-or-crash)). The one
-cross-process lock is the per-checkout run owner lock in the Git directory.
+[Interrupted runs](#interrupted-runs-ide-shutdown-or-crash)). The per-checkout run owner lock is in the Git directory. Separate OS locks
+coordinate the editor extension install and the per-user NVD request schedule.
 There is no job scheduler, general-purpose rollback, or multi-file transaction.
 Failed fix candidates have guarded restoration of unchanged updater-owned files;
 later user edits are preserved rather than overwritten.
@@ -1470,12 +1477,12 @@ checkout is active.
 | --- | --- |
 | `run_prechecks(repo_root=None)` | Require clean `main` or today's exact `security-fixes-YYYY-MM-DD` branch; reject Git operations in progress. Prior log errors are reported and do not block a fresh run or preserve the previous snapshot as permission. |
 | `pull_main_twice(repo_root=None)` | Perform two fast-forward-only pulls on `main`. Dependency preparation is deferred until an approved update/build needs it. |
-| `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, safely clean generated untracked outputs, and prepare pnpm on a reused branch. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
+| `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, and safely clean generated untracked outputs. pnpm preparation is deferred until approved work needs it. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
 | `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result is an index of id, title, severity, category, package, and location for host source-review findings, plus `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
 | `select_package_version(finding_id, review=None, repo_root=None)` | Read the public npm/NuGet/Maven stable-release catalog, then submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
-| `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection, exact-target API/license review and informational lint capture. Enforce corporate approval evidence now; defer product commands until final validation. |
+| `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection and exact-target API/license review. Enforce corporate approval evidence now; if no lint baseline exists, record an empty one and defer product commands until final validation. |
 | `apply_minimal_fix(finding_id, repo_root=None)` | For human-selected issues only, read the required publisher pages, then apply the supported plan. Package edits also require fresh qualification and validation of prior package edits. `DOCS_REQUIRED` writes nothing. |
 | `generate_aaa_test(finding_id, repo_root=None)` | For human-selected issues only, generate supported base-image tests when a suitable oracle and framework exist; not generic package API tests. |
 | `run_validation_matrix(repo_root=None)` | Validate the human-authorized batch once; skip remediation checks when code fixes were declined. Only on failure, isolate grouped subsets, revert incompatible updates and prove the retained checkout green. Unchanged successful validation is reused. |
@@ -1824,7 +1831,7 @@ An existing local branch is checked out without force; an origin-only branch is
 fetched and checked out with its upstream. A clean checkout is required. Starting
 on today's branch temporarily checks out `main` for the two fast-forward pulls;
 the existing branch's commits are not reset, merged, rebased or overwritten.
-Dependency preparation then runs on the reused branch's manifests.
+Dependency preparation is deferred until an approved update or build needs it.
 
 On a clean reused branch, prior `.log`/`.jsonl` files and run state are inspected
 before cleanup. Prior runtime failures do not block a fresh run: diagnostics
@@ -2174,9 +2181,31 @@ repository. The server does not stage them, and its clean-tree check excludes
 that directory. They are local inspection artifacts, not approval credentials
 or proof that GitLab considers a finding resolved.
 
+### Running many editor windows at once
+
+Yes: you can run VS Code and Cursor/Grok Build windows at the same time, each
+on a different GitLab repository. Each connection is hosted by a server process;
+a process can also serve more than one checkout.
+
+| Resource | Scope | Behavior with many windows |
+| --- | --- | --- |
+| Run state, engine, reports, command logs, `.security-mcp/` | One checkout | Separate per checkout. |
+| Run owner lock `gitlab-security-mcp.owner.lock` in `git rev-parse --git-dir` | One checkout or linked worktree | A second window on the same checkout gets `RUN_ACTIVE_ELSEWHERE` and changes nothing. Two clones, or two linked worktrees, each have their own lock. |
+| Progress files and the `~/.cache/gitlab-security-mcp/progress/` mirror | One checkout | Named by a hash of the checkout path. Each window shows only its own folders' runs. |
+| Run ZIP in `~/softwareSecurityAuditReports/` and the home audit report | One checkout | Names carry a UTC stamp and a checkout token. `server.log` starts at that run's spool offset; it can also contain overlapping activity from another checkout in the same process. |
+| Server log spool | One process | Named by process ID in the temp folder. |
+| Progress extension install | One editor installation | Serialized by an OS file lock, so windows installing at once do not collide. |
+| NVD API rate limit | Per user on this machine | NVD limits requests per address or key, not per process. Servers sharing the same home directory reserve slots in `~/.cache/gitlab-security-mcp/nvd-schedule.json` under an OS lock, and a `Retry-After` is shared. If that file cannot be used, the server logs a warning and paces only its own requests. Other users or machines sharing an address or key are not coordinated. |
+| GitHub Advisory API | Whole machine | Without `GITHUB_TOKEN` the limit is 60 requests per hour per address, shared by every window. A limited lookup is recorded and the server falls through to NVD; set `GITHUB_TOKEN` for many windows. |
+| Package-manager and build caches (pnpm store, npm cache, Gradle, Maven, NuGet) | Whole machine | Managed by those tools. Concurrent production builds also share CPU and memory. |
+
+Two clones of the same GitLab project run independently. A finding one run
+dismisses is no longer downloaded by a later run, because job 2 lists only
+findings in Needs triage or Confirmed.
+
 ### Robustness
 
-NVD requests share a process-wide rate limiter across checkouts: at least 6.1
+NVD requests share a per-user schedule across server processes: at least 6.1
 seconds between anonymous requests, or 0.61 seconds for requests using
 `NVD_API_KEY`, reflecting [NVD's published API limits](https://nvd.nist.gov/developers/start-here).
 Transient timeouts, connection failures and HTTP 429/500/502/503/504 responses
@@ -2257,7 +2286,7 @@ are rejected. Tool results are detached snapshots rather than live state.
 Advisory reads keep consulted sites request-local, share in-flight/cache results
 for identical GETs and package/version POST queries, and retain the bounded
 256-entry cache. Cache hits do not invent new HTTP timing records. NVD pacing
-and source priority are unchanged.
+is shared by server processes using the same home directory, and source priority is unchanged.
 
 Reports retain pipeline IDs, SHAs, and refs per finding instead of showing an
 unknown global pipeline when GitLab returned individual provenance. Verified
@@ -2397,10 +2426,55 @@ another process briefly blocks (for example the editor or antivirus reading
 is logged at INFO and only an exhausted retry reaches the caller's warning.
 Command readers stop
 even when descendants retain inherited pipes. This does not guarantee cleanup
-of detached descendant processes, coordinate MCP processes beyond the one run
-owner lock per checkout, or make the Markdown/JSON report pair a single transaction.
+of detached descendant processes or make the Markdown/JSON report pair a single
+transaction. The run owner, extension-install and NVD schedule locks coordinate
+their specific resources; they do not serialize unrelated work.
 
 ## Requirements and qualification
+
+### Tools IT provisions and what the wheel installs
+
+The wheel is **not** a bundled Python interpreter or a system-tool installer.
+Provision these separately on the machine, container, or remote environment
+where the MCP server runs:
+
+- **Required for the server:** Python 3.11 or newer with `venv` and `pip`, and
+  Git. On Windows, the supplied installer also needs the `py` launcher for a
+  new environment and PowerShell 7 (`pwsh`) on `PATH`.
+- **Required host:** VS Code with an agent-capable Copilot harness, or Cursor/
+  Grok Build with an MCP-capable agent. Configure the host to launch the server
+  with an absolute executable path.
+- **Windows native approvals:** the standard Windows PowerShell executable and
+  an interactive desktop. Otherwise, a host with MCP form elicitation is needed
+  for human approvals.
+- **As required by each application:** Node.js and the repository's npm, pnpm
+  or Yarn manager; a compatible .NET SDK; or JDK 17+ and the repository's Maven
+  or Gradle wrapper/tool. The application's declared versions and build
+  requirements still apply. Put required executables on the server's `PATH`.
+- **Optional checks:** nginx and Docker for applicable configuration checks;
+  their absence is reported rather than silently treated as a successful check.
+  Node.js is also needed for the optional MCP Inspector.
+- **Access and configuration:** a GitLab token and project permissions, access
+  to the configured GitLab host and approved package indexes, and corporate
+  DNS/VPN access where required. IT must provision any required corporate
+  approval policy and trusted certificates or proxy settings separately.
+
+When installed normally with `pip`, the wheel supplies or requests:
+
+- **This server:** the `gitlab-security-mcp` Python package and its
+  `gitlab-security-mcp` stdio executable.
+- **Runtime Python dependencies:** `mcp[cli]>=2.3.0,<3`, `httpx>=0.29.0`,
+  `packaging>=26.4`, `pydantic>=2.14.4,<3`, and
+  `ruamel.yaml>=0.19.1,<0.20`, plus their resolved dependencies. pip obtains
+  missing dependencies from the configured package index; the wheel does not
+  contain them. `--no-deps` skips their installation.
+- **Progress extension files:** bundled in the package. Server startup attempts
+  to install the extension into a detected supported editor; editor reload or
+  manual VSIX installation may still be necessary.
+
+The wheel does not install Git, Python, an editor, application toolchains, or
+developer-only tools such as pytest and Ruff. Development dependencies are
+installed separately.
 
 ### Prerequisites
 
@@ -2664,14 +2738,19 @@ sequenceDiagram
   end
   Note over Host,MCP: Skip means complete_security_run without remediation edits or builds
   loop Only human-selected eligible package updates
-  Host->>MCP: qualify_package_update(finding_id, review)
+  opt Host-managed selection on non-Windows systems
+    Host->>MCP: qualify_package_update(finding_id, review)
+  end
+  Note over Host,MCP: On Windows the owned worker invokes qualification and application
   MCP->>Policy: Match exact package, target, approvals and checks
-  MCP->>Repo: Record informational lint once, defer product checks
+  MCP->>Repo: If needed, record an empty lint baseline and defer product checks
   alt Missing review or corporate approval evidence
     MCP-->>Host: QUALIFICATION_REQUIRED and reason
   else Review and policy accepted
     MCP-->>Host: QUALIFIED with checkout and policy hashes
-    Host->>MCP: apply_minimal_fix(finding_id)
+    opt Host-managed selection on non-Windows systems
+      Host->>MCP: apply_minimal_fix(finding_id)
+    end
     MCP->>Policy: Recheck unchanged policy
     MCP->>Repo: Recheck checkout and exact reviewed plan
     alt Qualification stale or non-package edit requires validation
@@ -2695,7 +2774,10 @@ sequenceDiagram
     end
   end
   end
-  Host->>MCP: run_validation_matrix once after all updates
+  opt Host-managed selection on non-Windows systems
+    Host->>MCP: run_validation_matrix once after all updates
+  end
+  Note over Host,MCP: The Windows worker runs batch validation after applying selected packages
   MCP->>Policy: Recheck approval, markers and policy hash
   MCP->>Repo: Production builds, exact dependency proof and test-free checks
   MCP-->>Host: Live command output and timing, tests disabled
@@ -2710,14 +2792,18 @@ sequenceDiagram
     MCP->>Repo: Verify final passing subset, or restored baseline if all rejected
     MCP-->>Host: Retained updates, rejected updates and isolation trials, or blocked recovery
   end
-  Host->>MCP: complete_security_run for this checkout
-  MCP->>Repo: Save final report
+  Host->>MCP: complete_security_run or await the native handoff
   opt Eligible assessments exist and no form was previously attempted
     MCP->>MCP: Invoke submit_false_positive_approvals for this checkout
-    MCP-->>Host: Initially unchecked finding approvals with exact reasons
-    Host-->>Reviewer: Display unchecked finding approvals
-    Reviewer-->>Host: Submit selected items, decline or cancel
-    Host->>MCP: Return the human response unchanged
+    alt Windows native form
+      MCP-->>Reviewer: Display unchecked findings and exact reasons
+      Reviewer->>MCP: Submit selected items, decline or cancel
+    else Host-managed form
+      MCP-->>Host: Initially unchecked finding approvals with exact reasons
+      Host-->>Reviewer: Display unchecked finding approvals
+      Reviewer-->>Host: Submit selected items, decline or cancel
+      Host->>MCP: Return the human response unchanged
+    end
     alt Human submits checked findings
       MCP->>Repo: Recheck all reviewed source hashes
       MCP->>GitLab: Validate identity and dismiss selected findings with exact reasons
@@ -2728,6 +2814,7 @@ sequenceDiagram
       MCP-->>Host: No new GitLab changes
     end
   end
+  MCP-->>Host: Continue to source selection, audit consent and final report
   end
 ```
 
@@ -3482,7 +3569,9 @@ settings do not prevent MCP initialization or tool discovery. Tool errors
 include the stage, repository (when available), server working directory, and
 corrective action. Git precheck errors include the attempted checkout and
 recovery instructions. Diagnostic logs go to stderr, never MCP stdout. The
-same redacted lines from that checkout's run are copied into the job 7 zip as `server.log`. If the
+process spool from that checkout's run-start offset is copied into the job 7
+zip as `server.log`; concurrent activity from another checkout in that process
+can also be included. If the
 Python executable or dependencies prevent startup altogether, consult Cursor's
 MCP server log and verify the configured interpreter and installed requirements.
 
@@ -3505,14 +3594,14 @@ requirements into the configured virtual environment before restarting.
 | --- | --- | --- |
 | `GITLAB_TOKEN` | yes for retrieval | Personal access token with report access and `read_api`; optional approved dismissals require `api` and sufficient GitLab permissions. `GITLAB_PERSONAL_ACCESS_TOKEN` is also accepted. |
 | `GITLAB_PROJECT_ID` | no | Used only when that window's checkout origin cannot name a project. A readable origin always selects that checkout's own GitLab project, including when several VS Code or Cursor windows run at once. |
-| `REPO_ROOT` | set explicitly in the host | Fallback checkout when this process was not started inside a Git repository. A VS Code or Cursor window opened on a repository uses that repository, so several windows can remediate different checkouts at the same time. |
-| `GITLAB_API_URL` | no | REST base URL. Defaults to `https://gitlab.com/api/v4`. GraphQL is derived from it. |
+| `REPO_ROOT` | fallback when needed | Fallback checkout when this process was not started inside a Git repository. An explicit tool `repo_root` takes precedence. |
+| `GITLAB_API_URL` | no | Trusted GitLab API base used to derive the GraphQL endpoint. Defaults to `https://gitlab.com/api/v4`. |
 | `GITHUB_TOKEN` or `GH_TOKEN` | no | Raises the GitHub Advisory rate limit. |
-| `NVD_API_KEY` | no | Raises the NVD rate limit. OSV is tried first and does not need a key. |
+| `NVD_API_KEY` | no | Raises the NVD rate limit from 5 to 50 requests per 30 seconds. Server processes sharing the same home directory share one schedule. OSV is tried first and does not need a key. |
 | `VALIDATION_TIMEOUT_SEC` | no | Per validation command. Defaults to 600. |
-| `PACKAGE_UPDATE_POLICY` | optional | Enforce corporate exact-version approvals and checks at this absolute path. Existing default `.security-mcp/package-update-policy.json` also enables enforcement. If neither exists, use documented license review, informational lint and production-build checks. Test-requiring policy blocks remediation. |
+| `PACKAGE_UPDATE_POLICY` | optional | Enforce corporate exact-version approvals and checks at this absolute path. Existing default `.security-mcp/package-update-policy.json` also enables enforcement. If neither exists, use documented license review, production-build and dependency checks. Test-requiring policy blocks remediation. |
 | `PROGRESS_CONSOLE` | no | Windows live progress: `auto` by default, `on` to force a console, or `off` for CI/headless runs. Ignored on macOS and Linux. Restart the connection after changes. |
-| `PROGRESS_EXTENSION_INSTALL` | no | Set to `0`, `off`, or `false` to skip installing the progress extension when the server starts. Any other value installs it into the VS Code or Cursor process that launched the server. |
+| `PROGRESS_EXTENSION_INSTALL` | no | Set to `0`, `off`, or `false` to skip installing the progress extension when the server starts. Otherwise startup attempts installation when it detects a supported editor CLI. |
 | `GITLAB_SECURITY_PROGRESS_DIR` | no | Override for the progress mirror directory. The default is `~/.cache/gitlab-security-mcp/progress/`. |
 
 For a self-hosted GitLab instance, set `GITLAB_API_URL` to `https://gitlab.example.com/api/v4`.
@@ -3555,8 +3644,9 @@ only when using independently provisioned corporate approval/check requirements.
 ## Updating the MCP server in VS Code and Cursor
 
 Update **between runs**, not while a tool, source review or checkbox form is
-pending. Restarting resets in-memory assessments; snapshots do not resume a run,
-and restarting does not undo edits or confirmed GitLab dismissals.
+pending. Restarting resets in-memory assessments; inspection snapshots do not
+resume a run. A saved checkpoint can be restored only after the user chooses
+**Continue**. Restarting does not itself undo edits or confirmed GitLab dismissals.
 
 ### Deployment-specific update commands
 
@@ -3762,10 +3852,9 @@ dismissed by that call; use a form-capable host or the GitLab UI.
   the unchecked fix-selection window. On Windows it has no review deadline;
   submit and the reviewed package updates execute automatically. Only selected
   source fixes need Agent continuation. Keep the server running until validation
-  finishes. At completion use the separate false-positive
-  checkbox form; the report is saved first.
-  Cancel to keep reviewing and explicitly request `submit_false_positive_approvals`
-  to reopen it later. The AI must not select boxes for you. If the host cannot show the form,
+  finishes. Job 4 offers separate false-positive checkboxes before source
+  selection; cancel or an empty selection makes no dismissals and advances
+  the ordered workflow. The AI must not select boxes for you. If the host cannot show the form,
   `APPROVAL_UNAVAILABLE` means no new dismissals.
 9. Review the reports, unresolved reasons, final validation and local diff.
   Publish reviewed changes manually; the MCP never commits, pushes or opens a
@@ -3782,7 +3871,8 @@ apply fixes or run product commands yet.
 For a fresh process, expect `NOT_STARTED`, no branch, and zero findings/changes.
 This confirms a tool response, not GitLab access or successful remediation.
 Cursor starts the server itself; no separate terminal server or URL is needed.
-Do not restart in the middle of a run, because active state is not resumed.
+Do not restart in the middle of a run. If interrupted, follow the explicit
+[checkpoint recovery](#interrupted-runs-ide-shutdown-or-crash) choice.
 
 ## Reading output in VS Code and Cursor
 
@@ -3799,7 +3889,7 @@ than relying only on a short natural-language success message.
 | Result | Fields to inspect |
 | --- | --- |
 | Finding retrieval | `count`, `truncated`, `findings`, and pipeline provenance. A truncated list is incomplete. |
-| Finding verification | `decision`, `reason`, `evidence`, `proposed_fix`, `qualification_required`, and `ai_source_review`. `HOST_REVIEW_REQUIRED` includes complete cited source for continued AI analysis, not a finished verdict. |
+| Finding verification | `decision`, `reason`, `evidence`, `proposed_fix`, `qualification_required`, and `ai_source_review`. `HOST_REVIEW_REQUIRED` includes the cited line and a short context window for continued AI analysis, not the whole file or a finished verdict. |
 | Package qualification | `status`, approval evidence, `baseline_results`, or the blocking `reason`. |
 | Fix application | `status`, `change.files`, `change.detail`, `change.documentation`, and `change.qualification_status`. `DOCS_REQUIRED` means nothing was written. `APPLIED` is not validated. |
 | Validation | Overall `status` and each row in `results`, including `required`, command, status and detail. |
@@ -4093,7 +4183,8 @@ successful pulls are not undone if DNS subsequently fails.
 2. Configure and enable the `gitlab-security` MCP server and its tools using
   [MCP configuration](#mcp-configuration). Restart it after source updates.
 3. Prepare clean `main`, valid GitLab access and the repository's toolchains.
-  A pnpm project must have an existing `clean` script and pnpm available on PATH.
+  Install the relevant package manager and toolchain on the server's PATH when
+  approved remediation requires them; a pnpm `clean` script is not required.
 4. In the editor's agent chat, enter:
 
 ```text
@@ -4104,7 +4195,8 @@ That single request follows the seven jobs above: package selection/execution,
 false-positive approval, source selection/execution, optional audit consent and
 report/fix selection, then the displayed unresolved report. Separate forms are
 never treated as interchangeable approval.
-Hosts may time out unanswered forms, so do not leave a form open during a long review.
+Host-managed forms can time out; the Windows native approval windows have no
+server-imposed review deadline.
 No findings are dismissed without your selected checkboxes.
 
 This is a natural-language request to the MCP host, not a PowerShell, Bash or
@@ -4166,8 +4258,8 @@ checkout folder name when no project is known.
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
 | Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
-| `.security-mcp/lint-issues.json` | Best-effort initial lint diagnostics and raw output, with completeness recorded. Informational only; never gates security fixes. |
-| `.security-mcp/lint-rules.json` | Observed violation rule names, counts and severities for managing project lint configuration. Not a configuration file or an acceptance gate. |
+| `.security-mcp/lint-issues.json` | Informational lint baseline and completeness; qualification normally records an empty baseline without running pre-edit lint. A separate supported path can capture best-effort diagnostics. Never gates security fixes. |
+| `.security-mcp/lint-rules.json` | Rule inventory derived from the informational lint baseline, which can be empty. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.json` | Machine-readable companion evidence. |
 
@@ -4288,7 +4380,11 @@ A configuration edit changes only the planned lines of the cited instruction and
 keeps their line endings. Every planned line must still match before any is written.
 Unsupported edits and breaking upgrades remain for manual review.
 
-Lockfile refreshes use the package manager already selected by the repo (`npm`, `pnpm`, or `yarn`) and pass `--ignore-scripts` on that refresh. Validation then runs the project's own install and test commands.
+Lockfile refreshes use the repository's selected manager. npm, pnpm and Yarn
+Classic refreshes use `--ignore-scripts`; supported modern Yarn manifest or
+resolution updates use `--mode=update-lockfile`. Recursive modern Yarn
+lockfile-only refreshes are blocked. Validation runs the necessary install,
+production build and dependency checks, not unit or integration tests.
 
 ### Node and pnpm security version updates
 
@@ -4338,7 +4434,9 @@ restoration sets `manual_cleanup_required` and blocks further edits until cleanu
 and validation succeed. The Node audit is informational, not a substitute for
 the mandatory compatibility and resolved-license checks.
 
-The engine skips pre-edit informational lint and test execution. The batch must
+Package qualification skips pre-edit informational lint and test execution;
+if a non-package fix is applied before any lint baseline exists, the server can
+capture best-effort informational lint. The batch must
 pass production builds, dependency checks and applicable test-free policy checks.
 Reports never claim that unexecuted tests passed or that test compatibility was verified.
 Node build failure stops downstream checks; missing
@@ -4507,7 +4605,7 @@ for deployment and restart differences.
 | `VALIDATION_REQUIRED` or `PENDING_VALIDATION` | Validate the previous package edit before attempting another; do not report it as resolved. |
 | `FIX_REJECTED` with `continue_with_next_finding: true` | Candidate failed checks and was safely restored. Keep earlier successes, skip this finding, continue, and include its failure reason in the final report. |
 | `VALIDATION_INCOMPLETE` or `VALIDATION_FAILED` | Inspect failures and rollback results. Do not adapt production/tests. Provision missing checks before requalification; preserved user edits require manual cleanup. |
-| Restart loses the active run | Expected: snapshots are inspection-only. Review existing edits/branch before preparing a new clean-main run; no automatic resume or rollback exists. |
+| Restart interrupts the active run | Inspection snapshots do not authorize a run. When a checkpoint exists, choose **Continue**, **Abort**, or **Decide later** as described in [Interrupted runs](#interrupted-runs-ide-shutdown-or-crash); resume is not automatic. Review preserved files and any explicit recovery error. |
 | Source hotfix appears ignored | Confirm the host uses the root source launcher and restart the MCP process between runs. |
 | An installed wheel still shows old behavior or fewer than eighteen tools | Verify `pip show gitlab-security-mcp` in the exact configured environment, confirm the launcher path, and stop/start the correct host/harness connection. A source-clone update does not replace an installed wheel. Start a fresh Agent chat if discovery remains stale. |
 | `WinError 32` during installation | Close all VS Code/Cursor windows, including Agents/background windows, and retry the helper from standalone PowerShell. It detects a lock before pip changes the installation; it never terminates applications automatically. |

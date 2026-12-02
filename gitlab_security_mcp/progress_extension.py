@@ -19,13 +19,12 @@ from tempfile import TemporaryDirectory
 
 from gitlab_security_mcp import __version__
 from gitlab_security_mcp.commands import run_for_lifetime
-from gitlab_security_mcp.util import read_bounded
+from gitlab_security_mcp.util import cross_process_lock, read_bounded
 
 logger = logging.getLogger("gitlab_security_mcp")
 
 _INSTALL_SWITCH = "PROGRESS_EXTENSION_INSTALL"
 _INSTALL_LOCK_ENV = "GITLAB_SECURITY_INSTALL_LOCK_DIR"
-_INSTALL_LOCK_BYTES = 1
 _INSTALL_LOCK_ID_LENGTH = 16
 _DISABLED = frozenset({"0", "off", "false"})
 _INSTALL_TIMEOUT_SECONDS = 60
@@ -288,39 +287,8 @@ def _editor_install_lock(editor: str) -> Generator[None, None, None]:
         :_INSTALL_LOCK_ID_LENGTH
     ]
     path = directory / f"progress-install-{digest}.lock"
-    handle = os.open(path, os.O_CREAT | os.O_RDWR)
-    try:
-        _lock_handle(handle)
-        try:
-            yield
-        finally:
-            _unlock_handle(handle)
-    finally:
-        os.close(handle)
-
-
-def _lock_handle(handle: int) -> None:
-    """Block until this process owns the install lock on any supported OS."""
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(handle, msvcrt.LK_LOCK, _INSTALL_LOCK_BYTES)
-        return
-    import fcntl
-
-    fcntl.flock(handle, fcntl.LOCK_EX)
-
-
-def _unlock_handle(handle: int) -> None:
-    """Release the install lock acquired by this process."""
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(handle, msvcrt.LK_UNLCK, _INSTALL_LOCK_BYTES)
-        return
-    import fcntl
-
-    fcntl.flock(handle, fcntl.LOCK_UN)
+    with cross_process_lock(path):
+        yield
 
 
 def _editor_cli(image: Path) -> Path | None:

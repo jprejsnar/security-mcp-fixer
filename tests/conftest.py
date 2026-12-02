@@ -48,21 +48,23 @@ def corporate_dns(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def nvd_clock(monkeypatch):
-    """Virtualize offline NVD timing so advisory tests do not sleep."""
+def nvd_clock(monkeypatch, tmp_path_factory):
+    """Virtualize offline NVD timing and isolate the machine-wide NVD schedule."""
     from gitlab_security_mcp import advisory
 
     now = [0.0]
     waits = []
+    schedule = tmp_path_factory.mktemp("nvd-schedule")
 
     def wait(seconds):
         """Advance the virtual rate-limit clock instead of sleeping."""
         waits.append(seconds)
         now[0] += seconds
 
-    monkeypatch.setattr(advisory, "monotonic", lambda: now[0])
+    monkeypatch.setattr(advisory, "wall_clock", lambda: now[0])
     monkeypatch.setattr(advisory, "sleep", wait)
-    monkeypatch.setattr(advisory, "_nvd_last_request", None)
+    monkeypatch.setattr(advisory, "nvd_schedule_directory", lambda: schedule)
+    monkeypatch.setattr(advisory, "_nvd_next_at", 0.0)
     monkeypatch.setattr(advisory, "_nvd_retry_until", 0.0)
     return now, waits
 

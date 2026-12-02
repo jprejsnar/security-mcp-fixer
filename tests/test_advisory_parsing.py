@@ -867,3 +867,95 @@ def test_major_upgrade_detection():
 
     # Assert
     assert results == [False, True, True, False]
+
+
+def _forget_process_schedule(monkeypatch):
+    """Act as another server process: only the shared schedule file remains."""
+    from gitlab_security_mcp import advisory
+
+    monkeypatch.setattr(advisory, "_nvd_next_at", 0.0)
+    monkeypatch.setattr(advisory, "_nvd_retry_until", 0.0)
+
+
+def test_nvd_spacing_is_shared_by_separate_server_processes(nvd_clock, monkeypatch):
+    """Editor windows each run a server; NVD's limit is per address, not per process."""
+    # Arrange
+    starts = []
+
+    def handler(request):
+        """Record virtual request start times instead of calling NVD."""
+        starts.append(nvd_clock[0][0])
+        return httpx.Response(200, json={"vulnerabilities": []})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as first:
+            first._nvd("CVE-2021-23337", [], [])
+        _forget_process_schedule(monkeypatch)
+        with AdvisoryClient(http=http) as second:
+            # Act
+            second._nvd("CVE-2021-23338", [], [])
+
+    # Assert
+    assert starts[1] - starts[0] >= 6.1
+
+
+def test_nvd_retry_after_cooldown_is_shared_by_separate_server_processes(
+    nvd_clock, monkeypatch
+):
+    """One window's Retry-After holds back every other window's next NVD request."""
+    # Arrange
+    from gitlab_security_mcp import advisory
+
+    starts = []
+
+    def handler(request):
+        """Record virtual request start times instead of calling NVD."""
+        starts.append(nvd_clock[0][0])
+        return httpx.Response(200, json={"vulnerabilities": []})
+
+    advisory._extend_nvd_cooldown(30.0)
+    _forget_process_schedule(monkeypatch)
+
+    # Act
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as other_process:
+            other_process._nvd("CVE-2021-23338", [], [])
+
+    # Assert
+    assert starts == [30.0]
+
+
+def test_nvd_paces_this_process_when_the_shared_schedule_is_unavailable(
+    nvd_clock, monkeypatch, caplog
+):
+    """A locked or unwritable cache folder must not remove pacing or fail lookups."""
+    # Arrange
+    import logging
+    from contextlib import contextmanager
+
+    from gitlab_security_mcp import advisory
+
+    @contextmanager
+    def unavailable(_path):
+        """Simulate a cache folder another tool holds locked."""
+        raise OSError("schedule locked")
+        yield
+
+    monkeypatch.setattr(advisory, "cross_process_lock", unavailable)
+    starts = []
+
+    def handler(request):
+        """Record virtual request start times."""
+        starts.append(nvd_clock[0][0])
+        return httpx.Response(200, json={"vulnerabilities": []})
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            with AdvisoryClient(http=http) as client:
+                client._nvd("CVE-2021-23337", [], [])
+                client._nvd("CVE-2021-23338", [], [])
+
+    # Assert
+    assert starts[1] - starts[0] >= 6.1
+    assert "sharing NVD request pacing" in caplog.text
