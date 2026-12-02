@@ -62,8 +62,16 @@ _RAISE_COULD_NOT_READ_COMMAND_OUTPUT_CAUSE = "{}: {}"
 _RAISE_FAILED = "{} failed ({}): {}"
 _COMMAND_EXCERPT_LIMIT = 500
 _COMMAND_FAILURE_LOG = (
-    "Command failed tool=%s exit=%s cwd=%s stdout_log=%s stderr_log=%s detail=%s"
+    "Command failed tool=%s exit=%s cwd=%s duration_ms=%s truncated=%s "
+    "stdout_log=%s stderr_log=%s detail=%s"
 )
+_GIT_WARNING_LOG = (
+    "Git warning operation=%s exit=%s cwd=%s duration_ms=%s truncated=%s "
+    "stderr_log=%s detail=%s"
+)
+_GIT_WARNING_PREFIX = "warning:"
+_GIT_WARNING_SEPARATOR = " | "
+_GIT_LINE_ENDING_NOTICE = re.compile(r"\b(?:CR)?LF will be replaced by (?:CR)?LF\b")
 _COMMAND_LOG_LOCATIONS = " stdout_log={} stderr_log={}"
 _COMMAND_READER_FAILURE = "Command output reader failed stream=%s: %s"
 _RAISE_COMMAND_PIPES_WERE_NOT_OPENED = "Command pipes were not opened"
@@ -190,6 +198,17 @@ def tool_name(argv0: str) -> str:
 _SHELL_CHARS = "\r\n|&;<>`$"
 # Windows runs .cmd and .bat files through cmd.exe, which also expands these.
 _CMD_CHARS = _SHELL_CHARS + '%^"!()'
+GRADLE_SHOW_ALL_WARNINGS = "--warning-mode=all"
+GRADLE_NO_DAEMON = "--no-daemon"
+GRADLE_DEPENDENCIES = "dependencies"
+GIT_DIRECTORY_FLAG = "--git-dir"
+GIT_EXECUTABLE = "git"
+GIT_REV_PARSE = "rev-parse"
+_GRADLE_VERBOSE_DEPENDENCIES = [
+    GRADLE_NO_DAEMON,
+    GRADLE_SHOW_ALL_WARNINGS,
+    GRADLE_DEPENDENCIES,
+]
 GRADLE_NO_TESTS_INIT = (
     "allprojects {\n"
     "    tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {\n"
@@ -278,13 +297,13 @@ def _git_ok(args: list[str]) -> bool:
     command, rest = args[0], args[1:]
     if command == "remote":
         return rest == ["get-url", "--all", "origin"]
-    if command == "rev-parse":
+    if command == GIT_REV_PARSE:
         return rest in (
             ["--is-inside-work-tree"],
             ["HEAD"],
             ["--abbrev-ref", "HEAD"],
             ["--show-toplevel"],
-            ["--git-dir"],
+            [GIT_DIRECTORY_FLAG],
         )
     if command == "status":
         return rest == ["--porcelain=v1", "--untracked-files=all"]
@@ -428,6 +447,9 @@ def _maven_ok(args: list[str]) -> bool:
 
 def _gradle_ok(args: list[str]) -> bool:
     """Allow Gradle checks without leaving a build daemon running."""
+    if args[: len(_GRADLE_VERBOSE_DEPENDENCIES)] == _GRADLE_VERBOSE_DEPENDENCIES:
+        no_daemon, _, *dependency_args = args
+        args = [no_daemon, *dependency_args]
     if len(args) == 4 and args[:3] == [
         "--no-daemon",
         "dependencies",
@@ -961,9 +983,11 @@ class CommandRunner:
         result.stderr_log_path = (
             str(self._command_log_paths["stderr"]) if self._command_log_paths else None
         )
-        self._audit(result, workdir)
         if result.exit_code != 0:
             _log_failed_command(result, workdir)
+        elif tool_name(argv[0]) == GIT_EXECUTABLE:
+            _log_git_warnings(result, workdir)
+        self._audit(result, workdir)
         if check and result.exit_code != 0:
             raise RuntimeError(
                 _RAISE_FAILED.format(
@@ -1117,9 +1141,44 @@ def _log_failed_command(result: CommandResult, cwd: Path) -> None:
         tool_name(result.argv[0]) if result.argv else "",
         result.exit_code,
         cwd,
+        result.duration_ms,
+        result.truncated,
         result.stdout_log_path,
         result.stderr_log_path,
         _command_excerpt(result),
+    )
+
+
+def _log_git_warnings(result: CommandResult, cwd: Path) -> None:
+    """Keep warnings even when Git exits successfully.
+
+    ``core.autocrlf`` line-ending notices are routine on Windows checkouts and
+    are logged at INFO so they do not read as failures.
+    """
+    warnings = [
+        line.strip()
+        for line in result.stderr.splitlines()
+        if line.lstrip().lower().startswith(_GIT_WARNING_PREFIX)
+    ]
+    if not warnings:
+        return
+    level = (
+        logging.INFO
+        if all(_GIT_LINE_ENDING_NOTICE.search(line) for line in warnings)
+        else logging.WARNING
+    )
+    logging.getLogger(_LOGGER_NAME).log(
+        level,
+        _GIT_WARNING_LOG,
+        result.argv[1],
+        result.exit_code,
+        cwd,
+        result.duration_ms,
+        result.truncated,
+        result.stderr_log_path,
+        redact(_GIT_WARNING_SEPARATOR.join(warnings), environment_secrets())[
+            :_COMMAND_EXCERPT_LIMIT
+        ],
     )
 
 

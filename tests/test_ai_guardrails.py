@@ -19,6 +19,9 @@ _EVERY_TASK = "Apply to every task"
 _STARTUP_ONLY_RULE = "Engine.repo_root"
 _EDIT_SOURCE = "Change it only in `ai/guardrails.md`"
 _README_UPDATE = "update `README.md` in the same change"
+_NAMED_LITERALS = "even if it is used only once"
+_NUMERIC_POLICY = "`0` and `1` still need names"
+_LITERAL_REVIEW = "Before final validation, check every new or changed literal"
 _EDIT_THE_COPY = "Edit this file"
 _CURSOR_FRONTMATTER = (
     "---\n"
@@ -71,6 +74,9 @@ def test_startup_files_load_once_per_editor():
     assert common not in agent_source
     assert _EDIT_SOURCE in body
     assert _README_UPDATE in body
+    assert _NAMED_LITERALS in body
+    assert _NUMERIC_POLICY in body
+    assert _LITERAL_REVIEW in body
     assert "Do not spend host AI tokens" in body
     assert "Run the suite once, after the change is finished, at the end." in body
     assert "ruff format gitlab_security_mcp server.py tests" in body

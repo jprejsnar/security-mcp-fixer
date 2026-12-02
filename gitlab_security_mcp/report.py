@@ -9,7 +9,7 @@ from pathlib import Path
 from gitlab_security_mcp.gitlab_client import dismissal_is_confirmed
 from gitlab_security_mcp.software_audit import project_file_name
 from gitlab_security_mcp.source_findings import pending_source_reviews
-from gitlab_security_mcp.state import RunState, summarize_trees
+from gitlab_security_mcp.state import REPORT_GENERATED, RunState, summarize_trees
 from gitlab_security_mcp.util import atomic_write_text
 from gitlab_security_mcp.workflow import JOB_REPORT
 
@@ -219,18 +219,14 @@ def _validation_caveats(state: RunState) -> list[dict]:
                     kind: len(entries) for kind, entries in row["diagnostics"].items()
                 }
             caveats.append(item)
+    # One deprecation appears once even when several configurations' commands emit it.
     seen = set()
     for finding in state.findings:
         inspection = finding.get("dependencyResolution") or {}
         for warning in inspection.get("warnings") or []:
-            identity = (
-                inspection.get("command"),
-                inspection.get("stdout_log_path"),
-                warning,
-            )
-            if identity in seen:
+            if warning in seen:
                 continue
-            seen.add(identity)
+            seen.add(warning)
             item = {
                 "phase": "Dependency inspection",
                 "status": "WARNING",
@@ -1142,7 +1138,7 @@ def write_report(
     atomic_write_text(json_path, json.dumps(payload, indent=2, ensure_ascii=False))
     atomic_write_text(human_path, markdown)
     return {
-        "status": "REPORT_GENERATED",
+        "status": REPORT_GENERATED,
         "server_version": payload["server_version"],
         "review_status": payload["review_status"],
         "source_review_queue": payload["source_review_queue"],

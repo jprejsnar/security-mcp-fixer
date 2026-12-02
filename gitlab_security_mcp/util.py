@@ -64,6 +64,12 @@ _LOG_ATOMIC_REPLACE_RETRY = (
     "Retrying atomic replacement of %s after a Windows file lock: %s"
 )
 _server_log_handler: logging.Handler | None = None
+# One process can serve several checkouts; each archive copies only its run's lines.
+_server_log_starts: dict[Path, int] = {}
+_server_log_starts_lock = threading.Lock()
+_OPERATION_MARK_SERVER_LOG_START = (
+    "marking a run's start in the server diagnostic spool"
+)
 _WINDOWS_MEMORY_QUERY_FAILED = "Windows process memory query failed"
 _memory_log_lock = threading.Lock()
 _atomic_replace_lock = threading.Lock()
@@ -238,6 +244,25 @@ def server_log_snapshot() -> tuple[Path, int] | None:
         return handler.path, handler.path.stat().st_size
     finally:
         handler.release()
+
+
+def mark_server_log_start(root: Path) -> None:
+    """Remember where this checkout's run begins in the shared process spool."""
+    try:
+        snapshot = server_log_snapshot()
+    except OSError as exc:
+        log_unexpected(exc, _OPERATION_MARK_SERVER_LOG_START)
+        return
+    if snapshot is None:
+        return
+    with _server_log_starts_lock:
+        _server_log_starts[root.resolve()] = snapshot[1]
+
+
+def server_log_start(root: Path) -> int:
+    """Return the spool byte offset where this checkout's latest run began."""
+    with _server_log_starts_lock:
+        return _server_log_starts.get(root.resolve(), 0)
 
 
 def read_server_log() -> str:

@@ -1,7 +1,9 @@
 """Verify that a run cut off by an IDE shutdown or crash can be resumed or aborted."""
 
+import errno
 import logging
 import os
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +15,10 @@ from tests.conftest import commit_all, git
 BRANCH = "security-fixes-2026-11-30"
 BASE = "base\n"
 FINISHED_EDIT = "finished job edit\n"
+OFFICE_OWNER_FILE = "~$Report.xlsx"
+OWNER_LOCK_FILENAME = "gitlab-security-mcp.owner.lock"
+LEGACY_OWNER_LOCK_FILENAME = "owner.lock"
+ERRNO_LOG_FIELD = "errno="
 
 
 @pytest.fixture
@@ -23,6 +29,7 @@ def interrupted(repo):
     commit_all(repo)
     git(repo, "checkout", "-b", BRANCH)
     first = Engine(repo, gitlab=Mock(), advisory=Mock())
+    assert run_recovery.claim_run(repo, first.git) is None
     workflow.start(first)
     first.state.branch_name = BRANCH
     first.state.status = "FINDINGS_LISTED"
@@ -62,6 +69,46 @@ def test_resume_restarts_only_the_interrupted_job(interrupted):
     engine.close()
 
 
+def test_checkpoint_preserves_a_file_another_program_holds_open(repo, monkeypatch):
+    """An open Office owner file must not stop the checkpoint or be deleted on resume."""
+    # Arrange
+    (repo / "app.txt").write_text(BASE, encoding="utf-8")
+    commit_all(repo)
+    git(repo, "checkout", "-b", BRANCH)
+    first = Engine(repo, gitlab=Mock(), advisory=Mock())
+    assert run_recovery.claim_run(repo, first.git) is None
+    workflow.start(first)
+    first.state.branch_name = BRANCH
+    first.state.status = "FINDINGS_LISTED"
+    (repo / "app.txt").write_text(FINISHED_EDIT, encoding="utf-8")
+    held = repo / OFFICE_OWNER_FILE
+    held.write_text("owner", encoding="utf-8")
+    read_bytes = Path.read_bytes
+
+    def held_open(path):
+        """Model Excel holding its owner file open."""
+        if path.name == OFFICE_OWNER_FILE:
+            raise PermissionError(errno.EACCES, "held open", str(path))
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", held_open)
+
+    # Act
+    workflow.advance(first)
+    first.close()
+    engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+    result = run_recovery.resume_run(engine)
+
+    # Assert
+    try:
+        assert result["status"] == "RUN_RESUMED"
+        assert result["preserved_files"] == [OFFICE_OWNER_FILE]
+        assert held.exists()
+        assert (repo / "app.txt").read_text(encoding="utf-8") == FINISHED_EDIT
+    finally:
+        engine.close()
+
+
 def test_abort_stashes_edits_and_leaves_a_clean_main(interrupted):
     """Abort keeps the edits recoverable and lets a new run pass prechecks."""
     # Arrange
@@ -83,22 +130,80 @@ def test_abort_stashes_edits_and_leaves_a_clean_main(interrupted):
     engine.close()
 
 
-def test_a_run_owned_by_another_live_server_is_not_offered(interrupted):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_run_owned_by_another_live_server_is_not_offered(interrupted, legacy, caplog):
     """Another editor window's active run must not be resumed or aborted from here."""
     # Arrange
-    lock_path = interrupted / run_recovery.RESUME_DIRECTORY / "owner.lock"
-    handle = os.open(lock_path, os.O_RDWR)
+    if legacy:
+        lock_path = (
+            interrupted / run_recovery.RESUME_DIRECTORY / LEGACY_OWNER_LOCK_FILENAME
+        )
+    else:
+        lock_path = interrupted / ".git" / OWNER_LOCK_FILENAME
+    handle = os.open(lock_path, os.O_RDWR | os.O_CREAT)
     run_recovery._lock(handle)
 
     # Act
     try:
         found = run_recovery.interrupted_run(interrupted)
     finally:
-        run_recovery._unlock(handle)
         os.close(handle)
 
     # Assert
-    assert found is None
+    assert found["status"] == "RUN_ACTIVE_ELSEWHERE"
+    assert found["lock_path"] == str(lock_path)
+    assert str(lock_path) in caplog.text
+    assert ERRNO_LOG_FIELD in caplog.text
+
+
+def test_prechecks_do_not_replace_state_if_lock_fails(repo, monkeypatch, caplog):
+    """Lock I/O errors stop the new run instead of impersonating a live owner."""
+    # Arrange
+    engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+    prechecks = Mock()
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setattr(engine, "run_prechecks", prechecks)
+
+    def failed_lock(handle):
+        """Model an OS lock failure unrelated to contention."""
+        raise OSError(errno.EIO, "simulated lock I/O error")
+
+    monkeypatch.setattr(run_recovery, "_lock", failed_lock)
+
+    # Act
+    result = server.run_prechecks(str(repo))
+
+    # Assert
+    assert result["status"] == "RUN_OWNER_LOCK_ERROR"
+    assert result["operation"] == "open and acquire lock"
+    assert result["no_changes_attempted"] is True
+    assert not engine.state.workflow
+    prechecks.assert_not_called()
+    assert any(ERRNO_LOG_FIELD in r.message and r.exc_info for r in caplog.records)
+    engine.close()
+
+
+def test_linked_worktree_lock_is_outside_git_clean_scope(repo, tmp_path):
+    """Git metadata is isolated per worktree and never appears in untracked files."""
+    # Arrange
+    (repo / "app.txt").write_text(BASE, encoding="utf-8")
+    commit_all(repo)
+    worktree = tmp_path / "linked"
+    git(repo, "worktree", "add", "--detach", str(worktree))
+    engine = Engine(worktree, gitlab=Mock(), advisory=Mock())
+
+    # Act
+    try:
+        assert run_recovery.claim_run(worktree, engine.git) is None
+        lock_path = engine.git.git_directory() / OWNER_LOCK_FILENAME
+        untracked = git(worktree, "ls-files", "--others", "--exclude-standard").stdout
+
+        # Assert
+        assert lock_path.is_file()
+        assert not lock_path.is_relative_to(worktree)
+        assert OWNER_LOCK_FILENAME not in untracked
+    finally:
+        engine.close()
 
 
 def test_tool_calls_ask_for_a_decision_before_running(interrupted):
@@ -149,6 +254,7 @@ def test_a_finished_run_leaves_nothing_to_resume(repo):
     (repo / "app.txt").write_text(BASE, encoding="utf-8")
     commit_all(repo)
     engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+    assert run_recovery.claim_run(repo, engine.git) is None
     workflow.start(engine)
 
     # Act

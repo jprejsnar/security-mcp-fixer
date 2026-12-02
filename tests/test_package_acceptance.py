@@ -707,6 +707,79 @@ def test_native_preparation_reports_every_review_gap_in_one_response(tmp_path):
     assert "compatibility/license review" in reason
     assert "complete official package documentation" in reason
     assert "official manager docs" in reason
+    assert "review.license" in reason
+
+
+def test_native_preparation_reports_license_gaps_with_manager_gaps(tmp_path):
+    """A partial license review is rejected together with missing manager docs."""
+    # Arrange
+    plan = {
+        "ecosystem": "Maven",
+        "package": "example:library",
+        "target": "1.0.1",
+        "manager": "gradle",
+        "release_selection": {"review": {"assessment": "x" * 2000}},
+        "qualifiers": {"manager_documentation": ["https://docs.gradle.org/"]},
+    }
+    engine = Engine(
+        tmp_path, gitlab=Mock(), advisory=Mock(), docs=Mock(), runner=Mock()
+    )
+    engine.state.status = "FINDINGS_LISTED"
+    engine.state.findings = [{"id": "one", "proposedFix": plan}]
+    engine.state.decisions = {"one": {"decision": "CHANGE_REQUIRED"}}
+    review = _review(plan["package"], "Maven")
+    review["documentation"]["sources"] = ["https://example.test/docs"]
+    del review["license"]["obligations"]
+    del review["license"]["no_license_fees"]
+    candidates = engine.fix_selection_candidates()["candidates"]
+
+    # Act
+    result = engine.prepare_package_updates(candidates, {"one": review})
+
+    # Assert
+    required = result["required_reviews"][0]
+    assert "official manager docs" in required["reason"]
+    assert "License obligations" in required["reason"]
+    assert "no_license_fees" in required["reason"]
+    assert set(required["plan"]) == {"ecosystem", "manager", "package", "target"}
+
+
+def test_native_preparation_keeps_accepted_reviews_for_the_retry(tmp_path, monkeypatch):
+    """A retry resends only the rejected review; accepted ones are not paid for twice."""
+    # Arrange
+    plans = {
+        name: {
+            "ecosystem": "Maven",
+            "package": f"example:{name}",
+            "target": "1.0.1",
+            "manager": "gradle",
+        }
+        for name in ("good", "bad")
+    }
+    engine = Engine(
+        tmp_path, gitlab=Mock(), advisory=Mock(), docs=Mock(), runner=Mock()
+    )
+    engine.state.status = "FINDINGS_LISTED"
+    engine.state.findings = [
+        {"id": name, "proposedFix": plan} for name, plan in plans.items()
+    ]
+    engine.state.decisions = {name: {"decision": "CHANGE_REQUIRED"} for name in plans}
+    # Release selection is tested separately; this test covers review reuse only.
+    monkeypatch.setattr(engine, "_require_package_version", lambda plan: None)
+    good = _review(plans["good"]["package"], "Maven")
+    bad = _review(plans["bad"]["package"], "Maven")
+    del bad["api_changes"]
+    candidates = engine.fix_selection_candidates()["candidates"]
+    first = engine.prepare_package_updates(candidates, {"good": good, "bad": bad})
+    bad["api_changes"] = "No caller changes"
+
+    # Act
+    retried = engine.prepare_package_updates(candidates, {"bad": bad})
+
+    # Assert
+    assert [item["finding_id"] for item in first["required_reviews"]] == ["bad"]
+    assert retried["status"] == "READY"
+    assert set(retried["reviews"]) == {"good", "bad"}
 
 
 def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path):

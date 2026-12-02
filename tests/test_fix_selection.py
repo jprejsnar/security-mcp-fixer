@@ -46,12 +46,18 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
 ):
     """Send the host ids and locations. Scanner bodies stay off that result."""
     # Arrange
-    engine = _ordered_engine(tmp_path, monkeypatch, job=2)
+    engine = _ordered_engine(tmp_path, monkeypatch, job=1)
+    engine.state.status = "PULLS_SUCCEEDED"
+    monkeypatch.setattr(
+        engine,
+        "create_security_branch",
+        Mock(return_value={"status": "BRANCH_CREATED"}),
+    )
     stored = {
         "id": "f1",
         "title": "lodash advisory",
         "severity": "high",
-        "category": "dependency_scanning",
+        "category": "sast",
         "component": "lodash",
         "installedVersion": "4.17.20",
         "location": {"file": "package-lock.json", "startLine": 10},
@@ -73,20 +79,26 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
     )
 
     # Act
+    early = server.list_security_findings(repo_root=str(tmp_path))
+    branch = server.create_security_branch(repo_root=str(tmp_path))
     result = server.list_security_findings(repo_root=str(tmp_path))
 
     # Assert
+    assert early["status"] == "JOB_ORDER_REQUIRED"
+    assert early["next_tool"] == "create_security_branch"
+    assert branch["next_tool"] == "list_security_findings"
     assert result["findings"] == [
         {
             "id": "f1",
             "title": "lodash advisory",
             "severity": "high",
-            "category": "dependency_scanning",
+            "category": "sast",
             "component": "lodash",
             "installedVersion": "4.17.20",
             "location": {"file": "package-lock.json", "startLine": 10},
         }
     ]
+    assert result["server_verified"] == {}
     assert result["note"] == server._FINDING_INDEX_NOTE
     assert engine.state.findings[0]["scannerEvidence"]["request"]["body"] == (
         "secret-body"
@@ -173,12 +185,15 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
     """Verify real MCP entry points initialize and advance the sequential run."""
     # Arrange
     engine = _engine(tmp_path)
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    monkeypatch.setattr(engine.git, "git_directory", lambda: git_dir)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setattr(
         engine, "run_prechecks", Mock(return_value={"status": "PRECHECK_PASSED"})
     )
     monkeypatch.setattr(
-        engine, "pull_main_twice", Mock(return_value={"status": "PULLED"})
+        engine, "pull_main_twice", Mock(return_value={"status": "PULLS_SUCCEEDED"})
     )
     monkeypatch.setattr(
         engine,
@@ -192,17 +207,20 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
     )
 
     # Act
-    server.run_prechecks(str(tmp_path))
+    prechecked = server.run_prechecks(str(tmp_path))
     denied = server.list_security_findings(repo_root=str(tmp_path))
-    server.pull_main_twice(str(tmp_path))
+    pulled = server.pull_main_twice(str(tmp_path))
     assert engine.state.workflow["current"] == 1
     server.create_security_branch(str(tmp_path))
     assert engine.state.workflow["current"] == 2
     server.list_security_findings(repo_root=str(tmp_path))
 
     # Assert
+    assert prechecked["next_tool"] == "pull_main_twice"
+    assert pulled["next_tool"] == "create_security_branch"
     assert denied["status"] == "JOB_ORDER_REQUIRED"
     assert engine.state.workflow["current"] == 3
+    engine.close()
     assert [item["status"] for item in engine.state.workflow["jobs"]] == [
         "FINISHED",
         "FINISHED",
@@ -213,6 +231,37 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
         "PENDING",
     ]
     engine.list_security_findings.assert_called_once()
+
+
+def test_server_verifies_package_findings_instead_of_one_host_call_each(
+    tmp_path, monkeypatch, caplog
+):
+    """Container findings need no host input; only a failure goes back to the host."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=3)
+    engine.state.findings += [
+        {"id": f"image-{index}", "category": "container_scanning"} for index in range(3)
+    ] + [{"id": "code", "category": "sast"}]
+    verified = []
+
+    def verify(finding_id):
+        """Record a deterministic decision, except for one unexpected failure."""
+        verified.append(finding_id)
+        if finding_id == "image-2":
+            raise RuntimeError("advisory client closed")
+        engine.state.decisions[finding_id] = {"decision": "MANUAL_REVIEW"}
+
+    monkeypatch.setattr(engine, "verify_security_finding", verify)
+
+    # Act
+    result = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
+
+    # Assert
+    assert sorted(verified) == ["image-0", "image-1", "image-2"]
+    assert result["status"] == "FINDING_REVIEW_REQUIRED"
+    assert result["finding_ids"] == ["image-2"]
+    assert "all in this turn" in result["message"]
+    assert "advisory client closed" in caplog.text
 
 
 @pytest.mark.parametrize(

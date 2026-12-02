@@ -240,7 +240,7 @@ def test_server_recovers_configuration_error(
     from gitlab_security_mcp import server
 
     receipt = re.compile(
-        r"^Run receipt status=(ERROR|PRECHECK_FAILED) "
+        r"^Run receipt status=(ERROR|RUN_OWNER_LOCK_ERROR) "
         r"finished=\d+ failed=\d+ skipped=\d+ archive=- "
         r"at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00$"
     )
@@ -271,12 +271,13 @@ def test_server_recovers_configuration_error(
         failed_receipts = [
             record.message
             for record in caplog.records
-            if record.message.startswith("Run receipt status=PRECHECK_FAILED ")
+            if record.message.startswith("Run receipt status=RUN_OWNER_LOCK_ERROR ")
         ]
         assert len(failed_receipts) == 1
         assert receipt.fullmatch(failed_receipts[0])
         assert "glpat-" not in failed_receipts[0]
-        assert other["status"] == "PRECHECK_FAILED"
+        assert other["status"] == "RUN_OWNER_LOCK_ERROR"
+        assert other["operation"] == "resolve Git directory"
         assert (
             server.get_run_status(repo_root=str(cloned_repo))["status"]
             == "PRECHECK_PASSED"
@@ -437,14 +438,21 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
     # Arrange
     import os
     import subprocess
+    import threading
 
+    session_timeout_seconds = 20
+    kill_wait_seconds = 5
     clients = (
         ("cursor", "2025-11-25"),
         ("vscode-copilot", "2025-03-26"),
     )
 
     def session(client_name: str, protocol: str) -> tuple[str, str]:
-        """Run one stdio handshake and return stdout and stderr text."""
+        """Run one stdio handshake and return stdout and stderr text.
+
+        Stdin stays open until both responses arrive, as a real client keeps
+        it; closing it early lets the SDK cancel the pending tools/list.
+        """
         initialize = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -472,16 +480,33 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
             env={**os.environ, "PROGRESS_CONSOLE": "off"},
             cwd=tmp_path,
         ) as process:
+            stderr_lines: list[str] = []
+            drain = threading.Thread(
+                target=lambda: stderr_lines.extend(process.stderr), daemon=True
+            )
+            drain.start()
+            deadline = threading.Timer(session_timeout_seconds, process.kill)
+            deadline.start()
             try:
-                stdout, stderr = process.communicate(
-                    "".join(json.dumps(message) + "\n" for message in messages),
-                    timeout=20,
+                process.stdin.write(
+                    "".join(json.dumps(message) + "\n" for message in messages)
                 )
+                process.stdin.flush()
+                received = []
+                for line in process.stdout:
+                    received.append(line)
+                    if line.strip() and json.loads(line).get("id") == tools["id"]:
+                        break
+                process.stdin.close()
+                received.extend(process.stdout)
+                assert process.wait(timeout=session_timeout_seconds) == 0
             finally:
+                deadline.cancel()
                 if process.poll() is None:
                     process.kill()
-                    process.communicate(timeout=5)
-        return stdout, stderr
+                    process.wait(timeout=kill_wait_seconds)
+                drain.join(timeout=kill_wait_seconds)
+        return "".join(received), "".join(stderr_lines)
 
     # Act
     results = [session(name, protocol) for name, protocol in clients]
@@ -496,7 +521,57 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
         assert "get_run_status" in names
         assert "complete_security_run" in names
         assert "serving stdio" in stderr
+        assert "MCP shutdown started" in stderr
+        assert "MCP shutdown finished" in stderr
         assert "\x1b[" not in stderr
+
+
+def test_server_lifespan_drains_owned_tasks_before_closing_engines(
+    tmp_path, monkeypatch
+):
+    """Wait for cancelled approval coroutines to persist their final state."""
+    # Arrange
+    import asyncio
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp import server
+
+    approval_cleaned_up = "approval cleaned up"
+    engine_closed = "engine closed"
+    console_closed = "console closed"
+    events = []
+    engine = Mock(repo_root=tmp_path)
+    engine.close.side_effect = lambda: events.append(engine_closed)
+    console = Mock()
+    console.close.side_effect = lambda: events.append(console_closed)
+    monkeypatch.setattr(server, "_engines", {tmp_path: engine})
+    monkeypatch.setattr(server, "_progress_console", console)
+    monkeypatch.setattr(server, "_desktop_approval_tasks", {})
+
+    async def exercise():
+        """Stop the lifespan while an owned approval is waiting."""
+        ready = asyncio.Event()
+
+        async def approval():
+            """Record cleanup only after yielding to the event loop."""
+            try:
+                ready.set()
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                events.append(approval_cleaned_up)
+
+        async with server._server_lifespan(server.mcp):
+            task = asyncio.create_task(approval())
+            server._desktop_approval_tasks["approval"] = task
+            await ready.wait()
+        assert task.cancelled()
+
+    # Act
+    asyncio.run(exercise())
+
+    # Assert
+    assert events == [approval_cleaned_up, engine_closed, console_closed]
 
 
 def test_non_git_precheck_does_not_persist_run_state(tmp_path, caplog):
@@ -1947,7 +2022,9 @@ def test_console_counts_findings_per_severity_in_processing_order(
             return await asyncio.to_thread(engine.verify_security_finding, finding_id)
 
         context = SimpleNamespace(
-            method="tools/call", session=SimpleNamespace(report_progress=report)
+            method="tools/call",
+            params={"name": "verify_security_finding"},
+            session=SimpleNamespace(report_progress=report),
         )
         return await server._progress_middleware(context, call_next)
 
@@ -1971,16 +2048,19 @@ def test_console_counts_findings_per_severity_in_processing_order(
         (results[0], *results[2:]), (1, 2, 3, 4, 5, 5), strict=True
     ):
         assert result["decision"] == "CHANGE_REQUIRED"
-        assert all(
-            f"Processing {ordinal} of 21 {label}" in text
-            for text in result["progress_output"]
-        )
+        (summary,) = result["progress_output"]
+        assert f"Processing {ordinal} of 21 {label}" in summary
+        assert "finished: CHANGE_REQUIRED" in summary
+        assert summary in notifications
     other_label = "lows" if severity != "low" else "criticals"
     assert all(
         f"Processing 1 of 1 {other_label}" in text
         for text in results[1]["progress_output"]
     )
+    full_failure_transcript_lines = 2
+    assert len(invalid["progress_output"]) == full_failure_transcript_lines
     assert all("Processing " not in text for text in invalid["progress_output"])
+    assert any("Assessing scanner category" in text for text in notifications)
     assert [call.args[0] for call in console.write.call_args_list] == notifications
 
 
@@ -3168,6 +3248,8 @@ def test_full_local_run_reports_every_required_section(cloned_repo):
     assert "## Skipped (require user input / not resolved by online lookups)" in human
     assert "ask:" in human
     assert report["git_diff_cached_empty"] is True
+    saved_report = json.loads(Path(report["json_report"]).read_text(encoding="utf-8"))
+    assert saved_report["run_status"] == report["status"] == status["status"]
     assert status["false_positives_count"] == 1
 
 
@@ -4203,3 +4285,30 @@ def test_tool_schema_compaction_preserves_validation_and_explicit_titles():
     }
     assert schema["title"] == "exampleArguments"
     assert schema["properties"]["repo_root"]["title"] == "Repo Root"
+
+
+def test_finding_index_lists_only_host_review_findings_and_counts_the_rest():
+    """Dependency rows cost host tokens for findings the server verifies itself."""
+    # Arrange
+    from gitlab_security_mcp import server
+
+    listed = {
+        "status": "OK",
+        "findings": [
+            {"id": "sast-1", "category": "sast", "location": {"file": "app.py"}},
+            {"id": "dep-1", "category": "dependency_scanning", "component": "lodash"},
+            {"id": "dep-2", "category": "dependency_scanning", "component": "qs"},
+            {"id": "img-1", "category": "container_scanning", "component": "tar"},
+        ],
+    }
+
+    # Act
+    result = server._index_listed_findings(listed)
+
+    # Assert
+    assert [row["id"] for row in result["findings"]] == ["sast-1"]
+    assert result["findings"][0]["location"] == {"file": "app.py"}
+    assert result["server_verified"] == {
+        "dependency_scanning": 2,
+        "container_scanning": 1,
+    }

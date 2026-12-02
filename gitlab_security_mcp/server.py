@@ -15,6 +15,7 @@ import sys
 import threading
 import zipfile
 from collections import deque
+from collections.abc import AsyncGenerator
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import partial, wraps
@@ -58,6 +59,7 @@ from gitlab_security_mcp.engine import (
     Engine,
     _workspace_checkout,
 )
+from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.progress import publish as publish_editor_progress
 from gitlab_security_mcp.progress_extension import (
     install_progress_extension,
@@ -92,7 +94,7 @@ from gitlab_security_mcp.software_audit import (
     render_audit_prompt,
 )
 from gitlab_security_mcp.source_findings import SourceReview
-from gitlab_security_mcp.state import RunState
+from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     attach_server_log,
@@ -189,7 +191,8 @@ resolve_interrupted_run with that answer. After RUN_RESUMED call its next_tool;
 after PRIOR_RUN_ABORTED the user can start a new run.
 A request to run gitlab-security on this repo uses seven sequential jobs:
 1. Pre-checks: run_prechecks, pull_main_twice, create_security_branch.
-2. Download: list_security_findings.
+2. Download: call list_security_findings only after create_security_branch
+   returns BRANCH_CREATED.
 3. Package updates: assess package findings, select_package_version, then
    select_security_fixes shows only frontend/backend package updates. Execute
    only human selections and validate before complete_security_run.
@@ -209,13 +212,16 @@ A request to run gitlab-security on this repo uses seven sequential jobs:
    substitute the job 5 production build. Send current item/stage via progress.message.
 7. Generate and display the final unresolved-remediation Markdown, including
    package current/target versions and blockers, plus unsuccessful code attempts.
+   For SQE diagnostics, share the generated log_archive.path if archived, not
+   a ZIP of the checkout's .security-mcp folder.
 Use complete_security_run to advance one job at a time; it returns the next
 handoff. Never combine package and source selections or overlap jobs.
 A precheck, branch,
 or execution blocker stops edits, not reporting. A package with no safe release
 stays unresolved; continue other findings, save reports, and offer the audit.
 Each tool description is the procedure for that step.
-Use verify_security_finding for every finding. The cited file is in that
+Call verify_security_finding only for ids a FINDING_REVIEW_REQUIRED result
+   lists; the server verifies package findings itself. The cited file is in that
    result. Do not open it again. Open a caller only when the result does not
    include it. A false-positive reason is at most
    2 everyday sentences about why the warning does not apply.
@@ -375,6 +381,7 @@ _LOG_PROGRESS_CONSOLE_OPEN_FAILED = (
 _CREATE_NEW_CONSOLE = 0x10
 _MAX_PROGRESS_TEXT = 2000
 _MAX_QUEUED_PROGRESS_MESSAGES = 64
+_PROGRESS_DELIVERY_TIMEOUT_SECONDS = 1
 _AUDIT_FILES_PAGE_SIZE = 20
 # A batch is a set of related files (same folder) small enough for a real
 # per-file checklist pass, with room left to open callers outside the batch.
@@ -434,6 +441,24 @@ _LOG_GIT_REVISION_UNREADABLE = (
 _LOG_AUDIT_ITEMS_NOT_COLLECTED = "Audit-item checkboxes were not collected: %s"
 _LOG_SERVING_STDIO = "gitlab-security-mcp %s serving stdio"
 _LOG_SHUTDOWN_CLOSE_FAILED = "Could not close the engine during server shutdown"
+_LOG_SHUTDOWN_STARTED = "MCP shutdown started; cancelling %s owned background task(s)"
+_LOG_SHUTDOWN_FINISHED = "MCP shutdown finished"
+_LOG_SHUTDOWN_TASK_FAILED = "Owned background task failed during MCP shutdown"
+_TOOL_RUN_PRECHECKS = "run_prechecks"
+_TOOL_PULL_MAIN_TWICE = "pull_main_twice"
+_PRECHECK_STEP_TOOLS = frozenset({_TOOL_RUN_PRECHECKS, _TOOL_PULL_MAIN_TWICE})
+_TOOL_LIST_SECURITY_FINDINGS = "list_security_findings"
+_TOOL_VERIFY_SECURITY_FINDING = "verify_security_finding"
+_STATUS_ERROR = "ERROR"
+_STATUS_OK = "OK"
+_STATUS_REMEDIATION_RUNNING = "REMEDIATION_RUNNING"
+_STATUS_BRANCH_CREATED = "BRANCH_CREATED"
+_PROGRESS_FINISHED = "FINISHED"
+_TERMINAL_STATUS_SUFFIXES = ("_FAILED", "_INCOMPLETE")
+_WINDOWS_OS_NAME = "nt"
+_LOG_SHUTDOWN_CONSOLE_FAILED = (
+    "Could not close the progress console during server shutdown"
+)
 _LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -1216,7 +1241,7 @@ async def _progress_middleware(
             if status == "RUNNING":
                 if not _publish_audit_activity(selected):
                     workflow.activity(selected, text)
-        elif root and name == "run_prechecks":
+        elif root and name == _TOOL_RUN_PRECHECKS:
             _editor_progress(
                 Path(root).expanduser().resolve(),
                 editor_task,
@@ -1297,17 +1322,26 @@ async def _progress_middleware(
             result.structured_content if isinstance(result, CallToolResult) else result
         )
         status = payload.get("status", "") if isinstance(payload, dict) else ""
+        ownership_blocked = status in (
+            run_recovery.RUN_ACTIVE_ELSEWHERE,
+            run_recovery.RUN_OWNER_LOCK_ERROR,
+        )
         tool_outcome = (
             "FAILED"
-            if status == "ERROR"
+            if status == _STATUS_ERROR
+            or ownership_blocked
             or (isinstance(result, CallToolResult) and result.is_error)
-            else "FINISHED"
+            else _PROGRESS_FINISHED
         )
-        terminal = (isinstance(result, CallToolResult) and result.is_error) or (
-            isinstance(status, str)
-            and (
-                status in {"REPORT_GENERATED", "ERROR"}
-                or status.endswith(("_FAILED", "_INCOMPLETE"))
+        terminal = (
+            ownership_blocked
+            or (isinstance(result, CallToolResult) and result.is_error)
+            or (
+                isinstance(status, str)
+                and (
+                    status in {REPORT_GENERATED, _STATUS_ERROR}
+                    or status.endswith(_TERMINAL_STATUS_SUFFIXES)
+                )
             )
         )
         if isinstance(payload, dict):
@@ -1335,7 +1369,7 @@ async def _progress_middleware(
         editor_update(latest, tool_outcome)
         progress_sink.reset(token)
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(_PROGRESS_DELIVERY_TIMEOUT_SECONDS):
                 await asyncio.sleep(0)
                 await messages.join()
         except TimeoutError:
@@ -1352,7 +1386,15 @@ async def _progress_middleware(
             if console is not None:
                 await asyncio.to_thread(console.close)
     if transcript:
-        output = list(transcript)
+        if (
+            name == _TOOL_VERIFY_SECURITY_FINDING
+            and tool_outcome == _PROGRESS_FINISHED
+            and isinstance(payload, dict)
+            and payload.get("decision")
+        ):
+            output = [transcript[-1]]
+        else:
+            output = list(transcript)
         if isinstance(result, dict):
             result["progress_output"] = output
         elif isinstance(result, CallToolResult):
@@ -1372,10 +1414,20 @@ async def _progress_middleware(
     return result
 
 
+@contextlib.asynccontextmanager
+async def _server_lifespan(_server: MCPServer) -> AsyncGenerator[dict[str, Any], None]:
+    """Run shutdown while the SDK event loop still owns the background tasks."""
+    try:
+        yield {}
+    finally:
+        await _shutdown()
+
+
 mcp = _CompactMCPServer(
     "gitlab-security-mcp",
     instructions=INSTRUCTIONS,
     version=__version__,
+    lifespan=_server_lifespan,
     middleware=[_progress_middleware],
 )
 # One engine per checkout. The registry lock covers only map updates.
@@ -1403,6 +1455,48 @@ def _close_engine() -> None:
             failures.append(exc)
     if failures:
         raise failures[0]
+
+
+def _close_server_resources() -> None:
+    """Close engines and console independently, including on startup failure."""
+    global _progress_console
+    try:
+        _close_engine()
+    except Exception:
+        logger.exception(_LOG_SHUTDOWN_CLOSE_FAILED)
+    with _progress_console_lock:
+        console = _progress_console
+        _progress_console = None
+    if console is not None:
+        try:
+            console.close()
+        except Exception:
+            logger.exception(_LOG_SHUTDOWN_CONSOLE_FAILED)
+
+
+async def _shutdown() -> None:
+    """Stop and await owned work before closing clients and releasing run locks."""
+    heartbeats = tuple(task for _, task in _audit_activity_tasks.values())
+    owners = (
+        *_desktop_fix_selection_tasks.values(),
+        *_desktop_approval_tasks.values(),
+        *_desktop_audit_tasks.values(),
+    )
+    tasks = set(heartbeats + owners)
+    logger.info(_LOG_SHUTDOWN_STARTED, len(tasks))
+    for task in tasks:
+        task.cancel()
+    try:
+        if tasks:
+            for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(outcome, BaseException) and not isinstance(
+                    outcome, asyncio.CancelledError
+                ):
+                    logger.error(_LOG_SHUTDOWN_TASK_FAILED, exc_info=outcome)
+    finally:
+        _audit_activity_tasks.clear()
+        await asyncio.to_thread(_close_server_resources)
+    logger.info(_LOG_SHUTDOWN_FINISHED)
 
 
 atexit.register(_close_engine)
@@ -1482,8 +1576,11 @@ def _resolve_recovery(
     selected = _engine_for(repo_root)
     with _resume_notices_lock:
         _resume_notices.pop(selected.repo_root, None)
-    if run_recovery.interrupted_run(selected.repo_root) is None:
+    notice = run_recovery.interrupted_run(selected.repo_root)
+    if notice is None:
         result = {**_NO_INTERRUPTED_RUN, "repo_root": str(selected.repo_root)}
+    elif notice["status"] != run_recovery.PRIOR_RUN_INTERRUPTED:
+        result = notice
     elif action == "continue":
         result = run_recovery.resume_run(selected)
     else:
@@ -1519,7 +1616,10 @@ def _recovery_notice(name: object, arguments: object) -> dict[str, Any] | None:
             return None
         with _resume_notices_lock:
             notice = _resume_notices.pop(root, None)
-        if notice is not None:
+        if (
+            notice is not None
+            and notice["status"] == run_recovery.PRIOR_RUN_INTERRUPTED
+        ):
             logger.info(_LOG_RECOVERY_NOTICE_DELIVERED, root, name)
             return notice
         notice = run_recovery.interrupted_run(root)
@@ -1542,7 +1642,7 @@ def _offer_recovery_window() -> None:
         if root is None or not desktop_approval.available():
             return
         info = run_recovery.interrupted_run(root)
-        if info is None:
+        if info is None or info["status"] != run_recovery.PRIOR_RUN_INTERRUPTED:
             return
         choices = [
             choice
@@ -1568,18 +1668,32 @@ def _offer_recovery_window() -> None:
 
 
 _FINDING_INDEX_NOTE = (
-    "Read-only index of active findings. Descriptions, solutions, and scanner "
-    "bodies stay on the server. Call verify_security_finding with one id to "
-    "load that record."
+    "Read-only index of findings that need host source review. Descriptions, "
+    "solutions, and scanner bodies stay on the server. Dependency, container, "
+    "and other scanner findings are only counted in server_verified: "
+    "select_security_fixes verifies them on the server and names any id it "
+    "could not decide. Call verify_security_finding with one listed id to load "
+    "that record."
 )
 _FINDING_INDEX_LOCATION_KEYS = ("file", "startLine", "endLine", "image")
+_UNKNOWN_FINDING_CATEGORY = "unknown"
 
 
 def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
-    """Return ids and locations. The engine keeps the full finding records."""
+    """List host-review ids and locations; count the findings the server verifies.
+
+    One row per dependency finding cost the host about 110 tokens each for
+    findings it never acts on individually.
+    """
     rows = []
+    server_verified: dict[str, int] = {}
     for finding in result.get("findings") or []:
         if not isinstance(finding, dict):
+            continue
+        category = finding.get("category")
+        if category not in _HOST_REVIEW_CATEGORIES:
+            key = str(category or _UNKNOWN_FINDING_CATEGORY)
+            server_verified[key] = server_verified.get(key, 0) + 1
             continue
         location = finding.get("location") or {}
         rows.append(
@@ -1587,7 +1701,7 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
                 "id": finding.get("id"),
                 "title": finding.get("title"),
                 "severity": finding.get("severity"),
-                "category": finding.get("category"),
+                "category": category,
                 "component": finding.get("component"),
                 "installedVersion": finding.get("installedVersion"),
                 "location": {
@@ -1598,7 +1712,12 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
                 },
             }
         )
-    return {**result, "findings": rows, "note": _FINDING_INDEX_NOTE}
+    return {
+        **result,
+        "findings": rows,
+        "server_verified": server_verified,
+        "note": _FINDING_INDEX_NOTE,
+    }
 
 
 def _run(
@@ -1613,8 +1732,8 @@ def _run(
         stages = {
             "pull_main_twice": (JOB_PRECHECKS,),
             "create_security_branch": (JOB_PRECHECKS,),
-            "list_security_findings": (JOB_DOWNLOAD,),
-            "verify_security_finding": (JOB_PACKAGES, JOB_FALSE_POSITIVES),
+            _TOOL_LIST_SECURITY_FINDINGS: (JOB_DOWNLOAD,),
+            _TOOL_VERIFY_SECURITY_FINDING: (JOB_PACKAGES, JOB_FALSE_POSITIVES),
             "select_package_version": (JOB_PACKAGES,),
             "qualify_package_update": (JOB_PACKAGES,),
             "apply_minimal_fix": (JOB_PACKAGES, JOB_SOURCE),
@@ -1629,7 +1748,7 @@ def _run(
         if blocked:
             return blocked
         if (
-            tool_name == "run_prechecks"
+            tool_name == _TOOL_RUN_PRECHECKS
             and selected.state.workflow
             and selected.state.workflow["current"] not in {JOB_PRECHECKS, JOB_REPORT}
         ):
@@ -1641,8 +1760,19 @@ def _run(
             "run_validation_matrix",
         }:
             return selected.run_approved_fix(tool_name, *args, **kwargs)
+        if tool_name == _TOOL_RUN_PRECHECKS:
+            owner_blocker = run_recovery.claim_run(selected.repo_root, selected.git)
+            if owner_blocker:
+                _log_run_receipt(owner_blocker["status"], selected.state.workflow)
+                return {**owner_blocker, "no_changes_attempted": True}
         result = getattr(selected, tool_name)(*args, **kwargs)
-        if tool_name == "run_prechecks" and result["status"] != "REMEDIATION_RUNNING":
+        next_step = workflow.precheck_next_tool(result.get("status", ""))
+        if next_step is not None and tool_name in _PRECHECK_STEP_TOOLS:
+            result["next_tool"] = next_step
+        if (
+            tool_name == _TOOL_RUN_PRECHECKS
+            and result["status"] != _STATUS_REMEDIATION_RUNNING
+        ):
             workflow.start(selected)
             if result["status"] != "PRECHECK_PASSED":
                 selected.state.workflow["blocked"] = (
@@ -1656,16 +1786,20 @@ def _run(
         elif selected.state.workflow:
             if (
                 tool_name == "create_security_branch"
-                and result["status"] == "BRANCH_CREATED"
+                and result["status"] == _STATUS_BRANCH_CREATED
             ):
                 workflow.advance(selected)
-            elif tool_name == "list_security_findings" and result["status"] == "OK":
+                result["next_tool"] = _TOOL_LIST_SECURITY_FINDINGS
+            elif (
+                tool_name == _TOOL_LIST_SECURITY_FINDINGS
+                and result["status"] == _STATUS_OK
+            ):
                 workflow.advance(selected)
                 result = _index_listed_findings(result)
             elif tool_name in {
                 "pull_main_twice",
                 "create_security_branch",
-                "list_security_findings",
+                _TOOL_LIST_SECURITY_FINDINGS,
             } and (result["status"] == "ERROR" or result["status"].endswith("_FAILED")):
                 selected.state.workflow["blocked"] = (
                     result.get("reason") or result.get("error") or result["status"]
@@ -1714,7 +1848,7 @@ def run_prechecks(repo_root: str | None = None) -> dict[str, Any]:
 
     Pass the absolute application repo_root. On DNS failure, connect to VPN and retry.
     """
-    return _run("run_prechecks", repo_root=repo_root)
+    return _run(_TOOL_RUN_PRECHECKS, repo_root=repo_root)
 
 
 @mcp.tool(
@@ -1758,7 +1892,22 @@ def list_security_findings(
     project_id: str | None = None, repo_root: str | None = None
 ) -> dict[str, Any]:
     """Job 2: download GitLab findings; infer project from origin. Verify branch-resolution claims locally."""
-    return _run("list_security_findings", project_id, repo_root=repo_root)
+    return _run(_TOOL_LIST_SECURITY_FINDINGS, project_id, repo_root=repo_root)
+
+
+_WORKFLOW_SOURCE = "source"
+_DECISION_SOURCE_REVIEW_REQUIRED = "SOURCE_REVIEW_REQUIRED"
+# After an accepted review the host already holds the steps and cited source.
+_REVIEWED_WORKFLOW_KEYS = ("status", "location", "languages", "documentation")
+
+
+def _compact_reviewed_workflow(result: dict[str, Any]) -> None:
+    """Drop instructions and source the host received with its first call."""
+    workflow = result.get("source_workflow")
+    if isinstance(workflow, dict):
+        result["source_workflow"] = {
+            key: workflow[key] for key in _REVIEWED_WORKFLOW_KEYS if key in workflow
+        }
 
 
 @mcp.tool(
@@ -1774,12 +1923,16 @@ async def verify_security_finding(
     """Return a finding decision, evidence and pending-review instructions. Read cited code, callers and inputs. source_review.reason: <=2 everyday sentences, <=400 chars. HOST_REVIEW_REQUIRED is unfinished."""
     result = await asyncio.to_thread(
         _run,
-        "verify_security_finding",
+        _TOOL_VERIFY_SECURITY_FINDING,
         finding_id,
         repo_root=repo_root,
         source_review=source_review.model_dump() if source_review is not None else None,
     )
-    if source_review is not None or result.get("decision") != "SOURCE_REVIEW_REQUIRED":
+    if source_review is not None:
+        if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
+            _compact_reviewed_workflow(result)
+        return result
+    if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
         return result
     if not (result.get("source_workflow") or {}).get("source"):
         result["ai_source_review"] = {"status": "FAILED", "reason": result["reason"]}
@@ -1806,8 +1959,10 @@ async def verify_security_finding(
             "status": "HOST_REVIEW_REQUIRED",
             "reason": reason,
             "cited_source": cited_lines(cited, cited["content"]),
-            "next_tool": "verify_security_finding",
+            "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
         }
+        # cited_source carries the same validated lines; send them once.
+        (result.get("source_workflow") or {}).pop(_WORKFLOW_SOURCE, None)
         return result
     except (OSError, ValueError) as exc:
         reason = (
@@ -2350,6 +2505,63 @@ async def _open_fix_selection(
             await dialog.close()
 
 
+# These categories need the host AI's source review; others are decided on the server.
+_HOST_REVIEW_CATEGORIES = frozenset(
+    {"sast", "secret_detection", "dast", "coverage_fuzzing", "api_fuzzing"}
+)
+_STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
+_FINDING_REVIEW_MESSAGE = (
+    "Call verify_security_finding for each id, all in this turn; do not end the "
+    "turn between ids. The cited file is in that result. Do not open it again. "
+    "Open a caller only when the result does not include it. Unknown "
+    "reachability is not a false positive."
+)
+_LOG_SERVER_VERIFICATION = (
+    "Server verified %s finding(s) on %s without host calls; %s still need the "
+    "host; %s source finding(s) await host review"
+)
+_SERVER_VERIFICATION = "server-side verification of finding {}"
+
+
+def _verify_on_server(selected: Engine, finding_id: str) -> None:
+    """Assess one finding on a worker. A failure leaves it for the host to verify."""
+    try:
+        selected.verify_security_finding(finding_id)
+    except Exception as exc:
+        log_unexpected(exc, _SERVER_VERIFICATION.format(finding_id))
+
+
+async def _verify_without_host(selected: Engine) -> None:
+    """Assess unassessed findings that need no host input, concurrently.
+
+    One host round trip per finding spent AI tokens on deterministic work and
+    let the host stop partway through a long list.
+    """
+    state = selected.state
+    pending = [
+        item["id"]
+        for item in state.findings
+        if item.get("category") not in _HOST_REVIEW_CATEGORIES
+        and item["id"] not in state.decisions
+    ]
+    if not pending:
+        return
+    await asyncio.to_thread(map_ordered, partial(_verify_on_server, selected), pending)
+    remaining = sum(finding_id not in state.decisions for finding_id in pending)
+    host_review = sum(
+        item.get("category") in _HOST_REVIEW_CATEGORIES
+        and item["id"] not in state.decisions
+        for item in state.findings
+    )
+    logger.info(
+        _LOG_SERVER_VERIFICATION,
+        len(pending) - remaining,
+        selected.repo_root,
+        remaining,
+        host_review,
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Select security issues to fix",
@@ -2370,24 +2582,19 @@ async def select_security_fixes(
         return blocked
     job = selected.state.workflow.get("current")
     if job == JOB_PACKAGES:
+        await _verify_without_host(selected)
         missing = [
             item["id"]
             for item in selected.state.findings
-            if item.get("category")
-            not in {
-                "sast",
-                "secret_detection",
-                "dast",
-                "coverage_fuzzing",
-                "api_fuzzing",
-            }
+            if item.get("category") not in _HOST_REVIEW_CATEGORIES
             and item["id"] not in selected.state.decisions
         ]
         if missing:
             return {
-                "status": "FINDING_REVIEW_REQUIRED",
+                "status": _STATUS_FINDING_REVIEW_REQUIRED,
                 "finding_ids": missing,
-                "next_tool": "verify_security_finding",
+                "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
+                "message": _FINDING_REVIEW_MESSAGE,
             }
     native = desktop_approval.available()
     protocol = ctx.protocol_version
@@ -3265,11 +3472,13 @@ async def _continue_workflow(
         )
         job = JOB_FALSE_POSITIVES
     if job == JOB_FALSE_POSITIVES:
+        await _verify_without_host(selected)
         missing = [
             item["id"]
             for item in state.findings
             if item["id"] not in state.decisions
-            or state.decisions[item["id"]].get("decision") == "SOURCE_REVIEW_REQUIRED"
+            or state.decisions[item["id"]].get("decision")
+            == _DECISION_SOURCE_REVIEW_REQUIRED
         ]
         if missing:
             workflow.activity(
@@ -3278,10 +3487,10 @@ async def _continue_workflow(
                 status="WAITING_FOR_AI",
             )
             return {
-                "status": "FINDING_REVIEW_REQUIRED",
+                "status": _STATUS_FINDING_REVIEW_REQUIRED,
                 "finding_ids": missing,
-                "next_tool": "verify_security_finding",
-                "message": "Call verify_security_finding for each id. The cited file is in that result. Do not open it again. Open a caller only when the result does not include it. Unknown reachability is not a false positive.",
+                "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
+                "message": _FINDING_REVIEW_MESSAGE,
             }
         if not state.false_positive_approval_form:
             review = await submit_false_positive_approvals(ctx, str(selected.repo_root))
@@ -3422,7 +3631,10 @@ async def _complete_legacy(
         message = "The server is executing the approved package batch. Do not duplicate its edits, checks or completion."
         return CallToolResult(
             content=[TextContent(text=message)],
-            structuredContent={"status": "REMEDIATION_RUNNING", "message": message},
+            structuredContent={
+                "status": _STATUS_REMEDIATION_RUNNING,
+                "message": message,
+            },
         )
     if selection.get("status") in {"REQUESTED", "AWAITING_HUMAN"}:
         message = "Wait for the human's open fix-selection window. Approved, reviewed packages and documented configuration line fixes continue automatically; other selected source fixes remain host-led. Do not poll or reopen."
@@ -4203,7 +4415,7 @@ def _software_audit_blocked(engine: Engine) -> dict[str, Any] | None:
         "RUNNING",
     }:
         return {
-            "status": "REMEDIATION_RUNNING",
+            "status": _STATUS_REMEDIATION_RUNNING,
             "message": "Wait until the approved package batch finishes. Do not start the software audit yet.",
         }
     if (
@@ -5389,7 +5601,6 @@ def resolve_interrupted_run(
 
 def main() -> None:
     """Serve MCP tools over stdio until the client disconnects."""
-    global _progress_console
     _install_host_logging()
     logger.info(_LOG_SERVING_STDIO, __version__)
     # A second window must speak MCP while another window still holds the install lock.
@@ -5408,21 +5619,22 @@ def main() -> None:
     # SIGTERM; run the same cleanup as Ctrl+C instead of dying mid-write. On
     # Windows termination cannot be caught, so the server-lifetime job object
     # ends helper windows and children instead.
-    if os.name != "nt":
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
+    previous_sigterm = None
+    if (
+        os.name != _WINDOWS_OS_NAME
+        and threading.current_thread() is threading.main_thread()
+    ):
+        previous_sigterm = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         mcp.run(transport="stdio")
     except KeyboardInterrupt:
         logger.info(_LOG_SERVER_INTERRUPTED)
     finally:
         try:
-            _close_engine()
-        except Exception:
-            logger.exception(_LOG_SHUTDOWN_CLOSE_FAILED)
+            _close_server_resources()
         finally:
-            if _progress_console is not None:
-                _progress_console.close()
-                _progress_console = None
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

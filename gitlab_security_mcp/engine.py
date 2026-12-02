@@ -33,6 +33,9 @@ from gitlab_security_mcp.advisory import (
 )
 from gitlab_security_mcp.alpine_packages import AlpinePackages, ApkPins
 from gitlab_security_mcp.commands import (
+    GRADLE_DEPENDENCIES,
+    GRADLE_NO_DAEMON,
+    GRADLE_SHOW_ALL_WARNINGS,
     CommandRunner,
     progress_sink,
     resolve_tool,
@@ -50,6 +53,7 @@ from gitlab_security_mcp.manifests import (
     GradleReport,
     PackageHit,
     detect_stack,
+    gradle_deprecation_warnings,
     gradle_report_package,
     iter_files,
     java_project_root,
@@ -69,7 +73,9 @@ from gitlab_security_mcp.qualification import (
     PACKAGE_ECOSYSTEMS,
     backup_dependency_files,
     capture_version_alignment,
+    changed_dependency_files,
     dependency_file_hashes,
+    license_review_problems,
     load_policy,
     package_script_hashes,
     render_version_alignment,
@@ -93,7 +99,7 @@ from gitlab_security_mcp.source_findings import (
     audit_false_positive_comment,
     pending_source_reviews,
 )
-from gitlab_security_mcp.state import RunState
+from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
     GIT_OPERATION_FAILURES,
     PROGRESS_PUBLISH_FAILURES,
@@ -150,11 +156,24 @@ _RAISE_LATEST_ELIGIBLE_TARGET_IS_AFFECTED = "Latest eligible target {} is affect
 _RAISE_TARGET_ADVISORY_PACKAGE_MISMATCH = "Target advisory evidence does not match the requested package; manual investigation required"
 # qualify_package_update is refused until the human selects, so reviews must travel
 # with select_security_fixes; a stored review from an earlier call is still reused.
+# A retry needs only what the review must match; the host already holds the rest.
+_REVIEW_RETRY_PLAN_KEYS = (
+    "ecosystem",
+    "manager",
+    "package",
+    "installed",
+    "target",
+    "files",
+)
+_PROBLEM_SEPARATOR = " "
+# A review that passed in a batch with other rejected reviews; reused on retry.
+_ACCEPTED_PACKAGE_REVIEW = "acceptedPackageReview"
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
     "Before the unchecked selection form opens, write one review per listed finding "
     "in the qualification review schema from the server instructions (official docs, "
     "framework/API compatibility, license terms), then call select_security_fixes with "
-    "package_reviews keyed by finding ID. Each listed reason names every missing piece. "
+    "package_reviews keyed by finding ID. Send reviews only for the listed findings; "
+    "accepted reviews are kept. Each listed reason names every missing piece. "
     "Do not call qualify_package_update now: it is refused until the human selects, and "
     "the Windows form qualifies, applies, and validates the selected updates itself. "
     "For a package that cannot safely qualify, send its exact ecosystem/package/target "
@@ -338,7 +357,7 @@ AFTER_BRANCH = {
     "VALIDATION_COMPLETE",
     "VALIDATION_INCOMPLETE",
     "VALIDATION_FAILED",
-    "REPORT_GENERATED",
+    REPORT_GENERATED,
 }
 
 PROGRESS_SEVERITIES = {
@@ -362,15 +381,28 @@ def _workspace_checkout() -> Path | None:
     return None
 
 
-def _package_review_problems(plan: dict, review: dict) -> list[str]:
-    """Report every independent review gap at once so the host needs one retry."""
+def _package_review_problems(
+    plan: dict, review: dict, *, license_required: bool
+) -> list[str]:
+    """Report every independent review gap at once so the host needs one retry.
+
+    Without a corporate policy file the review's license terms are the approval,
+    so their gaps are reported here too, not discovered on a later retry.
+    """
     problems = []
     for check in (review_package, functools.partial(review_manager_guidance, plan)):
         try:
             check(review)
         except (ValueError, TypeError) as exc:
             problems.append(str(exc))
+    if license_required:
+        problems.extend(license_review_problems(review))
     return problems
+
+
+def _review_retry_plan(plan: dict) -> dict:
+    """Return the plan identity a review must match, not evidence the host already has."""
+    return {key: deepcopy(plan[key]) for key in _REVIEW_RETRY_PLAN_KEYS if key in plan}
 
 
 def _progress_severity(finding: dict) -> str:
@@ -1244,6 +1276,7 @@ class Engine:
         finding["assessment"] = assessment
         finding["proposedFix"] = proposed
         finding.pop("packageQualification", None)
+        finding.pop(_ACCEPTED_PACKAGE_REVIEW, None)
         finding["evidence"] = evidence
         finding.pop("sourceReview", None)
         if isinstance(source_review, dict) and (
@@ -1700,6 +1733,7 @@ class Engine:
         prepared = {}
         warnings = {}
         required = []
+        license_required = self._license_review_required()
         for item in candidates:
             finding = self._finding(item["id"]) or {}
             plan = finding.get("proposedFix") or {}
@@ -1719,7 +1753,9 @@ class Engine:
                 continue
             review = reviews.get(item["id"])
             if not isinstance(review, dict):
-                stored = (finding.get("packageQualification") or {}).get("review")
+                stored = (finding.get("packageQualification") or {}).get(
+                    "review"
+                ) or finding.get(_ACCEPTED_PACKAGE_REVIEW)
                 if isinstance(stored, dict):
                     review = stored
             try:
@@ -1728,10 +1764,12 @@ class Engine:
                     for key in ("ecosystem", "package", "target")
                 ):
                     raise ValueError(
-                        " ".join(
+                        _PROBLEM_SEPARATOR.join(
                             [
                                 _RAISE_PROVIDE_THE_COMPLETE_COMPATIBILITY_LICENSE_REVIEW_FOR_THIS,
-                                *_package_review_problems(plan, {}),
+                                *_package_review_problems(
+                                    plan, {}, license_required=license_required
+                                ),
                             ]
                         )
                     )
@@ -1744,11 +1782,17 @@ class Engine:
                             _RAISE_A_BLOCKED_PACKAGE_REQUIRES_AN_EXPLICIT_EVIDENCE_BASED
                         )
                     prepared[item["id"]] = deepcopy(review)
+                    finding[_ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
                     continue
-                problems = _package_review_problems(plan, review)
+                problems = _package_review_problems(
+                    plan, review, license_required=license_required
+                )
+                try:
+                    review_major_upgrade(self.repo_root, plan, review)
+                except ValueError as exc:
+                    problems.append(str(exc))
                 if problems:
-                    raise ValueError(" ".join(problems))
-                review_major_upgrade(self.repo_root, plan, review)
+                    raise ValueError(_PROBLEM_SEPARATOR.join(problems))
                 policy = self._package_policy(plan, review)
                 self._require_package_version(plan)
                 warnings[item["id"]] = policy.get("warnings", [])
@@ -1757,13 +1801,15 @@ class Engine:
                 required.append(
                     {
                         "finding_id": item["id"],
-                        "plan": deepcopy(plan),
+                        "plan": _review_retry_plan(plan),
                         "reason": str(exc),
                         "manager_documentation": manager_documentation(plan),
                     }
                 )
             else:
                 prepared[item["id"]] = deepcopy(review)
+                # A later retry may resend only the rejected reviews.
+                finding[_ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
         if required:
             self._remember()
             return {
@@ -3626,14 +3672,14 @@ class Engine:
             diff_stat = f"Could not read git diff: {exc}"
         written = write_report(
             self.repo_root,
-            self.state,
+            replace(self.state, status=REPORT_GENERATED),
             staged=staged,
             diff_stat=diff_stat,
             diff_files=diff_files,
         )
         self.state.report_path = written["human_report"]
         self.state.json_report_path = written["json_report"]
-        self.state.status = "REPORT_GENERATED"
+        self.state.status = written["status"]
         self._remember()
         return written
 
@@ -3745,10 +3791,14 @@ class Engine:
             if (
                 receipt.get("plan") == proposed
                 and expected
-                and dependency_file_hashes(self.repo_root, expected) == expected
+                and not changed_dependency_files(self.repo_root, expected)
             ):
                 return change
         return None
+
+    def _license_review_required(self) -> bool:
+        """Without a corporate policy file, the review's own license terms are the approval."""
+        return not (self._package_policy_required or self.package_policy_path.exists())
 
     def _package_policy(self, plan: dict, review: dict) -> dict:
         """Enforce configured/existing policy, otherwise require license review."""
@@ -3774,7 +3824,7 @@ class Engine:
             raise ValueError(
                 _RAISE_PAID_OR_RESTRICTED_LICENSE_AUTOMATIC_UPGRADE_BLOCKED_FLAG
             )
-        if self._package_policy_required or self.package_policy_path.exists():
+        if not self._license_review_required():
             policy = load_policy(self.repo_root, self.package_policy_path, plan)
         else:
             policy = reviewed_license_policy(self.repo_root, plan, review)
@@ -3991,7 +4041,12 @@ class Engine:
                 "configuration": configuration or "all",
                 "status": "UNRESOLVED",
             }
-            argv = [tool, "--no-daemon", "dependencies"]
+            argv = [
+                tool,
+                GRADLE_NO_DAEMON,
+                GRADLE_SHOW_ALL_WARNINGS,
+                GRADLE_DEPENDENCIES,
+            ]
             if configuration is not None:
                 argv.extend(["--configuration", configuration])
             result = self.runner.run(
@@ -4056,8 +4111,13 @@ class Engine:
                     }
                     for coordinate, scopes in parsed.versions.items()
                 }
-            if parsed.warnings:
-                row["warnings"] = parsed.warnings
+            warnings = list(
+                dict.fromkeys(
+                    [*parsed.warnings, *gradle_deprecation_warnings(result.stderr)]
+                )
+            )
+            if warnings:
+                row["warnings"] = warnings
             self._gradle_reports[key] = (
                 before,
                 parsed,

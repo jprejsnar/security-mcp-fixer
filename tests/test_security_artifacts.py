@@ -508,3 +508,39 @@ def test_archive_tolerates_live_progress_updates_while_zipping(tmp_path, monkeyp
     assert result["status"] == "ARCHIVED"
     assert not log.exists()
     assert progress.is_file()
+
+
+def test_archive_copies_only_this_checkouts_run_from_the_shared_spool(
+    tmp_path, monkeypatch, server_spool
+):
+    """One process serving two checkouts must not leak the first run into the second ZIP."""
+    # Arrange
+    import zipfile
+    from datetime import UTC, datetime
+
+    from gitlab_security_mcp import security_artifacts, util
+
+    other, checkout = tmp_path / "other", tmp_path / "checkout"
+    other.mkdir()
+    checkout.mkdir()
+    server_spool.write_bytes(b"other checkout line\n")
+    handler = util._ServerLogHandler(server_spool)
+    monkeypatch.setattr(util, "_server_log_handler", handler)
+    monkeypatch.setattr(util, "_server_log_starts", {})
+    monkeypatch.setattr(
+        security_artifacts, "server_log_snapshot", util.server_log_snapshot
+    )
+    util.mark_server_log_start(checkout)
+    handler._stream.write("this checkout line\n")
+
+    # Act
+    try:
+        result = security_artifacts.archive_run_logs(
+            checkout, "sample", datetime.now(UTC)
+        )
+    finally:
+        handler.close()
+
+    # Assert
+    with zipfile.ZipFile(result["path"]) as archive:
+        assert archive.read("server.log") == b"this checkout line\n"

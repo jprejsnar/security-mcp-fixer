@@ -14,7 +14,11 @@ from pathlib import Path
 
 from gitlab_security_mcp.progress import flush_pending
 from gitlab_security_mcp.report import REMEDIATION_REPORT_STEM, UNRESOLVED_REPORT_NAME
-from gitlab_security_mcp.util import checkout_file_id, server_log_snapshot
+from gitlab_security_mcp.util import (
+    checkout_file_id,
+    server_log_snapshot,
+    server_log_start,
+)
 
 _RAISE_SECURITY_ARTIFACTS_CONTAIN_A_LINK_REPARSE_POINT = (
     "Security artifacts contain a link/reparse point: {}"
@@ -423,7 +427,9 @@ def archive_run_logs(
     archived and stay in the checkout. ``reports`` names this run's report
     files; other files in the reports folder are earlier runs' and are skipped.
     User policies are not generated evidence. The
-    server log is the redacted stderr text for this process. The archive name
+    server log is the redacted stderr text this process wrote since the
+    checkout's run claimed its owner lock, so another checkout's earlier run
+    served by the same process is not copied in. The archive name
     uses an ISO 8601 basic timestamp because a colon is not a legal Windows
     file name. A checkout token keeps another repository with the same project
     name from replacing this archive. Retry with the same timestamp to merge
@@ -440,7 +446,12 @@ def archive_run_logs(
         info = audit_report.stat()
         audit_info = (info.st_size, info.st_mtime_ns, info.st_ino)
     server_log = server_log_snapshot()
-    has_server_log = server_log is not None and server_log[1] > 0
+    server_log_from = 0
+    if server_log is not None:
+        server_log_from = server_log_start(repo_root)
+        if server_log_from > server_log[1]:
+            server_log_from = 0
+    has_server_log = server_log is not None and server_log[1] > server_log_from
     if not snapshot and not has_server_log and audit_report is None:
         return {"status": "NO_LOGS", "path": None, "removed": []}
     destination = Path.home() / LOG_ARCHIVE_DIRECTORY
@@ -483,11 +494,13 @@ def archive_run_logs(
                     arcname=path.relative_to(root).as_posix(),
                 )
             if server_log is not None and has_server_log:
-                path, remaining = server_log
+                path, end = server_log
+                remaining = end - server_log_from
                 with (
                     path.open("rb") as source,
                     archive.open(_SERVER_LOG_MEMBER, "w", force_zip64=True) as output,
                 ):
+                    source.seek(server_log_from)
                     while remaining:
                         chunk = source.read(min(remaining, _SERVER_LOG_COPY_BYTES))
                         if not chunk:

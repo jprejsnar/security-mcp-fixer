@@ -14,6 +14,7 @@ from gitlab_security_mcp.commands import CommandResult, assert_allowed
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.qualification import (
     capture_version_alignment,
+    dependency_file_hashes,
     load_policy,
     review_major_upgrade,
     review_package,
@@ -1838,7 +1839,6 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
         "reviewed_files": [
             {
                 "path": "app.ts",
-                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                 "assessment": "Unchanged call signature",
             }
         ],
@@ -1850,6 +1850,8 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
     # Assert
     assert accepted["scan"]["source_files_scanned"] == 1
     assert accepted["scan"]["references"] == [{"path": "app.ts", "lines": [1, 2]}]
+    reviewed = package_review["major_upgrade"]["reviewed_files"][0]
+    assert reviewed["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     package_review["source_fixes"] = [{"path": "app.ts", "reason": "Adapt API"}]
     with pytest.raises(ValueError, match="cannot adjust"):
         review_major_upgrade(tmp_path, plan, package_review)
@@ -1857,6 +1859,89 @@ def test_major_review_requires_hashed_callers_and_no_code_changes(
     source.write_text("changed();", encoding="utf-8")
     with pytest.raises(ValueError, match="scan changed"):
         review_major_upgrade(tmp_path, plan, package_review)
+
+
+def test_major_upgrade_review_reports_every_gap_in_one_error(tmp_path, package_review):
+    """A host following one error at a time paid for a full resend per gap."""
+    # Arrange
+    source = tmp_path / "app.ts"
+    source.write_text('import example from "example";\n', encoding="utf-8")
+    plan = {
+        "major_upgrade": True,
+        "ecosystem": "npm",
+        "package": "example",
+        "installed": "1.0.0",
+        "target": "2.0.0",
+        "strategy": "manifest_bump",
+        "files": ["package.json"],
+    }
+    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
+    package_review["major_upgrade"] = {
+        "scan_id": plan["caller_scan"]["scan_id"],
+        "compatible_without_code_changes": True,
+        "caller_breakages_found": False,
+        "migration_sources": ["https://example.test/migration/2"],
+        "caller_assessment": "Reviewed",
+        "dependency_assessment": "Reviewed",
+        "reviewed_files": [{"path": "missing.ts", "assessment": "Reviewed"}],
+    }
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        review_major_upgrade(tmp_path, plan, package_review)
+
+    # Assert
+    message = str(raised.value)
+    assert "api_comparison" in message
+    assert "missing.ts" in message
+    assert "add reviewed_files for: app.ts" in message
+
+
+def test_major_upgrade_ignores_manifests_and_adopts_a_changed_scan(
+    tmp_path, package_review
+):
+    """A reviewed manifest is context, and a changed scan is returned, not re-verified."""
+    # Arrange
+    source = tmp_path / "app.ts"
+    source.write_text('import example from "example";\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    plan = {
+        "major_upgrade": True,
+        "ecosystem": "npm",
+        "package": "example",
+        "installed": "1.0.0",
+        "target": "2.0.0",
+        "strategy": "manifest_bump",
+        "files": ["package.json"],
+    }
+    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
+    package_review["major_upgrade"] = {
+        "scan_id": plan["caller_scan"]["scan_id"],
+        "compatible_without_code_changes": True,
+        "caller_breakages_found": False,
+        "migration_sources": ["https://example.test/migration/2"],
+        "api_comparison": "Reviewed",
+        "caller_assessment": "Reviewed",
+        "dependency_assessment": "Reviewed",
+        "reviewed_files": [
+            {"path": "package.json", "assessment": "Manifest context"},
+            {"path": "app.ts", "assessment": "Default import unchanged"},
+        ],
+    }
+    accepted = review_major_upgrade(tmp_path, plan, package_review)
+    source.write_text('import example from "example";\nexample();\n', encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        review_major_upgrade(tmp_path, plan, package_review)
+    package_review["major_upgrade"]["scan_id"] = plan["caller_scan"]["scan_id"]
+    package_review["major_upgrade"]["reviewed_files"][1].pop("sha256")
+    readopted = review_major_upgrade(tmp_path, plan, package_review)
+
+    # Assert
+    assert accepted is not None
+    assert plan["caller_scan"]["scan_id"] in str(raised.value)
+    assert readopted["scan"] == plan["caller_scan"]
 
 
 def test_caller_scan_does_not_confuse_glob_with_global(tmp_path):
@@ -2989,3 +3074,69 @@ def test_failed_dependency_restore_is_logged_and_preserved(
     assert target.read_text(encoding="utf-8") == _ROLLBACK_CHANGED
     assert _ROLLBACK_DISK in caplog.text
     assert any(record.exc_info for record in caplog.records)
+
+
+_WORKSPACE = "pnpm-workspace.yaml"
+_WORKSPACE_ORIGINAL = "overrides:\n  'parse5@8': ^8.1.1\n\npeerDependencyRules: {}\n"
+_WORKSPACE_APPLIED = (
+    "overrides:\n  'parse5@8': ^8.1.1\n\n  glob: 15.0.0\npeerDependencyRules: {}\n"
+)
+_WORKSPACE_PNPM_LAYOUT = (
+    "overrides:\n  'parse5@8': ^8.1.1\n  glob: 15.0.0\n\npeerDependencyRules: {}\n"
+)
+_WORKSPACE_LATER_EDIT = (
+    "overrides:\n  'parse5@8': ^8.1.1\n  glob: 16.0.0\n\npeerDependencyRules: {}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rewritten,changed",
+    [(_WORKSPACE_PNPM_LAYOUT, False), (_WORKSPACE_LATER_EDIT, True)],
+)
+def test_pnpm_workspace_relayout_is_not_a_dependency_change(
+    tmp_path, rewritten, changed
+):
+    """pnpm's own relayout of the reviewed override must not strand the rollback."""
+    # Arrange
+    workspace = tmp_path / _WORKSPACE
+    workspace.write_text(_WORKSPACE_ORIGINAL, encoding="utf-8", newline="")
+    receipt = {"tree": tree_snapshot(tmp_path)}
+    workspace.write_text(_WORKSPACE_APPLIED, encoding="utf-8", newline="")
+    receipt["dependency_before"] = {_WORKSPACE: _WORKSPACE_ORIGINAL}
+    receipt["applied_dependency_hashes"] = dependency_file_hashes(
+        tmp_path, receipt["dependency_before"]
+    )
+    workspace.write_text(rewritten, encoding="utf-8", newline="")
+
+    # Act
+    if changed:
+        with pytest.raises(ValueError, match=r"\(changed: pnpm-workspace\.yaml\)"):
+            validate_edits(tmp_path, receipt, [_WORKSPACE])
+    else:
+        validate_edits(tmp_path, receipt, [_WORKSPACE])
+    result = rollback_dependency_files(tmp_path, receipt)
+
+    # Assert
+    restored = workspace.read_text(encoding="utf-8")
+    assert result["status"] == ("MANUAL_REVIEW_REQUIRED" if changed else "ROLLED_BACK")
+    assert restored == (rewritten if changed else _WORKSPACE_ORIGINAL)
+
+
+def test_raw_hash_from_an_older_receipt_still_matches_the_workspace(tmp_path):
+    """A receipt stored before the parsed fingerprint still restores its own edit."""
+    # Arrange
+    workspace = tmp_path / _WORKSPACE
+    workspace.write_text(_WORKSPACE_APPLIED, encoding="utf-8", newline="")
+    receipt = {
+        "dependency_before": {_WORKSPACE: _WORKSPACE_ORIGINAL},
+        "applied_dependency_hashes": {
+            _WORKSPACE: hashlib.sha256(_WORKSPACE_APPLIED.encode("utf-8")).hexdigest()
+        },
+    }
+
+    # Act
+    result = rollback_dependency_files(tmp_path, receipt)
+
+    # Assert
+    assert result["status"] == "ROLLED_BACK"
+    assert workspace.read_text(encoding="utf-8") == _WORKSPACE_ORIGINAL

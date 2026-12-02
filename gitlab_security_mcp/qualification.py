@@ -15,10 +15,14 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from subprocess import SubprocessError
 from urllib.parse import urlparse
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
 
 from gitlab_security_mcp.commands import assert_allowed, resolve_tool, tool_name
 from gitlab_security_mcp.manifests import iter_files, java_project_root
@@ -69,20 +73,31 @@ _RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW = (
     "Major update requires API comparison and caller review evidence"
 )
 _RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND = (
-    "Caller scan changed or is missing; reverify and review current callers"
+    "Caller scan changed or is missing; set major_upgrade.scan_id={} and review "
+    "the current callers: {}"
 )
+_NO_REFERENCES = "none"
 _RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW = "Caller breakages or uncertain API compatibility require review, not an automatic major update"
 _RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS = "Review actual caller source files, including dependency callers for transitive packages"
 _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER = (
-    "Review every source reference identified by the caller scan"
+    "Review every source reference identified by the caller scan; add reviewed_files "
+    "for: {}"
 )
 _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER = (
-    "Transitive npm major updates require installed dependency caller source review"
+    "Transitive npm major updates require installed dependency caller source "
+    "review: cite installed files under this checkout's node_modules that "
+    "reference {}; copies extracted outside the checkout are not accepted"
 )
 _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE = "No corporate policy is configured. Provide review.license with expression, official sources, commercial_use_permitted and no_license_fees (true or explicit null when unverified), obligations, and assessment. No corporate approval file is required."
 _RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE = (
     "Unlicensed terms cannot qualify a package update"
 )
+_LICENSE_TEXT_FIELDS = ("expression", "obligations", "assessment")
+_LICENSE_PERMISSION_FIELDS = ("commercial_use_permitted", "no_license_fees")
+_LICENSE_SOURCES_LABEL = "Official target-version license terms"
+_LICENSE_FIELD_LABEL = "License {}"
+_UNLICENSED_EXPRESSIONS = frozenset({"UNLICENSED"})
+_PROBLEM_SEPARATOR = " "
 _RAISE_PACKAGE_APPROVAL_POLICY_REQUIRES_SCHEMA_VERSION_1 = (
     "Package approval policy requires schema_version 1"
 )
@@ -111,6 +126,12 @@ _RAISE_PACKAGE_VERSION_UPDATES_CANNOT_CHANGE_PACKAGE_BUILD_TEST = "Package versi
 _RAISE_PACKAGE_VERSION_UPDATES_CANNOT_AUTHORIZE_PRODUCTION_OR_UNIT = "Package version updates cannot authorize production or unit-test code adaptations; requalify without source fixes"
 _RAISE_PACKAGE_VERSION_UPDATE_REJECTED_PRODUCTION_OR_UNIT_TEST = "Package version update rejected: production or unit-test code changed; API adaptations are not permitted for any version increment"
 _RAISE_DEPENDENCY_FILES_CHANGED_BEYOND_THE_APPLIED_VERSION_EDIT = "Dependency files changed beyond the applied version edit; production/test settings cannot be adapted to support an update"
+_CHANGED_DEPENDENCY_FILES_SUFFIX = " (changed: {})"
+_CHANGED_DEPENDENCY_FILES_SEPARATOR = ", "
+# Package managers rewrite these YAML manifests in their own layout during
+# install, so their fingerprint covers the parsed settings, not the bytes.
+_LAYOUT_INSENSITIVE_MANIFESTS = frozenset({"pnpm-workspace.yaml"})
+_PARSED_YAML_DIGEST_PREFIX = "yaml-sha256:"
 _RAISE_VERSION_ALIGNMENT_DOCUMENTATION_MUST_STAY_INSIDE_THE_CHECKOUT = (
     "Version-alignment documentation must stay inside the checkout"
 )
@@ -140,14 +161,23 @@ _RAISE_MAJOR_UPGRADES_REQUIRE_CONFIRMED_API_CALLER_COMPATIBILITY_NOT = (
     "Major upgrades require confirmed API/caller compatibility, not a build-only trial"
 )
 _RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256 = (
-    "Caller evidence must name a source path, SHA256, and assessment"
+    "Caller evidence must be an object with a source path and assessment"
 )
 _RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE = (
-    "Reviewed caller must be an existing source file inside the checkout"
+    "Reviewed caller {} must be an existing file inside the checkout"
 )
 _RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS = (
-    "Reviewed caller source changed or its SHA256 is missing"
+    "Reviewed caller {} changed after review; read it again. Omit sha256; the "
+    "server hashes each path"
 )
+_MAJOR_MIGRATION_SOURCES_LABEL = "Major-version API/migration references"
+_MAJOR_EVIDENCE_TEXT_FIELDS = (
+    "api_comparison",
+    "caller_assessment",
+    "dependency_assessment",
+)
+_CALLER_ASSESSMENT_LABEL = "Caller API assessment"
+_PATH_SEPARATOR = ", "
 _RAISE_LICENSE_MUST_BE_TRUE_OR_EXPLICITLY_NULL_WHEN = (
     "License {} must be true or explicitly null when unverified"
 )
@@ -599,68 +629,114 @@ def review_major_upgrade(root: Path, plan: dict, review: dict) -> dict | None:
             )
     if not plan.get("major_upgrade"):
         return None
+    problems = []
+
+    def check(validate: Callable[[], object]) -> None:
+        """Record one independent evidence gap instead of stopping at it."""
+        try:
+            validate()
+        except ValueError as exc:
+            problems.append(str(exc))
+
     if review.get("source_fixes") != []:
-        raise ValueError(_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST)
+        problems.append(_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST)
     evidence = review.get("major_upgrade")
     if not isinstance(evidence, dict):
-        raise ValueError(_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW)
+        problems.append(_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW)
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
     scan = scan_package_callers(root, plan)
     if evidence.get("scan_id") != scan["scan_id"] or scan != plan.get("caller_scan"):
-        raise ValueError(_RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND)
+        # Adopt the current scan so the host can review it without re-verifying.
+        plan["caller_scan"] = scan
+        problems.append(
+            _RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND.format(
+                scan["scan_id"],
+                _PATH_SEPARATOR.join(item["path"] for item in scan["references"])
+                or _NO_REFERENCES,
+            )
+        )
     if (
         evidence.get("compatible_without_code_changes") is not True
         or evidence.get("caller_breakages_found") is not False
     ):
-        raise ValueError(
+        problems.append(
             _RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW
         )
-    _sources(
-        evidence.get("migration_sources"), "Major-version API/migration references"
+    check(
+        lambda: _sources(
+            evidence.get("migration_sources"),
+            _MAJOR_MIGRATION_SOURCES_LABEL,
+        )
     )
-    for key in ("api_comparison", "caller_assessment", "dependency_assessment"):
-        _text(evidence.get(key), key)
+    for key in _MAJOR_EVIDENCE_TEXT_FIELDS:
+        check(lambda key=key: _text(evidence.get(key), key))
     reviewed = evidence.get("reviewed_files")
     if (
         not isinstance(reviewed, list)
         or not reviewed
         or len(reviewed) > _MAX_REVIEWED_FILES
     ):
-        raise ValueError(
+        problems.append(
             _RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS
         )
+        reviewed = []
     reviewed_paths = set()
     dependency_callers = set()
     for item in reviewed:
         if not isinstance(item, dict):
-            raise ValueError(_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256)
-        relative = _text(item.get("path"), "Reviewed caller path")
-        path = resolve_inside(root, relative)
-        if (
-            path is None
-            or path.suffix.lower() not in SOURCE_SUFFIXES
-            or not path.is_file()
-        ):
-            raise ValueError(_RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE)
+            problems.append(_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256)
+            continue
+        relative = item.get("path")
+        path = (
+            resolve_inside(root, relative)
+            if isinstance(relative, str) and relative.strip()
+            else None
+        )
+        if path is None or not path.is_file():
+            problems.append(
+                _RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE.format(relative)
+            )
+            continue
+        if path.suffix.lower() not in SOURCE_SUFFIXES:
+            # A manifest or lockfile read for context is not a caller; it neither
+            # counts toward caller coverage nor fails the review.
+            continue
         contents = _read_bounded(path, MAX_SOURCE_BYTES)
-        if hashlib.sha256(contents).hexdigest() != item.get("sha256"):
-            raise ValueError(_RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS)
-        _text(item.get("assessment"), "Caller API assessment")
+        # The server hashes each reviewed path; a supplied hash only detects drift.
+        digest = hashlib.sha256(contents).hexdigest()
+        supplied = item.get("sha256") or ""
+        if supplied and supplied != digest:
+            problems.append(
+                _RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS.format(relative)
+            )
+            continue
+        item["sha256"] = digest
+        check(lambda item=item: _text(item.get("assessment"), _CALLER_ASSESSMENT_LABEL))
         canonical = path.relative_to(root.resolve()).as_posix()
         reviewed_paths.add(canonical)
         if "node_modules" in path.parts and _package_reference(plan["package"]).search(
             contents.decode("utf-8")
         ):
             dependency_callers.add(canonical)
-    if not {item["path"] for item in scan["references"]}.issubset(reviewed_paths):
-        raise ValueError(_RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER)
+    unreviewed = sorted({item["path"] for item in scan["references"]} - reviewed_paths)
+    if unreviewed:
+        problems.append(
+            _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER.format(
+                _PATH_SEPARATOR.join(unreviewed)
+            )
+        )
     if (
         plan.get("ecosystem") == "npm"
         and plan.get("strategy") == "override"
         and not dependency_callers
     ):
-        raise ValueError(
-            _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER
+        problems.append(
+            _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER.format(
+                plan["package"]
+            )
         )
+    if problems:
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
     return {"scan": scan, "evidence": evidence}
 
 
@@ -729,29 +805,46 @@ def _check_variants(manager: str, kind: str) -> list[list[str]]:
     ]
 
 
-def reviewed_license_policy(root: Path, plan: dict, review: dict) -> dict:
-    """Use documented license terms without inventing corporate approval."""
-    license_review = review.get("license")
+def license_review_problems(review: object) -> list[str]:
+    """Return every gap in ``review.license`` so one corrected review can satisfy it.
+
+    Paid, restricted, or unlicensed terms are decisions rather than gaps;
+    ``reviewed_license_policy`` enforces them.
+    """
+    license_review = review.get("license") if isinstance(review, dict) else None
     if not isinstance(license_review, dict):
-        raise ValueError(
-            _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE
-        )
-    for key in ("expression", "obligations", "assessment"):
-        _text(license_review.get(key), f"License {key}")
-    if license_review["expression"].strip().upper() in {
-        "UNLICENSED",
-    }:
-        raise ValueError(_RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE)
-    _sources(license_review.get("sources"), "Official target-version license terms")
-    warnings = []
-    for field in ("commercial_use_permitted", "no_license_fees"):
+        return [_RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE]
+    problems = []
+    for key in _LICENSE_TEXT_FIELDS:
+        try:
+            _text(license_review.get(key), _LICENSE_FIELD_LABEL.format(key))
+        except ValueError as exc:
+            problems.append(str(exc))
+    try:
+        _sources(license_review.get("sources"), _LICENSE_SOURCES_LABEL)
+    except ValueError as exc:
+        problems.append(str(exc))
+    for field in _LICENSE_PERMISSION_FIELDS:
         if field not in license_review or (
             license_review[field] is not None
             and not isinstance(license_review[field], bool)
         ):
-            raise ValueError(
+            problems.append(
                 _RAISE_LICENSE_MUST_BE_TRUE_OR_EXPLICITLY_NULL_WHEN.format(field)
             )
+    return problems
+
+
+def reviewed_license_policy(root: Path, plan: dict, review: dict) -> dict:
+    """Use documented license terms without inventing corporate approval."""
+    problems = license_review_problems(review)
+    if problems:
+        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
+    license_review = review["license"]
+    if license_review["expression"].strip().upper() in _UNLICENSED_EXPRESSIONS:
+        raise ValueError(_RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE)
+    warnings = []
+    for field in _LICENSE_PERMISSION_FIELDS:
         if license_review[field] is False:
             raise ValueError(
                 _RAISE_PAID_OR_RESTRICTED_LICENSE_AUTOMATIC_UPGRADE_BLOCKED_USER
@@ -1109,19 +1202,63 @@ def backup_dependency_files(root: Path, plan: dict) -> dict[str, str | None]:
     return originals
 
 
+def _parsed_yaml_digest(raw: bytes) -> str | None:
+    """Hash parsed YAML settings, or return None when the bytes are not YAML."""
+    try:
+        data = YAML(typ="safe", pure=True).load(raw.decode("utf-8"))
+    except (YAMLError, UnicodeDecodeError):
+        return None
+    canonical = json.dumps(data, sort_keys=True, default=str, ensure_ascii=False)
+    return (
+        _PARSED_YAML_DIGEST_PREFIX
+        + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    )
+
+
+def _dependency_digest(relative: str, raw: bytes) -> str:
+    """Fingerprint a dependency file, ignoring a package manager's YAML relayout."""
+    if Path(relative).name in _LAYOUT_INSENSITIVE_MANIFESTS:
+        digest = _parsed_yaml_digest(raw)
+        if digest is not None:
+            return digest
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_dependency(root: Path, relative: str) -> bytes | None:
+    """Read one updater-owned file inside the checkout, or None when it is absent."""
+    path = resolve_inside(root, relative)
+    if path is None:
+        raise ValueError(_RAISE_DEPENDENCY_FILE_MOVED_OUTSIDE_THE_REPOSITORY)
+    return _read_bounded(path, MAX_TREE_BYTES) if path.exists() else None
+
+
+def _digest_matches(relative: str, raw: bytes | None, expected: str | None) -> bool:
+    """Compare with the stored digest; a raw SHA-256 from an older receipt still counts."""
+    if raw is None or expected is None:
+        return raw is None and expected is None
+    if expected.startswith(_PARSED_YAML_DIGEST_PREFIX):
+        return _dependency_digest(relative, raw) == expected
+    return hashlib.sha256(raw).hexdigest() == expected
+
+
 def dependency_file_hashes(root: Path, paths: dict) -> dict[str, str | None]:
     """Fingerprint updater-owned files so rollback never overwrites later edits."""
     hashes = {}
     for relative in paths:
-        path = resolve_inside(root, relative)
-        if path is None:
-            raise ValueError(_RAISE_DEPENDENCY_FILE_MOVED_OUTSIDE_THE_REPOSITORY)
+        raw = _read_dependency(root, relative)
         hashes[relative] = (
-            hashlib.sha256(_read_bounded(path, MAX_TREE_BYTES)).hexdigest()
-            if path.exists()
-            else None
+            _dependency_digest(relative, raw) if raw is not None else None
         )
     return hashes
+
+
+def changed_dependency_files(root: Path, expected: dict) -> list[str]:
+    """Return the updater-owned files whose content no longer matches the stored digest."""
+    return [
+        relative
+        for relative, digest in expected.items()
+        if not _digest_matches(relative, _read_dependency(root, relative), digest)
+    ]
 
 
 def rollback_dependency_files(root: Path, receipt: dict) -> dict:
@@ -1136,16 +1273,13 @@ def rollback_dependency_files(root: Path, receipt: dict) -> dict:
         }
     for relative, original in originals.items():
         try:
-            current = dependency_file_hashes(root, {relative: None})[relative]
-            if relative not in expected or current != expected[relative]:
+            raw = _read_dependency(root, relative)
+            if relative not in expected or not _digest_matches(
+                relative, raw, expected[relative]
+            ):
                 preserved.append(relative)
                 continue
-            previous = (
-                hashlib.sha256(original.encode("utf-8")).hexdigest()
-                if original is not None
-                else None
-            )
-            if current == previous:
+            if raw == (original.encode("utf-8") if original is not None else None):
                 continue
             path = resolve_inside(root, relative)
             if path is None:
@@ -1210,9 +1344,13 @@ def validate_edits(
         if expected_dependencies is None
         else expected_dependencies
     )
-    if expected and dependency_file_hashes(root, expected) != expected:
+    changed_dependencies = changed_dependency_files(root, expected or {})
+    if changed_dependencies:
         raise ValueError(
             _RAISE_DEPENDENCY_FILES_CHANGED_BEYOND_THE_APPLIED_VERSION_EDIT
+            + _CHANGED_DEPENDENCY_FILES_SUFFIX.format(
+                _CHANGED_DEPENDENCY_FILES_SEPARATOR.join(changed_dependencies)
+            )
         )
     allowed = set(allowed_files)
     canonical_allowed = {

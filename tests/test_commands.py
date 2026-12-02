@@ -812,6 +812,10 @@ def test_timeout_kills_the_command_and_reports_124(repo):
         ("pnpm", ["run", "build"]),
         ("pnpm", ["audit", "--json"]),
         ("gradle", ["--no-daemon", "dependencies"]),
+        (
+            "gradle",
+            ["--no-daemon", "--warning-mode=all", "dependencies"],
+        ),
         ("gradle", ["--no-daemon", "assemble", "-x", "test"]),
         ("java", ["-version"]),
     ],
@@ -1474,6 +1478,9 @@ def test_progress_console_close_survives_a_child_that_ignores_kill():
 
 
 _BROKEN_PROGRESS_PIPE = "broken pipe"
+_WARNING_TEST_TIMEOUT_SECONDS = 30
+_WARNING_TEST_SECRET = "sqe-test-secret"
+_OWNER_LOCK_WARNING = "failed to remove owner.lock: Invalid argument"
 
 
 def test_progress_console_write_failure_records_the_cause(caplog):
@@ -1550,6 +1557,63 @@ def test_failed_command_logs_the_exit_and_checkout(tmp_path, caplog):
     assert "tool=git" in record.message
     assert "exit=128" in record.message
     assert str(tmp_path) in record.message
+
+
+def test_successful_git_command_logs_redacted_stderr_warnings(
+    tmp_path, monkeypatch, caplog
+):
+    """Keep warnings that would otherwise be missed when Git exits zero."""
+    # Arrange
+    import sys
+
+    from gitlab_security_mcp import commands
+
+    monkeypatch.setenv("GITLAB_TOKEN", _WARNING_TEST_SECRET)
+    real_popen = commands.subprocess.Popen
+    message = f"warning: {_OWNER_LOCK_WARNING} ({_WARNING_TEST_SECRET})"
+
+    def launch(argv, **kwargs):
+        """Run a successful process with one Git-style warning on stderr."""
+        return real_popen(
+            [sys.executable, "-c", f"import sys; print({message!r}, file=sys.stderr)"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(commands.subprocess, "Popen", launch)
+
+    # Act
+    result = CommandRunner(tmp_path).run(
+        ["git", "rev-parse", "HEAD"], timeout=_WARNING_TEST_TIMEOUT_SECONDS
+    )
+
+    # Assert
+    assert result.exit_code == 0
+    assert "Git warning operation=rev-parse exit=0" in caplog.text
+    assert _OWNER_LOCK_WARNING in caplog.text
+    assert str(tmp_path) in caplog.text
+    assert "duration_ms=" in caplog.text
+    assert _WARNING_TEST_SECRET not in caplog.text
+
+
+def test_git_line_ending_notice_is_informational(tmp_path, caplog):
+    """core.autocrlf notices are routine on Windows and must not read as failures."""
+    # Arrange
+    from gitlab_security_mcp.commands import CommandResult, _log_git_warnings
+
+    notice = (
+        "warning: in the working copy of 'frontend/pnpm-lock.yaml', "
+        "LF will be replaced by CRLF the next time Git touches it"
+    )
+    result = CommandResult(["git", "diff", "--stat"], 0, "", notice, 1, False, "", "")
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        _log_git_warnings(result, tmp_path)
+
+    # Assert
+    (record,) = [row for row in caplog.records if "Git warning" in row.message]
+    assert record.levelno == logging.INFO
+    assert "pnpm-lock.yaml" in record.message
 
 
 def test_command_start_failure_has_diagnostic_context(tmp_path, monkeypatch, caplog):
