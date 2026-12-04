@@ -265,19 +265,6 @@ def server_log_start(root: Path) -> int:
         return _server_log_starts.get(root.resolve(), 0)
 
 
-def read_server_log() -> str:
-    """Return the redacted server log captured so far, or an empty string."""
-    handler = _server_log_handler
-    if not isinstance(handler, _ServerLogHandler):
-        return ""
-    handler.flush()
-    try:
-        return handler.path.read_text(encoding="utf-8")
-    except OSError as exc:
-        log_unexpected(exc, "reading server diagnostic spool")
-        raise
-
-
 def _close_server_log() -> None:
     """Drop the process spool after the archive has copied what it needs."""
     handler = _server_log_handler
@@ -547,14 +534,6 @@ def note_graphql_errors(errors: object) -> None:
         messages.append(_safe_log_text(text)[:_MAX_GRAPHQL_ERROR_CHARS])
     if messages:
         _graphql_error_note.set(messages)
-
-
-def reset_request_diagnostics() -> None:
-    """Drop the remembered HTTP call. Tests use this to keep log lines independent."""
-    global _last_http
-    with _last_http_lock:
-        _last_http = None
-    _graphql_error_note.set(None)
 
 
 def _remember_http(record: dict) -> None:

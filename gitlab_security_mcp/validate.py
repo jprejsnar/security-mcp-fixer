@@ -196,7 +196,7 @@ def _run_validation(
     if stack.nginx_configs and not lint_only:
         results.extend(_nginx(root, stack, runner, which, timeout))
     if stack.dockerfiles and not lint_only:
-        results.extend(_docker(root, stack, runner, which, timeout))
+        results.extend(_docker(root, stack))
     if not any(
         [stack.node, stack.dotnet, stack.java, stack.nginx_configs, stack.dockerfiles]
     ):
@@ -320,10 +320,17 @@ def _java_major(text: str, expected: int) -> bool:
 
 
 def _prepare_node(
-    runner, tool: str, install: list[str], audit: list[str], timeout: int, root: Path
+    runner,
+    tool: str,
+    install: list[str],
+    audit: list[str] | None,
+    timeout: int,
+    root: Path,
 ) -> list[dict]:
-    """Run one locked install, then one informational audit."""
+    """Run one locked install, with an informational audit when requested."""
     install_row = _run(runner, [tool, *install], timeout, required=True, cwd=root)
+    if audit is None:
+        return [install_row]
     if root in _audit_endpoint_unsupported:
         audit_row = _row(None, "SKIPPED", False, _AUDIT_ENDPOINT_UNSUPPORTED_DETAIL)
         audit_row["cwd"] = str(root)
@@ -421,7 +428,9 @@ def _node(
         )
         row["cwd"] = str(root)
         return [row]
-    rows = _prepare_node(runner, tool, install, audit, timeout, root)
+    rows = _prepare_node(
+        runner, tool, install, None if package_checks else audit, timeout, root
+    )
     if rows[0]["status"] == "FAILED":
         rows.append(
             _row(
@@ -709,8 +718,8 @@ def _nginx(root: Path, stack: StackInfo, runner, which, timeout: int) -> list[di
     return rows
 
 
-def _docker(root: Path, stack: StackInfo, runner, which, timeout: int) -> list[dict]:
-    """Check FROM instructions and use Docker build checks when available."""
+def _docker(root: Path, stack: StackInfo) -> list[dict]:
+    """Check Dockerfile FROM instructions without running Docker."""
     rows = []
     for rel in stack.dockerfiles or []:
         text = (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -718,40 +727,6 @@ def _docker(root: Path, stack: StackInfo, runner, which, timeout: int) -> list[d
             rows.append(_row(None, "FAILED", True, f"{rel} has no FROM instruction."))
         else:
             rows.append(_row(None, "PASSED", True, f"{rel} has a FROM instruction."))
-    tool = resolve_tool("docker", which)
-    if not tool:
-        rows.append(
-            _row(
-                None,
-                "SKIPPED",
-                False,
-                "docker is not on PATH. Image build check was not run.",
-            )
-        )
-        return rows
-    dockerfile = stack.dockerfiles[0]
-    result = runner.run(
-        [tool, "build", "--check", "-f", dockerfile, "."],
-        timeout=timeout,
-        check=False,
-        cwd=root,
-    )
-    text = (result.stderr + result.stdout).lower()
-    if result.exit_code != 0 and any(
-        token in text
-        for token in (
-            "unknown flag",
-            "cannot connect",
-            "docker daemon",
-            "npipe",
-            "permission denied",
-        )
-    ):
-        rows.append(
-            _row(result, "SKIPPED", False, "Docker build check is unavailable.")
-        )
-    else:
-        rows.append(_run_result(result, required=True))
     return rows
 
 

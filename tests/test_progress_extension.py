@@ -28,8 +28,6 @@ PYTHON_PID = 20
 SERVER_PID = 10
 CURSOR_NAME = "Cursor.exe"
 PYTHON_NAME = "python.exe"
-INSTALL_ROOT = Path(r"C:\Editors\cursor")
-CLI_JS = INSTALL_ROOT / "resources" / "app" / "out" / "cli.js"
 EXTENSION_FILES = (
     "package.json",
     "extension.js",

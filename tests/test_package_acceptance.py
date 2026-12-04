@@ -199,9 +199,7 @@ def test_catalog_reference_updates_its_existing_central_policy(tmp_path):
         ("nuget", "NuGet", "app.csproj"),
     ],
 )
-def test_manager_documentation_outage_blocks_edits(
-    tmp_path, manager, ecosystem, filename
-):
+def test_manager_documentation_outage_blocks_edits(manager, ecosystem, filename):
     """Require each relevant publisher page, not merely language home pages."""
     # Arrange
     from gitlab_security_mcp.official_docs import manager_documentation

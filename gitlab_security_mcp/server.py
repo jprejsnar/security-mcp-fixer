@@ -55,6 +55,7 @@ from gitlab_security_mcp.commands import (
     progress_sink,
 )
 from gitlab_security_mcp.engine import (
+    CONTAINER_PACKAGE_IDENTITY,
     NOT_FALSE_POSITIVE,
     Engine,
     _workspace_checkout,
@@ -169,6 +170,36 @@ _RAISE_IS_NOT_A_SELECTED_FIX_OR_LACKS_ITS = (
 _RAISE_NEEDS_THE_ACTUAL_VALIDATION_COMMAND_RESULT_BEFORE_REPORTING = (
     "{} needs the actual validation command/result before reporting fixed."
 )
+_RAISE_UNVERIFIED_CONTAINER_ONLY = (
+    "{} can use applied_unverified only for an approved container-package fix."
+)
+_CODE_FIX_FIXED = "fixed"
+_CONTAINER_UNVERIFIED_NOTICE = (
+    "Recipe update applied; the built image and vulnerability status remain "
+    "unverified. A separate image build and scan are still needed."
+)
+_CONTAINER_CNA_CHOICE_WARNING = "WARNING: CVE CNA data gap"
+_CONTAINER_CHOICE_GUIDANCE = (
+    "Host-led container package fix: use GitLab's recommended target when available "
+    "and identify the image recipe. Do not build an image locally. The recipe "
+    "update remains unverified until a separate image build and scan."
+)
+_CONTAINER_TARGET_UNCONFIRMED = "Requires distribution review"
+_CONTAINER_RESULT_GUIDANCE = (
+    " For a container-package recipe update, report status=applied_unverified "
+    "and supply validation describing the recipe checks. Do not build an image "
+    "locally. A separate image build and scan must verify remediation."
+)
+_SOURCE_FIX_HANDOFF_MESSAGE = (
+    "Implement only these human-selected GitLab source fixes. Leave unchecked "
+    "issues unchanged. Report the current finding with "
+    "complete_security_run(progress={id,message}). Validate, then call "
+    "complete_security_run(code_results=[{id,status:fixed|failed,reason,validation}]) "
+    "for every selected host fix. For an applied container-package recipe update, "
+    "use status=applied_unverified and describe recipe validation; never build "
+    "an image locally. This offers audit "
+    "consent, not an automatic scan. Do not commit or push."
+)
 _RAISE_THE_REFRESHED_REPORT_DID_NOT_RETURN_STRUCTURED_REPORT = (
     "The refreshed report did not return structured report data"
 )
@@ -205,8 +236,9 @@ A request to run gitlab-security on this repo uses seven sequential jobs:
    source/config findings. Fix only selected IDs, then complete_security_run with
    code_results=[{id,status:fixed|failed,reason}]. Leave validation empty. The
    server runs the production build and records it. Do not run that build or
-   paste its log. Failed attempts need the real blocker. Empty validation is
-   only for this job.
+   paste its log. For a container-package recipe update use status=applied_unverified
+   and describe recipe validation instead. Never build container images locally.
+   Failed attempts need the real blocker. Empty validation is only for this job.
 6. Ask the human YES/NO before a deep-dive software audit. No means skip the
    audit, not the final report. Yes generates the complete coverage-checked report,
    THEN opens unchecked audit-fix boxes. Follow audit_prompt for the review.
@@ -236,6 +268,11 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    merely to minimize the version bump. Flag all paid releases for user
    investigation; never automatically upgrade to paid terms. Unverified licensing
    is allowed only with an explicit warning; configured corporate policy may be stricter.
+   Do not assume an ESM package is incompatible with a CommonJS caller solely
+   from its module format or declared version range. Check the project's actual
+   Node runtimes, module-loading support and synchronous module graph, and review
+   the real production, test and installed dependency callers and APIs. Block
+   a target when the evidence shows incompatibility or does not establish safety.
    Then call select_security_fixes with package_reviews keyed by finding ID: one
    qualification review (schema below) for every proposed package update. It
    opens the unchecked selection form only when every review is present. Do not
@@ -256,7 +293,8 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    compatible_without_code_changes:true,api_changes,frameworks
    [{name,version,source_url,assessment}],source_fixes:[].
    Without corporate policy, license:{expression,sources,
-   commercial_use_permitted:true,no_license_fees:true,obligations,assessment}.
+   commercial_use_permitted:true,no_license_fees:true,obligations,assessment};
+   obligations and assessment must each be a nonempty evidence string, not a list.
    Explicit null permits unknown license permissions/fees with warnings; false blocks.
    For proposed major_upgrade=true also provide major_upgrade:
    {scan_id:proposed_fix.caller_scan.scan_id,compatible_without_code_changes:true,
@@ -272,6 +310,10 @@ only to a selected supported base-image change in the source/config job.
 Call complete_security_run after each approved batch, even when every finding
     is blocked or no fix is selected. Follow the seven jobs above; source
     selection follows false-positive review. Audit generation needs human consent.
+If you cannot complete package review and no selection exists, call
+    complete_security_run with defer_package_updates=true. Report the package
+    blockers and continue to job 4; reading false-positive candidates does not
+    open the human form or finish the run.
 If the human accepts the audit, generate the complete report BEFORE its fixes.
    Never reuse a previous run's report or skip unreviewed application areas.
    Follow audit_prompt: review every inventory file from its next_sources text,
@@ -329,8 +371,31 @@ When the host AI edits pnpm-workspace.yaml, pnpm-lock.yaml or package.json:
   file only in a diff or review thread that actually includes that file.
   Validate changed JSON and YAML and use the project's supported pnpm frozen
   lockfile check. Report unavailable or failed checks; never claim they passed.
+  Remove or adjust only an identified target-package restriction that actually
+  blocks the approved update. Preserve unrelated overrides, release-age settings
+  and minimumReleaseAgeExclude entries. An exclusion permits earlier installs;
+  it is not itself a version ceiling. Do not remove the advisory security floor.
+  Update existing relevant scoped overrides rather than adding an overlapping
+  unscoped pin. Check existing override comments for stale versions or claims,
+  and document the security reason and actual caller-compatibility evidence.
+  If the target is proven blocked by minimumReleaseAge, request separate human
+  approval before adding an exact package@version exclusion; approval of the
+  package update alone does not authorize bypassing the age policy. If approval
+  is unavailable or declined, leave that update unresolved. Do not add a blanket
+  package exclusion or guess that a release is too young.
   Do not duplicate server-owned work: review its resulting changes and report
   any violation rather than claiming these host instructions enforce them.
+For Dockerfile package edits, use a stage-scoped version ARG and reference it
+in the quoted package constraint, for example ARG WGET_VERSION=1.25.0 followed by
+"wget>=${WGET_VERSION}". Avoid variable collisions and preserve unrelated
+instructions. Build arguments can be overridden. Never build container images
+locally; a separate image build and scan are needed to verify the result.
+For an approved container-package finding with a missing, unpublished,
+package-unmatched or version-inconclusive CVE CNA record, preserve the warning,
+use GitLab's recommended target when supplied and identify the image's Dockerfile. Apply the approved
+recipe update without a local image build. Report status=applied_unverified with
+the actual recipe validation; do not claim the vulnerability is resolved until
+a separately built image has been checked.
 For a non-major update, unknown transitive caller behavior is not a proven
 incompatibility. After reading current package/manager docs and license terms,
 use review.validation_mode="build_only", compatible=null,
@@ -1150,6 +1215,7 @@ def _with_background_progress(label: str):
                     "complete_security_run"
                     if selection is ordered_selection
                     and selected.state is owner_state
+                    and owner_state.workflow.get("current") == owner_job
                     and outcome not in {"FAILED", "CANCELLED"}
                     else None
                 )
@@ -2215,13 +2281,32 @@ def _fix_choice_text(item: dict) -> tuple[str, str]:
     """Present decision facts without exposing Python dictionaries as form text."""
     plan = item["proposed_fix"]
     location = item["location"]
-    path = location.get("file") or location.get("path") or "Not provided"
+    path = (
+        location.get("file")
+        or location.get("path")
+        or location.get("image")
+        or "Not provided"
+    )
     line = location.get("start_line") or location.get("line")
     where = f"{path}:{line}" if line else str(path)
     scope = ", ".join(str(path) for path in plan.get("files") or []) or where
     title = f"{str(item.get('severity') or 'unknown').upper()} | {item.get('title') or item['id']}"
     facts = [f"Finding: {item['id']}", f"Location: {where}"]
-    if plan.get("package") and plan.get("target"):
+    if CONTAINER_PACKAGE_IDENTITY in item.get("identity", {}):
+        current = item.get("current_version") or "Not established"
+        target = plan.get("target") or _CONTAINER_TARGET_UNCONFIRMED
+        title += (
+            f" | {plan['package']}: {current} -> {target} | "
+            f"{_CONTAINER_CNA_CHOICE_WARNING}"
+        )
+        facts.extend(
+            [
+                f"Distribution: {location.get('operatingSystem')}",
+                f"Change: {plan.get('description')}",
+                _CONTAINER_CHOICE_GUIDANCE,
+            ]
+        )
+    elif plan.get("package") and plan.get("target"):
         current = item.get("current_version") or "Not established"
         title += f" | {plan['package']}: {current} -> {plan['target']}"
         facts.extend(
@@ -2259,6 +2344,11 @@ def _fix_choice_text(item: dict) -> tuple[str, str]:
 
 _desktop_fix_selection_tasks: dict[str, asyncio.Task] = {}
 _NATIVE_SELECTION_HANDOFF_TOOL = "choose_software_audit_action"
+_DEFER_PACKAGE_UPDATES_GUIDANCE = (
+    "If package reviews cannot be completed, call "
+    "complete_security_run with defer_package_updates=true and the same repo_root "
+    "to leave unapproved updates unresolved and continue to false-positive approval."
+)
 _NATIVE_SELECTION_HANDOFF_MESSAGE = (
     "Do not end the host AI turn here. Call choose_software_audit_action once "
     "with repo_root only to await the owned native work and collect the live "
@@ -2709,6 +2799,8 @@ async def select_security_fixes(
             selected.prepare_package_updates, candidates, package_reviews or {}
         )
         if prepared["status"] != "READY":
+            if job == JOB_PACKAGES and not selected.state.fix_selection:
+                prepared["defer_package_updates"] = _DEFER_PACKAGE_UPDATES_GUIDANCE
             return prepared
         if job == JOB_PACKAGES:
             selected.state.workflow["package_reviews"] = deepcopy(prepared["reviews"])
@@ -2969,13 +3061,21 @@ async def review_false_positives(
         "candidates": candidates,
         "excluded": snapshot["excluded"],
         "source_review_queue": queue,
-        "next_tool": "submit_false_positive_approvals",
+        "next_tool": "complete_security_run"
+        if selected.state.workflow.get("current") == JOB_PACKAGES
+        else "submit_false_positive_approvals",
         "message": (
             "These findings are ready for human verification. Take as long as needed; "
             "this result does not keep a form open and does not expire. "
             "No GitLab changes were made. Standard completion automatically offers "
             "submit_false_positive_approvals after saving the report. Only the human "
             "may select checkboxes and submit; cancel to continue reviewing."
+        ),
+        **(
+            {"defer_package_updates": _DEFER_PACKAGE_UPDATES_GUIDANCE}
+            if selected.state.workflow.get("current") == JOB_PACKAGES
+            and not selected.state.fix_selection
+            else {}
         ),
     }
 
@@ -3245,14 +3345,25 @@ async def complete_security_run(
     repo_root: str | None = None,
     code_results: list[dict[str, Any]] | None = None,
     progress: dict[str, Any] | None = None,
+    defer_package_updates: bool = False,
 ) -> CallToolResult | InputRequiredResult:
-    """Advance jobs; code_results use workflow outcome schema; progress={id,message}."""
+    """Advance jobs; defer_package_updates leaves job 3 updates unresolved when no selection exists."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
-    if not selected.state.workflow:
+    if not selected.state.workflow and not defer_package_updates:
         return await _complete_legacy(ctx, repo_root)
     lock = _workflow_locks.setdefault(selected.repo_root, asyncio.Lock())
     async with lock:
-        result = await _continue_workflow(ctx, selected, code_results, progress)
+        if defer_package_updates and code_results is None and progress is None:
+            deferred = await asyncio.to_thread(selected.defer_package_updates)
+            result = (
+                await _continue_workflow(ctx, selected, None, None)
+                if deferred["status"] == "SKIPPED"
+                else deferred
+            )
+        elif defer_package_updates:
+            result = {"status": "ERROR", "reason": _PACKAGE_DEFERRAL_COMBINED_ERROR}
+        else:
+            result = await _continue_workflow(ctx, selected, code_results, progress)
     if isinstance(result, InputRequiredResult):
         return result
     return CallToolResult(
@@ -3270,15 +3381,20 @@ async def complete_security_run(
 
 
 _workflow_locks: dict[Path, asyncio.Lock] = {}
+_PACKAGE_DEFERRAL_COMBINED_ERROR = (
+    "Do not combine package deferral with code outcomes or progress."
+)
 
 
 class CodeFixResult(BaseModel):
     """An explicit host attestation, not independent proof of a successful code fix."""
 
     id: str = Field(min_length=1, strict=True)
-    status: Literal["fixed", "failed"]
+    status: Literal["fixed", "failed", "applied_unverified"]
     reason: str = Field(min_length=1, strict=True)
     validation: str = Field(default="", strict=True)
+    container_image_build: str = Field(default="", strict=True)
+    container_package_verification: str = Field(default="", strict=True)
 
 
 def _server_source_validation(engine: Engine) -> tuple[str, bool]:
@@ -3316,8 +3432,12 @@ async def _fill_source_validation(
         item
         for item in results
         if isinstance(item, dict)
-        and item.get("status") == "fixed"
+        and item.get("status") == _CODE_FIX_FIXED
         and not str(item.get("validation") or "").strip()
+        and CONTAINER_PACKAGE_IDENTITY
+        not in (engine.state.fix_selection.get("approved_findings") or {}).get(
+            item.get("id"), {}
+        )
     ]
     if not needs:
         return results
@@ -3387,7 +3507,15 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
                 raise ValueError(
                     _RAISE_IS_NOT_A_SELECTED_FIX_OR_LACKS_ITS.format(item.id)
                 )
-            if item.status == "fixed" and not item.validation.strip():
+            container = not audit and CONTAINER_PACKAGE_IDENTITY in (
+                state.fix_selection.get("approved_findings") or {}
+            ).get(item.id, {})
+            if item.status == workflow.CONTAINER_APPLIED_UNVERIFIED and not container:
+                raise ValueError(_RAISE_UNVERIFIED_CONTAINER_ONLY.format(item.id))
+            if (
+                item.status in {_CODE_FIX_FIXED, workflow.CONTAINER_APPLIED_UNVERIFIED}
+                and not item.validation.strip()
+            ):
                 raise ValueError(
                     _RAISE_NEEDS_THE_ACTUAL_VALIDATION_COMMAND_RESULT_BEFORE_REPORTING.format(
                         item.id
@@ -3397,8 +3525,26 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
         logger.warning(_LOG_CODE_OUTCOME_REJECTED, exc, exc_info=True)
         return {"status": "ERROR", "reason": str(exc)}
     for item in parsed:
+        container = not audit and CONTAINER_PACKAGE_IDENTITY in (
+            state.fix_selection.get("approved_findings") or {}
+        ).get(item.id, {})
+        status = item.status
+        if (
+            container
+            and status == _CODE_FIX_FIXED
+            and (
+                not item.container_image_build.strip()
+                or not item.container_package_verification.strip()
+            )
+        ):
+            status = workflow.CONTAINER_APPLIED_UNVERIFIED
+        reason = item.reason
+        if status == workflow.CONTAINER_APPLIED_UNVERIFIED:
+            reason = f"{reason.rstrip()} {_CONTAINER_UNVERIFIED_NOTICE}"
         stored[f"{prefix}:{item.id}"] = {
             **item.model_dump(),
+            "status": status,
+            "reason": reason,
             "origin": prefix,
             "evidence": "Host-reported; not independently verified by MCP",
         }
@@ -3425,6 +3571,7 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
                 "Leave validation empty. The server runs the production build and records it. "
                 "Do not run that build or paste its log. Report real failures, not "
                 "success-shaped fallbacks. Send progress={id,message} while working."
+                + _CONTAINER_RESULT_GUIDANCE
             )
         return {
             "status": "CODE_FIX_RESULTS_REQUIRED",
@@ -3515,6 +3662,11 @@ async def _continue_workflow(
             return {
                 "status": "PACKAGE_SELECTION_REQUIRED",
                 "next_tool": "select_security_fixes",
+                **(
+                    {"defer_package_updates": _DEFER_PACKAGE_UPDATES_GUIDANCE}
+                    if not selection
+                    else {}
+                ),
             }
         pending = [
             item["finding_id"]
@@ -5175,7 +5327,7 @@ def _selected_source_handoff(selected: Engine) -> dict[str, Any] | None:
         "findings": [
             deepcopy(item) for item in selected.state.findings if item["id"] in ids
         ],
-        "message": "Implement only these human-selected GitLab source fixes. Leave unchecked issues unchanged. Report the current finding with complete_security_run(progress={id,message}). Validate, then call complete_security_run(code_results=[{id,status:fixed|failed,reason,validation}]) for every selected host fix. This offers audit consent, not an automatic scan. Do not commit or push.",
+        "message": _SOURCE_FIX_HANDOFF_MESSAGE,
     }
     _editor_progress(
         selected.repo_root,

@@ -40,6 +40,8 @@ _NOT_APPLICABLE = {
 _STRICT_JSON_FIX_RULE = (
     "Do not add comments to strict JSON or hand-edit generated lockfiles"
 )
+_NO_LOCAL_IMAGE_BUILD_RULE = "never build a container image locally"
+_DOCKER_BUILD_COMMAND = "docker build"
 
 
 def _receipt(
@@ -615,6 +617,8 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert _STRICT_JSON_FIX_RULE in rules
     assert "Do not call `submit_false_positive_approvals` from this audit job" in rules
     assert "the check is a command that exercises the changed line" in rules
+    assert _NO_LOCAL_IMAGE_BUILD_RULE in rules
+    assert _DOCKER_BUILD_COMMAND not in rules
     assert "complete_security_run(code_results=" in rules
     assert "## Language contracts" in text
     assert "Do not ask for that Yes/No consent again" in text

@@ -11,7 +11,7 @@ from gitlab_security_mcp.software_audit import project_file_name
 from gitlab_security_mcp.source_findings import pending_source_reviews
 from gitlab_security_mcp.state import REPORT_GENERATED, RunState, summarize_trees
 from gitlab_security_mcp.util import atomic_write_text
-from gitlab_security_mcp.workflow import JOB_REPORT
+from gitlab_security_mcp.workflow import CONTAINER_APPLIED_UNVERIFIED, JOB_REPORT
 
 _NO_OTHER_UNRESOLVED_ROW = (
     "| None reported | No other unresolved or unattempted code findings |"
@@ -33,6 +33,12 @@ _AUDIT_REPORT_LINK = (
 UNRESOLVED_REPORT_NAME = "unresolved-remediation.md"
 REMEDIATION_REPORT_STEM = "security-remediation-report-"
 _REPORT_PREFIX_SEPARATOR = "-"
+_IMAGE_TAG_STRATEGY = "image_tag"
+_CHANGE_APPLIED = "APPLIED"
+_IMAGE_RESCAN_REASON = (
+    "Image recipe update applied; the built image and vulnerability status remain "
+    "unverified. A separate image build and scan are still needed."
+)
 
 
 def report_prefix(root: Path, state: RunState) -> str:
@@ -261,8 +267,13 @@ def _unresolved_issues(state: RunState) -> list[dict]:
         )
         if host_result.get("status") == "fixed":
             continue
+        applied_unverified = host_result.get("status") == CONTAINER_APPLIED_UNVERIFIED
         decision = assessment.get("decision") or finding.get("remediationDecision")
         outcome = outcomes.get(finding_id) or {}
+        image_unverified = (
+            outcome.get("strategy") == _IMAGE_TAG_STRATEGY
+            and outcome.get("status") == _CHANGE_APPLIED
+        )
         qualification = finding.get("packageQualification") or {}
         release = (finding.get("proposedFix") or {}).get("release_selection") or {}
         advisory_warning = (
@@ -278,8 +289,17 @@ def _unresolved_issues(state: RunState) -> list[dict]:
             "status"
         ) != "APPLIED"
         unapplied = decision == "CHANGE_REQUIRED" and outcome.get("status") != "APPLIED"
-        if decision == "FALSE_POSITIVE" or (
-            outcome.get("status") == "APPLIED" and not pending and not advisory_warning
+        if (
+            not applied_unverified
+            and not image_unverified
+            and (
+                decision == "FALSE_POSITIVE"
+                or (
+                    outcome.get("status") == "APPLIED"
+                    and not pending
+                    and not advisory_warning
+                )
+            )
         ):
             continue
         failed = (
@@ -301,6 +321,8 @@ def _unresolved_issues(state: RunState) -> list[dict]:
             and not failed
             and not pending
             and not required
+            and not applied_unverified
+            and not image_unverified
         ):
             continue
         detail = reasons.get(finding_id) or {}
@@ -326,8 +348,15 @@ def _unresolved_issues(state: RunState) -> list[dict]:
                     set(finding.get("securityValidationSites") or [])
                 ),
                 "location": finding.get("location") or {},
-                "decision": outcome.get("status") if failed else decision,
+                "decision": (
+                    CONTAINER_APPLIED_UNVERIFIED
+                    if applied_unverified or image_unverified
+                    else outcome.get("status")
+                    if failed
+                    else decision
+                ),
                 "reason": host_result.get("reason")
+                or (_IMAGE_RESCAN_REASON if image_unverified else None)
                 or (outcome.get("detail") if failed or pending else None)
                 or advisory_warning
                 or (

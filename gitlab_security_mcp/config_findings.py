@@ -1,9 +1,10 @@
 """Plan line-bound fixes for Dockerfile, nginx, and GitLab CI findings.
 
-Only the cited instruction can change. A rule applies only when its current
-publisher pages are read again before the edit. GitLab solution text is never
-written into the file. Unpinned Alpine ``apk add`` packages receive a minimum
-version published by the Alpine branch the stage evidently uses.
+Only the cited instruction and its required stage-local arguments can change.
+A rule applies only when its current publisher pages are read again before the
+edit. GitLab solution text is never written into the file. Unpinned Alpine
+``apk add`` packages receive a minimum version published by the Alpine branch
+the stage evidently uses.
 """
 
 from __future__ import annotations
@@ -25,6 +26,26 @@ _RAISE_A_CONFIGURATION_REPLACEMENT_CANNOT_ADD_LINES = (
 )
 _RAISE_A_CONFIGURATION_PLAN_CANNOT_EDIT_THE_SAME_LINE = (
     "A configuration plan cannot edit the same line twice."
+)
+_RAISE_INVALID_CONFIGURATION_ARGUMENT = (
+    "The planned Dockerfile argument is invalid or conflicts with the current file."
+)
+_APK_NO_BUILD_STAGE = (
+    "The cited RUN has no build stage, so no Dockerfile argument was added."
+)
+_APK_PRECEDING_HEREDOC = (
+    "A preceding Dockerfile heredoc prevents safe instruction identification; "
+    "the Dockerfile was left unchanged."
+)
+_DOCKER_HEREDOC_OPERATOR = "<<"
+_APK_MANUAL_DECISION = "manual"
+_APK_PLAN_DESCRIPTION = (
+    "Require {pairs} in the cited apk add instruction using the current Alpine "
+    "{branch} versions ({method}; official x86_64 package index). "
+    "Declare stage-local build arguments {arguments} immediately before the RUN. "
+    "Newer versions are allowed; package requirements are quoted to prevent "
+    "shell redirection. Build arguments can be overridden and the built image "
+    "must be checked against the required minimum."
 )
 _RAISE_IS_NOT_A_FILE_INSIDE_THE_REPOSITORY = "{} is not a file inside the repository."
 _RAISE_THE_CITED_LINE_NO_LONGER_MATCHES_THE_PLANNED = (
@@ -64,8 +85,13 @@ _ALPINE_RELEASES_PAGE = "https://alpinelinux.org/releases/"
 _APK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*")
 _APK_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9+._-]*)=(\S+)")
 _APK_MINIMUM = re.compile(
-    r"""(["'])[A-Za-z0-9][A-Za-z0-9+._-]*>=[A-Za-z0-9][A-Za-z0-9+._-]*\1"""
+    r"""(["'])[A-Za-z0-9][A-Za-z0-9+._-]*>=(?:[A-Za-z0-9][A-Za-z0-9+._-]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})\1"""
 )
+_APK_ARGUMENT = re.compile(
+    r"ARG ([A-Za-z_][A-Za-z0-9_]*)=([A-Za-z0-9][A-Za-z0-9+._-]*)"
+)
+_ARG_VERSION_SUFFIX = "_VERSION"
+_ARG_COLLISION_SUFFIX_START = 2
 # A fuzzy ``name~version`` constraint is already restricted; it is neither edited nor evidence.
 _APK_RANGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*~\S+")
 _SEPARATORS = frozenset({"&&", "||", ";", "|"})
@@ -255,12 +281,25 @@ def apply_config_line(root: Path, plan: Plan) -> list[str]:
         text = stream.read()
     ending = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
+    existing_names = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
+    for edit in edits:
+        before = edit.get("before", [])
+        if not isinstance(before, list):
+            raise ValueError(_RAISE_INVALID_CONFIGURATION_ARGUMENT)
+        for argument in before:
+            match = (
+                _APK_ARGUMENT.fullmatch(argument) if isinstance(argument, str) else None
+            )
+            if match is None or match.group(1) in existing_names:
+                raise ValueError(_RAISE_INVALID_CONFIGURATION_ARGUMENT)
+            existing_names.add(match.group(1))
     for edit in edits:
         index = int(edit["line"]) - 1
         if index < 0 or index >= len(lines) or lines[index] != edit["expected"]:
             raise ValueError(_RAISE_THE_CITED_LINE_NO_LONGER_MATCHES_THE_PLANNED)
-    for edit in edits:
-        lines[int(edit["line"]) - 1] = edit["replacement"]
+    for edit in sorted(edits, key=lambda item: int(item["line"]), reverse=True):
+        index = int(edit["line"]) - 1
+        lines[index : index + 1] = [*edit.get("before", []), edit["replacement"]]
     updated = ending.join(lines)
     if text.endswith(("\n", "\r\n")):
         updated += ending
@@ -553,6 +592,19 @@ def _apk_pin_plan(
             "The cited Dockerfile line is not part of a RUN instruction, so no apk "
             "package was pinned.",
         )
+    if any(
+        _DOCKER_HEREDOC_OPERATOR in line
+        for line in lines[: target.start]
+        if not line.lstrip().startswith("#")
+    ):
+        return ConfigAssessment(_APK_MANUAL_DECISION, _APK_PRECEDING_HEREDOC)
+    if not any(
+        item.keyword == "FROM" and item.start < target.start for item in instructions
+    ):
+        return ConfigAssessment(
+            "manual",
+            _APK_NO_BUILD_STAGE,
+        )
     packages, reason = _apk_packages(lines, target)
     if reason is not None:
         return ConfigAssessment(
@@ -581,13 +633,31 @@ def _apk_pin_plan(
             "manual",
             f"{exc} The apk packages were not pinned; the Dockerfile was left unchanged.",
         )
-    missing = [name for name in names if not found.versions.get(name)]
+    missing = [
+        name
+        for name in names
+        if not isinstance(found.versions.get(name), str)
+        or not _APK_NAME.fullmatch(found.versions[name])
+    ]
     if missing:
         return ConfigAssessment(
             "manual",
             f"No current Alpine {found.branch} version was found for "
             f"{', '.join(missing)}; the Dockerfile was left unchanged.",
         )
+    used = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(lines)))
+    arguments = {}
+    for name in names:
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", name).upper() + _ARG_VERSION_SUFFIX
+        if stem[0].isdigit():
+            stem = "_" + stem
+        argument = stem
+        suffix = _ARG_COLLISION_SUFFIX_START
+        while argument in used:
+            argument = f"{stem}_{suffix}"
+            suffix += 1
+        arguments[name] = argument
+        used.add(argument)
     edits = []
     for line_number in sorted({word.line for word in unpinned}):
         replacement = lines[line_number]
@@ -598,7 +668,7 @@ def _apk_pin_plan(
         ):
             replacement = (
                 replacement[: word.start]
-                + f'"{word.text}>={found.versions[word.text]}"'
+                + f'"{word.text}>=${{{arguments[word.text]}}}"'
                 + replacement[word.end :]
             )
         edits.append(
@@ -608,12 +678,23 @@ def _apk_pin_plan(
                 "replacement": replacement,
             }
         )
+    start_edit = next(
+        (edit for edit in edits if edit["line"] == target.start + 1), None
+    )
+    if start_edit is None:
+        start_edit = {
+            "line": target.start + 1,
+            "expected": lines[target.start],
+            "replacement": lines[target.start],
+        }
+        edits.insert(0, start_edit)
+    start_edit["before"] = [
+        f"ARG {arguments[name]}={found.versions[name]}" for name in names
+    ]
     pairs = ", ".join(f"{name}>={found.versions[name]}" for name in names)
-    description = (
-        f"Require {pairs} in the cited apk add instruction using the current Alpine "
-        f"{found.branch} versions ({found.method}; official x86_64 package index). "
-        "Newer versions are allowed; package requirements are quoted to prevent "
-        "shell redirection."
+    declared = ", ".join(f"{arguments[name]}={found.versions[name]}" for name in names)
+    description = _APK_PLAN_DESCRIPTION.format(
+        pairs=pairs, branch=found.branch, method=found.method, arguments=declared
     )
     plan = Plan(
         strategy="config_line",
@@ -625,7 +706,7 @@ def _apk_pin_plan(
         files=[],
         manager=None,
         description=description,
-        oracle=" ".join(f"{name}>={found.versions[name]}" for name in names),
+        oracle=" ".join(f"{name}>=${{{arguments[name]}}}" for name in names),
         line=edits[0]["line"],
         expected_line=edits[0]["expected"],
         replacement_line=edits[0]["replacement"],

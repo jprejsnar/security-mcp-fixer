@@ -11,6 +11,7 @@ from gitlab_security_mcp.versions import (
 )
 
 FINDING = {"identifiers": ["CVE-2021-23337"], "title": "lodash"}
+CNA_UNRESOLVED_SUMMARY = "structured versions do not establish"
 
 
 @pytest.mark.parametrize("independent_bounds", [True, False])
@@ -242,6 +243,7 @@ def test_distribution_package_skips_github_and_nvd_and_is_never_cleared():
     # Assert
     assert result.affected is None
     assert "ubuntu 26.04" in result.summary
+    assert CNA_UNRESOLVED_SUMMARY in result.summary
     assert "api.github.com" not in hosts
     assert "services.nvd.nist.gov" not in hosts
     assert "cveawg.mitre.org" in hosts

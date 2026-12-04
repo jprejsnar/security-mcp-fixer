@@ -16,6 +16,8 @@ from gitlab_security_mcp.report import render
 from gitlab_security_mcp.software_audit import project_file_name
 from gitlab_security_mcp.state import RunState
 
+DOCKERFILE_NAME = "Dockerfile"
+
 
 def _ordered_engine(tmp_path, monkeypatch, job=3):
     """Provide one ordered run with separate package and source candidates."""
@@ -105,6 +107,40 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
     )
 
 
+def test_unreviewed_packages_can_be_deferred_to_false_positive_approval(
+    tmp_path, monkeypatch
+):
+    """A missing release review must not strand the run or authorize updates."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    ctx = _context()
+    approval = AsyncMock(return_value={"status": "AWAITING_HUMAN"})
+    monkeypatch.setattr(server, "submit_false_positive_approvals", approval)
+    repo_root = str(tmp_path)
+
+    async def exercise():
+        before = await server.complete_security_run(ctx, repo_root)
+        after = await server.complete_security_run(
+            ctx, repo_root, defer_package_updates=True
+        )
+        return before.structured_content, after.structured_content
+
+    # Act
+    before, after = asyncio.run(exercise())
+
+    # Assert
+    assert before["status"] == "PACKAGE_SELECTION_REQUIRED"
+    assert "defer_package_updates=true" in before["defer_package_updates"]
+    assert after["status"] == "AWAITING_HUMAN"
+    assert engine.state.workflow["current"] == workflow.JOB_FALSE_POSITIVES
+    selection = engine.state.workflow["package_selection"]
+    assert selection["status"] == "SKIPPED"
+    assert selection["selected_ids"] == []
+    assert selection["candidate_ids"] == ["one", "two"]
+    assert not engine.state.changes
+    approval.assert_awaited_once_with(ctx, repo_root)
+
+
 def test_ordered_jobs_reject_early_dismissal_source_and_audit(tmp_path, monkeypatch):
     """Prevent remote approval and audit work before the package job completes."""
     # Arrange
@@ -144,7 +180,124 @@ def test_package_job_cannot_finish_before_selected_update_attempt(
     result = asyncio.run(server.complete_security_run(_context(), str(tmp_path)))
     # Assert
     assert result.structured_content["status"] == "PACKAGE_FIXES_REQUIRED"
+    deferred = asyncio.run(
+        server.complete_security_run(
+            _context(), str(tmp_path), defer_package_updates=True
+        )
+    )
+    assert deferred.structured_content["status"] == "PACKAGE_DEFERRAL_UNAVAILABLE"
+    assert engine.state.fix_selection["selected_ids"] == ["one"]
     assert engine.state.workflow["current"] == 3
+
+
+def test_container_fix_can_be_applied_without_a_local_image_build(
+    tmp_path, monkeypatch
+):
+    """Keep approved recipe edits visible as unverified until separately scanned."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=5)
+    engine.state.findings.append(
+        {
+            "id": "container",
+            "title": "OpenSSL package",
+            "category": "container_scanning",
+            "location": {
+                "image": "registry.example.invalid/app:sha",
+                "operatingSystem": "alpine",
+            },
+            "installedVersion": "3.5.9-r2",
+            "proposedFix": {
+                "strategy": "container_package_review",
+                "ecosystem": "container",
+                "package": "libssl3",
+                "installed": "3.5.9-r2",
+                "target": "3.5.10-r0",
+                "description": "WARNING: The CVE CNA record is not available.",
+            },
+        }
+    )
+    engine.state.decisions["container"] = {
+        "decision": "CHANGE_REQUIRED",
+        "reason": "WARNING: The CVE CNA record is not available.",
+    }
+    candidates = engine.fix_selection_candidates()["candidates"]
+    container = next(item for item in candidates if item["id"] == "container")
+    engine.record_fix_selection(candidates, ["container"], "APPROVED")
+    build = Mock()
+    monkeypatch.setattr(server, "_server_source_validation", build)
+    fixed = {"id": "container", "status": "fixed", "reason": "Updated image."}
+    recipe = tmp_path / DOCKERFILE_NAME
+    recipe.write_text(
+        "FROM alpine:3.22\nARG LIBSSL3_VERSION=3.5.10-r0\n"
+        'RUN apk add "libssl3>=${LIBSSL3_VERSION}"\n',
+        encoding="utf-8",
+    )
+
+    # Act
+    unvalidated = asyncio.run(server._fill_source_validation(engine, [fixed]))
+    missing_validation = server._record_code_results(engine, unvalidated)
+    incomplete = server._record_code_results(
+        engine, [{**fixed, "validation": "Application build passed."}]
+    )
+    downgraded = engine.state.workflow["code_results"]["gitlab:container"]["status"]
+    missing_recipe_check = server._record_code_results(
+        engine, [{**fixed, "status": workflow.CONTAINER_APPLIED_UNVERIFIED}]
+    )
+    complete = server._record_code_results(
+        engine,
+        [
+            {
+                **fixed,
+                "status": workflow.CONTAINER_APPLIED_UNVERIFIED,
+                "validation": "Reviewed the Dockerfile and version constraint.",
+            }
+        ],
+    )
+    payload, _markdown = render(engine.state, staged=[], diff_stat="", diff_files="")
+
+    # Assert
+    title, details = server._fix_choice_text(container)
+    assert "libssl3" in title
+    assert server._CONTAINER_CNA_CHOICE_WARNING in title
+    assert "registry.example.invalid/app:sha" in details
+    assert "WARNING" in details
+    assert server._workflow_source_ids(engine.state.fix_selection) == ["container"]
+    assert missing_validation["status"] == missing_recipe_check["status"] == "ERROR"
+    assert incomplete is None
+    assert downgraded == workflow.CONTAINER_APPLIED_UNVERIFIED
+    assert complete is None
+    assert (
+        engine.state.workflow["code_results"]["gitlab:container"]["status"]
+        == workflow.CONTAINER_APPLIED_UNVERIFIED
+    )
+    unresolved = next(
+        row for row in payload["unresolved_issues"] if row["id"] == "container"
+    )
+    assert unresolved["decision"] == workflow.CONTAINER_APPLIED_UNVERIFIED
+    assert server._CONTAINER_UNVERIFIED_NOTICE in unresolved["reason"]
+    assert "3.5.10-r0" in recipe.read_text(encoding="utf-8")
+    build.assert_not_called()
+
+
+def test_unverified_container_result_rejects_non_container_fix(tmp_path, monkeypatch):
+    """Do not use the container-only outcome to bypass source validation."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=5)
+    candidates = engine.fix_selection_candidates()["candidates"]
+    engine.record_fix_selection(candidates, ["source"], "APPROVED")
+    result = {
+        "id": "source",
+        "status": workflow.CONTAINER_APPLIED_UNVERIFIED,
+        "reason": "Changed source.",
+        "validation": "Reviewed source.",
+    }
+
+    # Act
+    recorded = server._record_code_results(engine, [result])
+
+    # Assert
+    assert recorded["status"] == "ERROR"
+    assert not engine.state.workflow["code_results"]
 
 
 def test_ordered_background_completion_names_failure_and_next_tool(
@@ -179,6 +332,38 @@ def test_ordered_background_completion_names_failure_and_next_tool(
     assert receipt["next_tool"] == "complete_security_run"
     assert "Next: complete_security_run" in caplog.text
     assert "see run status" not in receipt["current_step"]
+
+
+def test_background_completion_does_not_offer_stale_job_continuation(
+    tmp_path, monkeypatch, caplog
+):
+    """A callback that advances to audit must not advertise its old job's tool."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    engine.state.workflow["package_selection"] = {
+        "request_id": "ordered",
+        "status": "APPROVED",
+        "package_execution": {"status": "COMPLETED"},
+    }
+    monkeypatch.setattr(server, "_background_status", {})
+    monkeypatch.setattr(server, "_progress_calls", 0)
+    monkeypatch.setattr(server, "_progress_console_enabled", False)
+    monkeypatch.setattr(server, "_console_for_progress", lambda: None)
+    monkeypatch.setattr(server, "_finish_progress_call", Mock(return_value=None))
+
+    @server._with_background_progress("Security fix selection and execution")
+    async def worker(ctx, selected, request_id):
+        """Advance the workflow before the original callback finishes."""
+        selected.state.workflow["current"] = workflow.JOB_AUDIT
+        return {"status": "COMPLETED"}
+
+    # Act
+    asyncio.run(worker(_context(), engine, "ordered"))
+
+    # Assert
+    receipt = server._background_for(engine)[0]
+    assert receipt["next_tool"] is None
+    assert "Next: complete_security_run" not in caplog.text
 
 
 def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkeypatch):

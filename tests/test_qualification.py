@@ -1997,6 +1997,62 @@ def major_package_update(tmp_path, package_engine, package_policy, package_revie
     return package_engine, package_review, source
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_approved_batch_attempts_major_before_other_dependency_edits(
+    major_package_update, monkeypatch, stale
+):
+    """Keep earlier minor edits from invalidating major review without bypassing freshness."""
+    # Arrange
+    engine, review, source = major_package_update
+    engine.state.findings.append({"id": "minor", "proposedFix": {}})
+    engine.state.fix_selection = {
+        "request_id": "batch",
+        "status": "APPROVED",
+        "selected_ids": ["minor", "package"],
+        "package_execution": {"status": "QUEUED"},
+    }
+    if stale:
+        source.write_text(
+            'import example from "example";\nexample("changed");\n', encoding="utf-8"
+        )
+    calls = []
+
+    def run_step(operation, *args, **kwargs):
+        """Qualify the major review and simulate the other dependency edit."""
+        calls.append((operation, args[0]))
+        if operation == "qualify_package_update" and args[0] == "package":
+            return engine.qualify_package_update(*args)
+        if operation == "apply_minimal_fix" and args[0] == "minor":
+            manifest = engine.repo_root / "package.json"
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["dependencies"]["other"] = "1.0.1"
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+        return {
+            "status": "QUALIFIED"
+            if operation == "qualify_package_update"
+            else "APPLIED"
+        }
+
+    monkeypatch.setattr(engine, "run_approved_fix", run_step)
+    monkeypatch.setattr(engine, "generate_local_report", lambda: None)
+
+    # Act
+    result = engine.execute_selected_package_updates(
+        "batch",
+        {"minor": {}, "package": review},
+        tree_snapshot(engine.repo_root),
+        threading.Event(),
+    )
+
+    # Assert
+    assert calls[0] == ("qualify_package_update", "package")
+    assert result["status"] == ("PARTIAL_FAILURE" if stale else "COMPLETED")
+    assert (("apply_minimal_fix", "package") in calls) is not stale
+    assert ("apply_minimal_fix", "minor") in calls
+    if stale:
+        assert "Caller scan changed" in result["reason"]
+
+
 @pytest.mark.parametrize(
     "failure", [None, "build", "runtime", "source_edit", "script_edit"]
 )
@@ -2101,6 +2157,7 @@ def test_transitive_major_update_requires_dependency_source_review(
     [("minimatch", "10.2.6", "11.0.1"), ("glob", "10.5.0", "14.0.2")],
 )
 @pytest.mark.parametrize("corporate_policy", [False, True])
+@pytest.mark.parametrize("reintroduced", [False, True])
 def test_nested_transitive_pnpm_major_update_preserves_callers(
     tmp_path,
     package_policy,
@@ -2109,6 +2166,7 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
     installed,
     target,
     corporate_policy,
+    reintroduced,
 ):
     """Nested transitive pnpm major update preserves callers."""
     # Arrange
@@ -2126,8 +2184,9 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
         ),
         encoding="utf-8",
     )
+    selector = f"{package}@{installed.split('.')[0]}"
     (frontend / "pnpm-workspace.yaml").write_text(
-        f"packages:\n  - .\noverrides:\n  {package}: {installed}\n", encoding="utf-8"
+        f"packages:\n  - .\noverrides:\n  {selector}: {installed}\n", encoding="utf-8"
     )
     lock = frontend / "pnpm-lock.yaml"
     lock.write_text(f"packages:\n  {package}@{installed}: {{}}\n", encoding="utf-8")
@@ -2152,7 +2211,9 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
         if argv[1:] == ["install", "--lockfile-only", "--ignore-scripts"]:
             assert kwargs["cwd"] == frontend.resolve()
             lock.write_text(
-                f"packages:\n  {package}@{target}: {{}}\n", encoding="utf-8"
+                f"overrides:\n  {selector}: {target}\n"
+                f"packages:\n  {package}@{target}: {{}}\n",
+                encoding="utf-8",
             )
         return CommandResult(
             argv, 0, "CHECK_PASSED\nTests: 1 passed", "", 0, False, "", ""
@@ -2217,12 +2278,31 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
     # Act
     qualified = engine.qualify_package_update(package, package_review)
     applied = engine.apply_minimal_fix(package)
-    validated = engine.run_validation_matrix()
+    if reintroduced:
+        lock.write_text(
+            lock.read_text(encoding="utf-8") + f"  {package}@{installed}: {{}}\n",
+            encoding="utf-8",
+        )
+        validated = engine._validate_current_batch()
+    else:
+        validated = engine.run_validation_matrix()
 
     # Assert
     assert qualified["status"] == "QUALIFIED", qualified
     assert applied["status"] == "APPLIED", applied
+    if reintroduced:
+        assert validated["status"] == "VALIDATION_FAILED"
+        assert validated["build_skipped"]
+        assert any(
+            row.get("expected_version") == target
+            and "still contains" in row.get("detail", "")
+            for row in validated["results"]
+        )
+        return
     assert validated["status"] == "VALIDATION_COMPLETE", validated
+    assert f"  {selector}: {target}" in (frontend / "pnpm-workspace.yaml").read_text(
+        encoding="utf-8"
+    )
     assert engine.state.changes[0]["qualification_status"] == "VALIDATED"
     assert all(path.read_bytes() == contents for path, contents in original.items())
     assert policy_path.exists() is corporate_policy

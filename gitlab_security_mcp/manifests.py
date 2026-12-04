@@ -9,11 +9,13 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from io import StringIO
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
 from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.tokens import CommentToken
 
@@ -105,6 +107,42 @@ _RAISE_MAVEN_MODULE_MUST_STAY_INSIDE_THE_REPOSITORY = (
 )
 _RAISE_CONFLICTING_LEGACY_WORKSPACE_PNPM_OVERRIDES_REQUIRE_REVIEW = (
     "Conflicting legacy/workspace pnpm overrides require review"
+)
+_RAISE_PNPM_SCOPE_REQUIRES_INSTALLED_VERSION = (
+    "A pnpm override requires a known installed version to select a major scope."
+)
+_RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW = (
+    "Existing pnpm overrides for {} cannot be safely scoped or updated automatically; "
+    "review their selectors, comments, and affected consumers."
+)
+_RAISE_PNPM_OVERRIDE_PLAN_CHANGED = (
+    "The reviewed pnpm override selectors or their existing values changed; "
+    "select and approve the update again."
+)
+_RAISE_PNPM_LOCKFILE_OVERRIDE_MISMATCH = (
+    "pnpm-lock.yaml does not record every approved override at the target version."
+)
+_RAISE_PNPM_LOCKFILE_DOCUMENTS = (
+    "pnpm-lock.yaml must contain one workspace document, optionally preceded "
+    "by a pnpm boot document with the same lockfile version."
+)
+_PNPM_BOOT_DEPENDENCY_KEYS = ("configDependencies", "packageManagerDependencies")
+_RAISE_PNPM_LOCKFILE_TARGET_MISSING = (
+    "pnpm-lock.yaml does not contain the approved {} version {}."
+)
+_RAISE_PNPM_LOCKFILE_INSTALLED_REMAINS = (
+    "pnpm-lock.yaml still contains the reported {} version {}; "
+    "the scoped override did not establish that the finding was resolved."
+)
+_RAISE_PNPM_FLOW_OVERRIDE_REVIEW = "Flow-style pnpm overrides require manual review to avoid reformatting the workspace."
+_PNPM_FLOW_OVERRIDES = re.compile(r"""^(['"]?)overrides\1\s*:\s*\{""", re.MULTILINE)
+_PNPM_REPLACEABLE_VERSION = re.compile(r"[~^]?\d+\.\d+\.\d+")
+_PNPM_MAJOR_SELECTOR_SUFFIX = r"@\^?(\d+)"
+_PNPM_BOUNDED_OVERRIDE_RANGE = re.compile(r"(?:>=\d+\.\d+\.\d+ )?<\d+\.\d+\.\d+")
+_PNPM_EXACT_OVERRIDE_RANGE = re.compile(r"\d+\.\d+\.\d+")
+_RAISE_PNPM_WORKSPACE_REFLOW = "The pnpm workspace edit would reformat unrelated content; manual review is required."
+_PNPM_SECURITY_OVERRIDE_COMMENT = (
+    "Security update; verify affected callers and release-age policy."
 )
 _RAISE_A_GRADLE_RESOLUTION_OVERRIDE_REQUIRES_EXACT_CONFIGURATION_NAMES = (
     "A Gradle resolution override requires exact configuration names"
@@ -1155,8 +1193,270 @@ def _append_before_trailing_gap(
     comments.items[key] = [None, None, moved, None]
 
 
+def pnpm_override_selectors(
+    root: Path, package: str, installed: str | None, manifest: str
+) -> dict[str, str | None]:
+    """Choose existing overrides or a nonoverlapping installed-major selector."""
+    parsed = parse_version(installed)
+    if (
+        installed is None
+        or parsed is None
+        or parsed.is_prerelease
+        or len(parsed.release) < 3
+    ):
+        raise ValueError(_RAISE_PNPM_SCOPE_REQUIRES_INSTALLED_VERSION)
+    path = _destination(root, manifest)
+    text = _read(path) if path.exists() else ""
+    try:
+        data = YAML().load(text) if text.strip() else {}
+    except YAMLError as exc:
+        raise ValueError(_RAISE_COULD_NOT_PARSE_PNPM_WORKSPACE_YAML_SAFELY) from exc
+    if not isinstance(data, dict):
+        raise ValueError(_RAISE_PNPM_WORKSPACE_YAML_MUST_CONTAIN_A_MAPPING)
+    if isinstance(data, CommentedMap) and data.fa.flow_style():
+        raise ValueError(_RAISE_PNPM_FLOW_OVERRIDE_REVIEW)
+    overrides = data.get("overrides")
+    if overrides is None:
+        overrides = {}
+    if (
+        isinstance(overrides, CommentedMap) and overrides.fa.flow_style()
+    ) or _PNPM_FLOW_OVERRIDES.search(text):
+        raise ValueError(_RAISE_PNPM_FLOW_OVERRIDE_REVIEW)
+    package_data = _read_json(path.parent / "package.json") or {}
+    legacy = (package_data.get("pnpm") or {}).get("overrides") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError(_RAISE_PNPM_WORKSPACE_OVERRIDES_MUST_CONTAIN_A_MAPPING)
+    if not isinstance(legacy, dict):
+        raise ValueError(_RAISE_LEGACY_PNPM_OVERRIDES_MUST_CONTAIN_A_MAPPING)
+    if isinstance(overrides.get("rules"), dict):
+        raise ValueError(_RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW.format(package))
+    if any(
+        isinstance(key, str) and _pnpm_selector_matches(key, package) for key in legacy
+    ):
+        raise ValueError(_RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW.format(package))
+    merged = dict(legacy)
+    for key, value in overrides.items():
+        if key in merged and merged[key] != value:
+            raise ValueError(
+                _RAISE_CONFLICTING_LEGACY_WORKSPACE_PNPM_OVERRIDES_REQUIRE_REVIEW
+            )
+        merged[key] = value
+    related = {
+        key: value
+        for key, value in merged.items()
+        if isinstance(key, str) and _pnpm_selector_matches(key, package)
+    }
+    if (package in related and len(related) > 1) or any(
+        "*" in key or "?" in key for key in related
+    ):
+        raise ValueError(_RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW.format(package))
+    selected = {
+        key: value
+        for key, value in related.items()
+        if isinstance(value, str)
+        and _PNPM_REPLACEABLE_VERSION.fullmatch(value)
+        and range_allows(value, installed)
+    }
+    if len(selected) != len(related):
+        majors = {}
+        for key in related:
+            scope = re.fullmatch(re.escape(package) + _PNPM_MAJOR_SELECTOR_SUFFIX, key)
+            if scope is None:
+                raise ValueError(
+                    _RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW.format(package)
+                )
+            majors[key] = int(scope[1])
+        untouched = {majors[key] for key in related.keys() - selected.keys()}
+        changed = {majors[key] for key in selected} or {parsed.major}
+        if untouched & changed or parsed.major in untouched:
+            raise ValueError(_RAISE_PNPM_OVERRIDE_SCOPE_REQUIRES_REVIEW.format(package))
+    if selected and selected.keys() == related.keys() and package not in selected:
+        scopes = [key.removeprefix(f"{package}@") for key in selected]
+        if (
+            any(_PNPM_BOUNDED_OVERRIDE_RANGE.fullmatch(scope) for scope in scopes)
+            and all(
+                _PNPM_BOUNDED_OVERRIDE_RANGE.fullmatch(scope)
+                or _PNPM_EXACT_OVERRIDE_RANGE.fullmatch(scope)
+                for scope in scopes
+            )
+            and not any(range_allows(scope, installed) for scope in scopes)
+        ):
+            # A bounded override can force other requests onto the scanned version
+            # without covering a consumer that requests that version directly.
+            return {**selected, f"{package}@{installed}": None}
+    return selected or {f"{package}@{parsed.major}": None}
+
+
+def _pnpm_selector_matches(selector: str, package: str) -> bool:
+    """Match the target name, including supported parent and wildcard selectors."""
+    parts = re.split(r"(?<![ @|])>", selector.strip(), maxsplit=1)
+    target = parts[-1].strip().split(":", 1)[0]
+    separator = target.find("@", 1)
+    name = target[:separator] if separator >= 0 else target
+    return fnmatchcase(package, name)
+
+
+def _pnpm_outside_overrides(text: str) -> str:
+    """Keep the original bytes outside the top-level overrides block."""
+    lines = text.splitlines(keepends=True)
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"""^(['"]?)overrides\1\s*:""", line)
+        ),
+        None,
+    )
+    if start is None:
+        return text
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if lines[index].strip()
+            and not lines[index][0].isspace()
+            and not lines[index].startswith("#")
+        ),
+        len(lines),
+    )
+    while end > start + 1 and (
+        not lines[end - 1].strip() or lines[end - 1].startswith("#")
+    ):
+        end -= 1
+    return "".join(lines[:start] + lines[end:])
+
+
+def _pnpm_without_selected_overrides(
+    text: str, selectors: dict[str, str | None]
+) -> str | None:
+    """Keep every line except the single-line selectors being edited."""
+    data = YAML().load(text) if text.strip() else {}
+    overrides = data.get("overrides") if isinstance(data, dict) else None
+    if not isinstance(overrides, CommentedMap):
+        return None
+    lines = text.splitlines(keepends=True)
+    selected_lines = {
+        overrides.lc.key(selector)[0] for selector in selectors if selector in overrides
+    }
+    return "".join(
+        line for index, line in enumerate(lines) if index not in selected_lines
+    )
+
+
+def _pnpm_remove_stale_override_comments(
+    text: str,
+    overrides: CommentedMap,
+    selectors: dict[str, str | None],
+    installed: str | None,
+) -> str:
+    """Remove obsolete notes attached to existing pins, not adjacent entries."""
+    lines = text.splitlines(keepends=True)
+    removed = set()
+    for selector, previous in selectors.items():
+        if previous is None:
+            continue
+        versions = "|".join(
+            re.escape(value) for value in (previous.lstrip("^~"), installed) if value
+        )
+        old_version = re.compile(rf"(?<![\w.+-])(?:{versions})(?![\w+-]|\.\d)")
+        index, column = overrides.lc.key(selector)
+        indent = " " * column
+        start = index
+        while (
+            start > 0
+            and lines[start - 1].startswith(indent)
+            and lines[start - 1][column:].startswith("#")
+        ):
+            start -= 1
+        if any(old_version.search(line) for line in lines[start:index]):
+            removed.update(range(start, index))
+        value_index, value_column = overrides.lc.value(selector)
+        if value_index == index:
+            comment = re.search(r"\s+(#.*)", lines[index][value_column:])
+            if comment and old_version.search(comment[1]):
+                body = lines[index][: value_column + comment.start()]
+                newline = lines[index][len(lines[index].rstrip("\r\n")) :]
+                lines[index] = body + newline
+    return "".join(line for index, line in enumerate(lines) if index not in removed)
+
+
+def verify_pnpm_lock_overrides(
+    root: Path,
+    lockfile: str,
+    package: str,
+    selectors: dict[str, str | None],
+    version: str,
+    installed: str | None,
+) -> None:
+    """Reject a successful refresh if the lockfile lacks the approved overrides."""
+    path = _destination(root, lockfile)
+    if not path.is_file():
+        raise ValueError(_RAISE_PNPM_LOCKFILE_OVERRIDE_MISMATCH)
+    text = _read(path)
+    try:
+        documents = list(YAML(typ="safe", pure=True).load_all(text))
+    except YAMLError as exc:
+        raise ValueError(_RAISE_PNPM_LOCKFILE_DOCUMENTS) from exc
+    if (
+        not documents
+        or len(documents) > 2
+        or not all(isinstance(document, dict) for document in documents)
+    ):
+        raise ValueError(_RAISE_PNPM_LOCKFILE_DOCUMENTS)
+    if len(documents) == 2:
+        boot = documents[0]
+        importers = boot.get("importers")
+        importer = importers.get(".") if isinstance(importers, dict) else None
+        if (
+            not isinstance(importer, dict)
+            or not any(
+                isinstance(importer.get(key), dict)
+                for key in _PNPM_BOOT_DEPENDENCY_KEYS
+            )
+            or boot.get("overrides") is not None
+            or not boot.get("lockfileVersion")
+            or boot["lockfileVersion"] != documents[-1].get("lockfileVersion")
+        ):
+            raise ValueError(_RAISE_PNPM_LOCKFILE_DOCUMENTS)
+    lock = documents[-1]
+    overrides = lock.get("overrides")
+    if not isinstance(overrides, dict) or any(
+        str(overrides.get(selector)) != version for selector in selectors
+    ):
+        raise ValueError(_RAISE_PNPM_LOCKFILE_OVERRIDE_MISMATCH)
+
+    def resolved_versions(document: dict) -> list[str]:
+        packages = document.get("packages")
+        package_keys = (
+            "\n".join(f"  {key}:" for key in packages if isinstance(key, str))
+            if isinstance(packages, dict)
+            else ""
+        )
+        return _pnpm_versions(package_keys, package)
+
+    versions = resolved_versions(lock)
+    if version not in versions:
+        raise ValueError(_RAISE_PNPM_LOCKFILE_TARGET_MISSING.format(package, version))
+    if not installed:
+        raise ValueError(_RAISE_PNPM_SCOPE_REQUIRES_INSTALLED_VERSION)
+    if installed != version and (
+        installed in versions
+        or any(installed in resolved_versions(doc) for doc in documents[:-1])
+    ):
+        raise ValueError(
+            _RAISE_PNPM_LOCKFILE_INSTALLED_REMAINS.format(package, installed)
+        )
+
+
 def add_npm_override(
-    root: Path, package: str, version: str, manager: str, manifest: str = "package.json"
+    root: Path,
+    package: str,
+    version: str,
+    manager: str,
+    manifest: str = "package.json",
+    *,
+    installed: str | None = None,
+    selectors: dict[str, str | None] | None = None,
 ) -> str:
     """Pin a transitive package with npm overrides, pnpm overrides, or yarn resolutions.
 
@@ -1168,17 +1468,33 @@ def add_npm_override(
     path = _destination(root, manifest)
     text = "" if manager == "pnpm" and not path.exists() else _read(path)
     if manager == "pnpm" and path.name == "pnpm-workspace.yaml":
+        chosen = pnpm_override_selectors(root, package, installed, manifest)
+        if selectors is not None and chosen != selectors:
+            raise ValueError(_RAISE_PNPM_OVERRIDE_PLAN_CHANGED)
         yaml = YAML()
         yaml.preserve_quotes = True
         yaml.indent(mapping=2, sequence=4, offset=2)
-        yaml.line_break = "\r\n" if "\r\n" in text else "\n"
+        line_break = "\r\n" if "\r\n" in text else "\n"
+        yaml.line_break = "\n"
         try:
-            data = yaml.load(text) if text.strip() else {}
+            data = (
+                yaml.load(text.replace("\r\n", "\n"))
+                if text.strip()
+                else CommentedMap()
+            )
             if not isinstance(data, dict):
                 raise ValueError(_RAISE_PNPM_WORKSPACE_YAML_MUST_CONTAIN_A_MAPPING)
-            overrides = data.setdefault("overrides", {})
+            overrides = data.setdefault("overrides", CommentedMap())
             if not isinstance(overrides, dict):
                 raise ValueError(_RAISE_PNPM_WORKSPACE_OVERRIDES_MUST_CONTAIN_A_MAPPING)
+            if isinstance(overrides, CommentedMap):
+                cleaned = _pnpm_remove_stale_override_comments(
+                    text, overrides, chosen, installed
+                )
+                if cleaned != text:
+                    text = cleaned
+                    data = yaml.load(text.replace("\r\n", "\n"))
+                    overrides = data["overrides"]
             package_data = _read_json(path.parent / "package.json") or {}
             legacy = (package_data.get("pnpm") or {}).get("overrides") or {}
             if not isinstance(legacy, dict):
@@ -1189,10 +1505,31 @@ def add_npm_override(
                         _RAISE_CONFLICTING_LEGACY_WORKSPACE_PNPM_OVERRIDES_REQUIRE_REVIEW
                     )
                 overrides.setdefault(name, value)
-            _append_before_trailing_gap(overrides, package, version, yaml.line_break)
+            for selector in chosen:
+                is_new = selector not in overrides
+                _append_before_trailing_gap(
+                    overrides, selector, version, yaml.line_break
+                )
+                if is_new:
+                    prior = overrides.ca.items.get(selector)
+                    gap = (
+                        prior[_YAML_POST_VALUE_COMMENT].value
+                        if prior and prior[_YAML_POST_VALUE_COMMENT] is not None
+                        else ""
+                    )
+                    overrides.yaml_add_eol_comment(
+                        _PNPM_SECURITY_OVERRIDE_COMMENT, selector, column=0
+                    )
+                    overrides.ca.items[selector][_YAML_POST_VALUE_COMMENT].value += gap
             with StringIO() as stream:
                 yaml.dump(data, stream)
-                rendered = stream.getvalue()
+                rendered = stream.getvalue().replace("\n", line_break)
+            if _pnpm_outside_overrides(text) != _pnpm_outside_overrides(rendered):
+                raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+            before = _pnpm_without_selected_overrides(text, chosen)
+            after = _pnpm_without_selected_overrides(rendered, chosen)
+            if before is not None and before != after:
+                raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
         except YAMLError as exc:
             raise ValueError(_RAISE_COULD_NOT_PARSE_PNPM_WORKSPACE_YAML_SAFELY) from exc
         _write(path, rendered)

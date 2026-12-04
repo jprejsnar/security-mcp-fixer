@@ -275,7 +275,17 @@ def test_nested_pnpm_plan_applies_only_in_frontend(
     plan, reason = plan_remediation(tmp_path, {}, hit, target)
     assert plan is not None, reason
     runner = Mock()
-    runner.run.return_value = CommandResult(["pnpm"], 0, "", "", 0, False, "", "")
+    selector = f"{package}@{installed.split('.')[0]}"
+
+    def refresh(*args, **kwargs):
+        """Record the scoped override in the simulated refreshed lockfile."""
+        (frontend / "pnpm-lock.yaml").write_text(
+            f"overrides:\n  {selector}: {target}\npackages:\n  {package}@{target}: {{}}\n",
+            encoding="utf-8",
+        )
+        return CommandResult(["pnpm"], 0, "", "", 0, False, "", "")
+
+    runner.run.side_effect = refresh
 
     # Act
     result = apply_plan(tmp_path, plan, runner, lambda name: name)
@@ -295,7 +305,7 @@ def test_nested_pnpm_plan_applies_only_in_frontend(
     data = YAML(typ="safe").load(
         (frontend / "pnpm-workspace.yaml").read_text(encoding="utf-8")
     )
-    assert data["overrides"][package] == target
+    assert data["overrides"][selector] == target
     assert json.loads((frontend / "package.json").read_text(encoding="utf-8")) == {
         "name": "frontend"
     }
@@ -483,7 +493,7 @@ def test_nested_pnpm_workspace_override_preserves_existing_configuration(tmp_pat
     original = manifest.read_bytes()
     workspace = frontend / "pnpm-workspace.yaml"
     workspace.write_text(
-        'packages:\n  - .\n\n# Corporate pins\noverrides:\n  minimatch: "11.0.0"\n  "glob@10>minimatch": 9.0.9\n',
+        'packages:\n  - .\n\n# Corporate pins\noverrides:\n  minimatch@11: "11.0.0"\n  "glob@10>parser": 9.0.9\n',
         encoding="utf-8",
     )
     (frontend / "pnpm-lock.yaml").write_text(
@@ -493,7 +503,16 @@ def test_nested_pnpm_workspace_override_preserves_existing_configuration(tmp_pat
     plan, reason = plan_remediation(tmp_path, {}, hit, "11.0.1")
     assert plan is not None, reason
     runner = Mock()
-    runner.run.return_value = CommandResult(["pnpm"], 0, "", "", 0, False, "", "")
+
+    def refresh(*args, **kwargs):
+        """Record the approved override in the simulated refreshed lockfile."""
+        (frontend / "pnpm-lock.yaml").write_text(
+            "overrides:\n  minimatch@11: 11.0.1\npackages:\n  minimatch@11.0.1: {}\n",
+            encoding="utf-8",
+        )
+        return CommandResult(["pnpm"], 0, "", "", 0, False, "", "")
+
+    runner.run.side_effect = refresh
 
     # Act
     result = apply_plan(tmp_path, plan, runner, lambda name: name)
@@ -503,10 +522,69 @@ def test_nested_pnpm_workspace_override_preserves_existing_configuration(tmp_pat
     assert plan.files == ["frontend/pnpm-workspace.yaml", "frontend/pnpm-lock.yaml"]
     text = workspace.read_text(encoding="utf-8")
     assert "# Corporate pins" in text
-    assert 'minimatch: "11.0.1"' in text
-    assert '"glob@10>minimatch": 9.0.9' in text
+    assert 'minimatch@11: "11.0.1"' in text
+    assert '"glob@10>parser": 9.0.9' in text
     assert manifest.read_bytes() == original
     assert runner.run.call_args.kwargs["cwd"] == frontend.resolve()
+
+
+def test_pnpm_refresh_cannot_report_success_with_stale_override_lockfile(tmp_path):
+    """A successful pnpm process is insufficient if its lockfile stayed stale."""
+    # Arrange
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.commands import CommandResult
+    from gitlab_security_mcp.remediate import apply_plan
+
+    (tmp_path / "package.json").write_text('{"name":"fixture"}\n', encoding="utf-8")
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - .\n", encoding="utf-8"
+    )
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "packages:\n  cross-spawn@7.0.0: {}\n", encoding="utf-8"
+    )
+    hit, _truncated = locate_package(tmp_path, "cross-spawn", "7.0.0")
+    plan, reason = plan_remediation(tmp_path, {}, hit, "7.1.2")
+    assert plan is not None, reason
+    runner = Mock()
+    runner.run.return_value = CommandResult(["pnpm"], 0, "", "", 0, False, "", "")
+
+    # Act
+    result = apply_plan(tmp_path, plan, runner, lambda name: name)
+
+    # Assert
+    assert result["status"] == "FIX_FAILED_LOCKFILE"
+    assert "does not record" in result["detail"]
+
+
+def test_pnpm_plan_retains_scanner_version_used_for_scope(tmp_path):
+    """Keep the same installed version for planning, approval, and lock verification."""
+    # Arrange
+    from gitlab_security_mcp.manifests import PackageHit
+
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "pnpm-lock.yaml").write_text("packages: {}\n", encoding="utf-8")
+    hit = PackageHit(
+        ecosystem="npm",
+        manager="pnpm",
+        name="example",
+        version=None,
+        spec=None,
+        manifest="package.json",
+        lockfile="pnpm-lock.yaml",
+        direct=False,
+        override_manifest="pnpm-workspace.yaml",
+    )
+
+    # Act
+    plan, reason = plan_remediation(
+        tmp_path, {"installedVersion": "1.0.0"}, hit, "1.0.1"
+    )
+
+    # Assert
+    assert plan is not None, reason
+    assert plan.installed == "1.0.0"
+    assert plan.pnpm_override_selectors == {"example@1": None}
 
 
 def test_unreadable_walk_cannot_prove_package_absence(tmp_path, monkeypatch):
@@ -649,7 +727,7 @@ def test_falsey_injected_http_client_is_preserved(client_type):
         assert not http.is_closed
 
 
-def test_gitlab_graphql_is_read_only(tmp_path):
+def test_gitlab_graphql_is_read_only():
     """Gitlab graphql is read only."""
     # Arrange
     calls = []

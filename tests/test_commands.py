@@ -13,6 +13,21 @@ import pytest
 from gitlab_security_mcp.commands import CommandRunner, _child_env, assert_allowed
 from gitlab_security_mcp.git_ops import branch_name_for, meaningful_status
 
+DOCKER_BUILD_CHECK = ["docker", "build", "--check", "-f", "Dockerfile", "."]
+
+
+def test_docker_build_check_is_not_allowlisted(tmp_path):
+    """Do not permit the server's command runner to launch Docker builds."""
+    # Arrange
+    argv = DOCKER_BUILD_CHECK
+
+    # Act
+    with pytest.raises(PermissionError) as error:
+        assert_allowed(argv, tmp_path)
+
+    # Assert
+    assert error.value
+
 
 @pytest.mark.parametrize(
     "argv",
@@ -1647,12 +1662,12 @@ def test_stderr_formatter_adds_context_and_redacts_tracebacks(monkeypatch):
     # Arrange
     import sys
 
+    from gitlab_security_mcp import util
     from gitlab_security_mcp.server import _stderr_handler
-    from gitlab_security_mcp.util import reset_request_diagnostics
 
     secret = "fixture/token"
     monkeypatch.setenv("GITLAB_TOKEN", secret)
-    reset_request_diagnostics()
+    monkeypatch.setattr(util, "_last_http", None)
     try:
         raise ValueError(f"Synthetic credential {secret}")
     except ValueError:

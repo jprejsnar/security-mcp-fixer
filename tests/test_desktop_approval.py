@@ -236,6 +236,7 @@ def test_open_dialog_returns_after_ready_and_closes_when_pipes_fail(monkeypatch)
     assert dialog.process is shown
     assert CHOICE_KEY.encode() in sent
     assert json.loads(sent)["host_process_id"] == os.getpid()
+    assert pipeless.terminated
 
 
 def test_open_choice_returns_after_ready(monkeypatch):
@@ -260,6 +261,7 @@ def test_open_choice_returns_after_ready(monkeypatch):
     # Assert
     assert CHOICE_ID in dialog.choice_ids
     assert json.loads(shown.stdin.written)["host_process_id"] == os.getpid()
+    assert pipeless.terminated
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires Windows PowerShell")

@@ -59,12 +59,23 @@ _RAISE_NVD_REQUESTED_A_1F_S_RETRY_AFTER_COOLDOWN = "NVD requested a {:.1f}s Retr
 # The advisory exists, but it does not name the package we found locally.
 # That can be a GitLab mislabel or a naming mismatch, so a person decides.
 PACKAGE_MISMATCH = "package_mismatch"
+_LOOKUP_FAILED = "lookup_failed"
+CNA_RECORD_MISSING = "missing"
+CNA_RECORD_UNPUBLISHED = "unpublished"
+CNA_PACKAGE_UNMATCHED = "package_unmatched"
+CNA_VERSION_UNRESOLVED = "version_unresolved"
+_CVE_PUBLISHED_STATE = "PUBLISHED"
+_CVE_RESERVED_STATE = "RESERVED"
+_CVE_REJECTED_STATE = "REJECTED"
+_CVE_REJECTED_SUMMARY = (
+    "The CVE CNA record is rejected; independent review is required."
+)
 _DISTRIBUTION_UPSTREAM_BOUNDS = (
     "Public advisory version ranges for {package} are not trusted for the "
     "{distribution} build {version}. Distribution packages carry backported fixes, so "
     "an upstream range comparison cannot establish whether the installed build is "
-    "affected. Check the distribution's security tracker or rebuild the image on a "
-    "patched base."
+    "affected. Check the distribution's security tracker or use a separate image "
+    "build and scan on a patched base; do not build it locally."
 )
 
 OSV_VULN = "https://api.osv.dev/v1/vulns/{ident}"
@@ -269,6 +280,7 @@ class AdvisoryLookup:
     sources: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     validation_sites: list[str] = field(default_factory=list)
+    cna_status: str | None = None
 
 
 class AdvisoryClient:
@@ -459,11 +471,15 @@ class AdvisoryClient:
                     known.add(full.get("id"))
 
         mismatch = None
+        distribution_osv_result = None
         if osv_records:
             osv_result = _from_osv(osv_records, package, version, sources, errors)
             if osv_result.outcome != PACKAGE_MISMATCH:
-                return osv_result
-            mismatch = osv_result
+                if not distribution:
+                    return osv_result
+                distribution_osv_result = osv_result
+            else:
+                mismatch = osv_result
 
         github_record = (
             None
@@ -482,6 +498,7 @@ class AdvisoryClient:
             (item for item in identifiers if item.upper().startswith("CVE-")), None
         )
         nvd_fallback = None
+        cna_status = None
         if cve:
             nvd_record = None if distribution else self._nvd(cve, errors, sources)
             if nvd_record is not None:
@@ -492,24 +509,57 @@ class AdvisoryClient:
                     return nvd_result
                 else:
                     mismatch = nvd_result
+            error_count = len(errors)
             cna_record = self._cve(cve, errors, sources)
             if cna_record is not None:
+                cna_state = (cna_record.get("cveMetadata") or {}).get("state")
                 cna_result = _from_cve(
                     cna_record, ecosystem, package, version, sources, errors
                 )
-                if distribution and cna_result.outcome != PACKAGE_MISMATCH:
+                if distribution and cna_state == _CVE_REJECTED_STATE:
+                    return cna_result
+                if cna_state == _CVE_RESERVED_STATE:
+                    cna_status = CNA_RECORD_UNPUBLISHED
+                elif cna_result.outcome == PACKAGE_MISMATCH:
+                    cna_status = CNA_PACKAGE_UNMATCHED
+                elif (
+                    cna_state == _CVE_PUBLISHED_STATE
+                    and cna_result.outcome == _LOOKUP_FAILED
+                ):
+                    cna_status = CNA_VERSION_UNRESOLVED
+                cna_result.cna_status = cna_status
+                if (
+                    distribution
+                    and cna_state == _CVE_PUBLISHED_STATE
+                    and cna_result.outcome != PACKAGE_MISMATCH
+                ):
                     cna_result.affected = None
-                    cna_result.summary = _DISTRIBUTION_UPSTREAM_BOUNDS.format(
+                    distribution_summary = _DISTRIBUTION_UPSTREAM_BOUNDS.format(
                         package=package or "product",
                         distribution=distribution,
                         version=version or "unknown",
                     )
+                    if cna_result.outcome == _LOOKUP_FAILED:
+                        cna_result.summary = (
+                            f"{cna_result.summary} {distribution_summary}"
+                        )
+                    else:
+                        cna_result.summary = distribution_summary
                 if cna_result.outcome != PACKAGE_MISMATCH:
+                    if distribution_osv_result is not None:
+                        distribution_osv_result.cna_status = cna_status
+                        return distribution_osv_result
                     return cna_result
                 mismatch = cna_result
+            elif len(errors) == error_count:
+                cna_status = CNA_RECORD_MISSING
+        if distribution_osv_result is not None:
+            distribution_osv_result.cna_status = cna_status
+            return distribution_osv_result
         if nvd_fallback is not None:
             return nvd_fallback
         if mismatch is not None:
+            mismatch.cna_status = cna_status
             return mismatch
 
         if errors and not sources:
@@ -518,12 +568,14 @@ class AdvisoryClient:
                 summary="Online advisory lookups failed before a definitive record was found.",
                 sources=sources,
                 errors=errors,
+                cna_status=cna_status,
             )
         return AdvisoryLookup(
             outcome="not_found",
             summary="No matching record in OSV, the GitHub Advisory Database, NVD, or CVE CNA data.",
             sources=sources,
             errors=errors,
+            cna_status=cna_status,
         )
 
     def _github(
@@ -1094,12 +1146,17 @@ def _from_cve(
     errors: list[str],
 ) -> AdvisoryLookup:
     """Evaluate published, package-matched CNA bounds without mining prose or inventing fixes."""
-    if (record.get("cveMetadata") or {}).get("state") != "PUBLISHED":
+    state = (record.get("cveMetadata") or {}).get("state")
+    if state != _CVE_PUBLISHED_STATE:
         return AdvisoryLookup(
             outcome="lookup_failed",
             sources=sources,
             errors=errors,
-            summary="The CVE CNA record is not published; independent review is required, not automatic dismissal.",
+            summary=(
+                _CVE_REJECTED_SUMMARY
+                if state == _CVE_REJECTED_STATE
+                else "The CVE CNA record is not published; independent review is required, not automatic dismissal."
+            ),
         )
     cna = (record.get("containers") or {}).get("cna") or {}
     entries = [

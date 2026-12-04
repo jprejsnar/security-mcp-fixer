@@ -17,6 +17,7 @@ _LOG_OUT_OF_ORDER_WORKFLOW_CALL_CURRENT_JOB = (
     "Out-of-order workflow call: current job %s, expected %s"
 )
 _LOG_COULD_NOT_PUBLISH_WORKFLOW_PROGRESS = "Could not publish workflow progress"
+CONTAINER_APPLIED_UNVERIFIED = "applied_unverified"
 
 JOB_LABELS = (
     "Pre-checks",

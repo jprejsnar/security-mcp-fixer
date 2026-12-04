@@ -139,7 +139,6 @@ PATH_TOOLS = {
     "java",
     "node",
     "nginx",
-    "docker",
 }
 REPO_WRAPPERS = {"mvnw", "gradlew"}
 ALLOWED_SCRIPTS = {
@@ -480,15 +479,6 @@ def _nginx_ok(args: list[str], repo_root: Path) -> bool:
     return False
 
 
-def _docker_ok(args: list[str], repo_root: Path) -> bool:
-    """Restrict Docker operations to version and local build checks."""
-    if args == ["version"]:
-        return True
-    if len(args) == 5 and args[:3] == ["build", "--check", "-f"] and args[4] == ".":
-        return _inside_repo(args[3], repo_root)
-    return False
-
-
 def _inside_repo(raw: str, repo_root: Path) -> bool:
     """Resolve a path and reject traversal or external symlink targets."""
     try:
@@ -514,7 +504,6 @@ _CHECKERS = {
     "java": lambda args, _root: _java_node_ok(args),
     "node": lambda args, _root: _java_node_ok(args),
     "nginx": _nginx_ok,
-    "docker": _docker_ok,
 }
 
 

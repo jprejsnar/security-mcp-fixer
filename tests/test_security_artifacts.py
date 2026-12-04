@@ -265,9 +265,7 @@ def test_archive_includes_the_server_diagnostic_log(
         assert zipped.read("server.log").decode("utf-8") == server_log
 
 
-def test_archive_skips_reports_left_by_an_earlier_run(
-    tmp_path, monkeypatch, server_spool
-):
+def test_archive_skips_reports_left_by_an_earlier_run(tmp_path, server_spool):
     """A stale report in the checkout must not be shipped as this run's result."""
     # Arrange
     import zipfile
@@ -305,9 +303,7 @@ def test_archive_skips_reports_left_by_an_earlier_run(
     assert all((reports / name).exists() for name in stale)
 
 
-def test_archive_retries_merge_all_nested_logs_into_one_zip(
-    tmp_path, monkeypatch, server_spool
-):
+def test_archive_retries_merge_all_nested_logs_into_one_zip(tmp_path, server_spool):
     """Keep earlier members and include nonstandard logs without retaining checkout logs."""
     # Arrange
     import zipfile

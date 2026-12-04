@@ -20,12 +20,14 @@ from gitlab_security_mcp.manifests import (
     gradle_version_files,
     image_name_tag,
     is_modern_yarn,
+    pnpm_override_selectors,
     spec_already_allows,
     update_csproj_version,
     update_dockerfile_tag,
     update_gradle_version,
     update_npm_spec,
     update_pom_version,
+    verify_pnpm_lock_overrides,
 )
 from gitlab_security_mcp.official_docs import manager_documentation
 from gitlab_security_mcp.util import json_object, log_unexpected, resolve_inside
@@ -36,6 +38,13 @@ _RAISE_REFUSING_TO_READ_OUTSIDE_THE_REPOSITORY = (
 )
 _RAISE_REFUSING_A_LOCKFILE_REFRESH_OUTSIDE_THE_REPOSITORY = (
     "Refusing a lockfile refresh outside the repository: {}"
+)
+_PNPM_LOCKFILE_REQUIRED = "A pnpm override requires the owning pnpm-lock.yaml; no workspace-only edit was planned."
+_PNPM_SCOPED_PLAN = (
+    "Update transitive {package} from {installed} to {target} with pnpm selectors "
+    "{selectors}; preserve unrelated pins and refresh the lockfile. "
+    "Remove stale version notes attached to updated pins. Review affected "
+    "callers and release-age policy."
 )
 
 MAX_AUTO_SCORE = 3
@@ -78,6 +87,7 @@ class Plan:
     doc_pages: tuple[dict, ...] = ()
     gradle_configurations: tuple[str, ...] = ()
     gradle_force: bool = False
+    pnpm_override_selectors: dict[str, str | None] | None = None
 
     def as_dict(self) -> dict:
         """Return the plan as plain JSON-safe data."""
@@ -106,6 +116,7 @@ class Plan:
             ],
             "gradle_configurations": list(self.gradle_configurations),
             "gradle_force": self.gradle_force,
+            "pnpm_override_selectors": self.pnpm_override_selectors,
             "qualifiers": {
                 "status": "REQUIRED",
                 "package": self.package,
@@ -153,6 +164,27 @@ def plan_remediation(
 
     image_plan = _image_plan(root, finding, fixed, files)
     package_plan = _package_plan(hit, fixed) if hit else None
+    if (
+        package_plan
+        and package_plan.manager == "pnpm"
+        and package_plan.strategy == "override"
+    ):
+        if not hit.lockfile or Path(hit.lockfile).name != "pnpm-lock.yaml":
+            return None, _PNPM_LOCKFILE_REQUIRED
+        try:
+            package_plan.pnpm_override_selectors = pnpm_override_selectors(
+                root, hit.name, installed, package_plan.files[0]
+            )
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, "pnpm override planning")
+            return None, str(exc)
+        package_plan.installed = installed
+        package_plan.description = _PNPM_SCOPED_PLAN.format(
+            package=hit.name,
+            installed=installed,
+            target=fixed,
+            selectors=", ".join(package_plan.pnpm_override_selectors),
+        )
     if (
         package_plan
         and package_plan.manager == "gradle"
@@ -512,7 +544,13 @@ def _apply_node(root, plan, runner, which, edited, commands) -> dict:
         )
         edited.append(
             add_npm_override(
-                root, plan.package, plan.target, plan.manager or "npm", manifest
+                root,
+                plan.package,
+                plan.target,
+                plan.manager or "npm",
+                manifest,
+                installed=plan.installed,
+                selectors=plan.pnpm_override_selectors,
             )
         )
         return _refresh_node_lock(
@@ -637,6 +675,27 @@ def _refresh_node_lock(
             edited,
             commands,
         )
+    if plan.manager == "pnpm" and plan.strategy == "override":
+        lockfile = next(
+            (path for path in plan.files if Path(path).name == "pnpm-lock.yaml"),
+            None,
+        )
+        if lockfile is None or plan.pnpm_override_selectors is None:
+            return _failed(
+                fallback_status, plan, _PNPM_LOCKFILE_REQUIRED, edited, commands
+            )
+        try:
+            verify_pnpm_lock_overrides(
+                root,
+                lockfile,
+                plan.package,
+                plan.pnpm_override_selectors,
+                plan.target,
+                plan.installed,
+            )
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, "verifying pnpm lockfile overrides")
+            return _failed(fallback_status, plan, str(exc), edited, commands)
     for path in plan.files:
         if path not in edited:
             edited.append(path)

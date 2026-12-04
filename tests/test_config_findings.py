@@ -667,14 +667,20 @@ def test_kics_unpinned_apk_is_pinned_to_the_current_alpine_version(tmp_path):
     assert decision["decision"] == "CHANGE_REQUIRED", decision["reason"]
     assert decision["proposed_fix"]["line_edits"] == [
         {
+            "line": 9,
+            "expected": "RUN apk add --no-cache \\",
+            "replacement": "RUN apk add --no-cache \\",
+            "before": ["ARG BUSYBOX_VERSION=1.37.0-r31"],
+        },
+        {
             "line": 10,
             "expected": "    busybox \\",
-            "replacement": '    "busybox>=1.37.0-r31" \\',
-        }
+            "replacement": '    "busybox>=${BUSYBOX_VERSION}" \\',
+        },
     ]
     assert "Alpine v3.24" in decision["reason"]
     assert decision["proposed_fix"]["target"] == "busybox>=1.37.0-r31"
-    assert decision["proposed_fix"]["oracle"] == "busybox>=1.37.0-r31"
+    assert decision["proposed_fix"]["oracle"] == "busybox>=${BUSYBOX_VERSION}"
     assert "git=2.54.1-r0" in decision["reason"]
     assert "wget" not in decision["reason"]
     assert {"https://docs.kics.io", "https://alpinelinux.org"} <= set(
@@ -683,8 +689,8 @@ def test_kics_unpinned_apk_is_pinned_to_the_current_alpine_version(tmp_path):
     assert "https://dl-cdn.alpinelinux.org" in decision["security_validation_sites"]
     assert applied["status"] == "APPLIED"
     assert updated == _STUDY_CONFIG.replace(
-        "    busybox \\", '    "busybox>=1.37.0-r31" \\'
-    )
+        "# Pin add only.\n", "# Pin add only.\nARG BUSYBOX_VERSION=1.37.0-r31\n"
+    ).replace("    busybox \\", '    "busybox>=${BUSYBOX_VERSION}" \\')
     assert not alpine.http.is_closed
     alpine.close()
     alpine.http.close()
@@ -721,9 +727,13 @@ def test_apk_options_chains_and_existing_constraints_are_respected(tmp_path, quo
 
     # Assert
     assert calls == [("alpine:3.24", {"curl": "8.0.0-r0"}, ["gcc", "musl-dev"])]
-    assert [edit["line"] for edit in assessment.plan.line_edits] == [7]
+    assert [edit["line"] for edit in assessment.plan.line_edits] == [4, 7]
     assert (tmp_path / "Dockerfile").read_bytes() == text.replace(
-        "    gcc musl-dev \\", '    "gcc>=15.2.0-r2" "musl-dev>=1.2.6-r0" \\'
+        "RUN --mount=",
+        "ARG GCC_VERSION=15.2.0-r2\r\nARG MUSL_DEV_VERSION=1.2.6-r0\r\nRUN --mount=",
+    ).replace(
+        "    gcc musl-dev \\",
+        '    "gcc>=${GCC_VERSION}" "musl-dev>=${MUSL_DEV_VERSION}" \\',
     ).encode()
 
 
@@ -758,8 +768,97 @@ def test_stage_chain_supplies_root_image_and_inherited_pins(tmp_path):
         )
     ]
     assert assessment.plan.line_edits[0]["replacement"] == (
-        'RUN apk add "busybox>=1.0.0-r1" "ca-certificates>=1.0.0-r1"'
+        'RUN apk add "busybox>=${BUSYBOX_VERSION}" "ca-certificates>=${CA_CERTIFICATES_VERSION}"'
     )
+    assert assessment.plan.line_edits[0]["before"] == [
+        "ARG BUSYBOX_VERSION=1.0.0-r1",
+        "ARG CA_CERTIFICATES_VERSION=1.0.0-r1",
+    ]
+
+
+def test_apk_version_arguments_are_stage_local_and_avoid_collisions(tmp_path):
+    """Keep pre-existing arguments and distinguish normalized package names."""
+    # Arrange
+    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+
+    text = (
+        "ARG FOO_BAR_VERSION=old\n"
+        "FROM alpine:3.24 AS base\n"
+        "RUN echo base\n"
+        "FROM base AS final\n"
+        "RUN apk add foo-bar foo_bar\n"
+    )
+    path = tmp_path / "Dockerfile"
+    path.write_text(text, encoding="utf-8")
+    finding = {**_apk_finding(5), "location": {"file": "Dockerfile", "startLine": 5}}
+    assessment = assess_config(tmp_path, finding, apk_versions=_resolver([]))
+
+    # Act
+    apply_config_line(tmp_path, assessment.plan)
+    updated = path.read_text(encoding="utf-8")
+    repeated = assess_config(
+        tmp_path,
+        {**finding, "location": {"file": "Dockerfile", "startLine": 7}},
+        apk_versions=_resolver([]),
+    )
+
+    # Assert
+    assert updated == text.replace(
+        "RUN apk add foo-bar foo_bar\n",
+        "ARG FOO_BAR_VERSION_2=1.0.0-r1\n"
+        "ARG FOO_BAR_VERSION_3=1.0.0-r1\n"
+        'RUN apk add "foo-bar>=${FOO_BAR_VERSION_2}" '
+        '"foo_bar>=${FOO_BAR_VERSION_3}"\n',
+    )
+    assert repeated.decision == "manual"
+    assert "already pinned" in repeated.reason
+
+
+def test_apk_argument_collision_after_review_rejects_the_whole_edit(tmp_path):
+    """Reject a new variable introduced after the planned edit was reviewed."""
+    # Arrange
+    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+
+    path = tmp_path / "Dockerfile"
+    path.write_text("FROM alpine:3.24\nRUN apk add wget\n", encoding="utf-8")
+    assessment = assess_config(
+        tmp_path,
+        {**_apk_finding(2), "location": {"file": "Dockerfile", "startLine": 2}},
+        apk_versions=_resolver([]),
+    )
+    changed = "FROM alpine:3.24\nRUN apk add wget\nENV WGET_VERSION=existing\n"
+    path.write_text(changed, encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="conflicts"):
+        apply_config_line(tmp_path, assessment.plan)
+
+    # Assert
+    assert path.read_text(encoding="utf-8") == changed
+
+
+def test_apk_finding_inside_heredoc_is_not_rewritten(tmp_path):
+    """A shell heredoc body is not a sequence of Dockerfile instructions."""
+    # Arrange
+    from gitlab_security_mcp.config_findings import assess_config
+
+    text = "FROM alpine:3.24\nRUN <<EOF\nRUN apk add wget\nEOF\n"
+    (tmp_path / "Dockerfile").write_text(text, encoding="utf-8")
+    calls = []
+
+    # Act
+    assessment = assess_config(
+        tmp_path,
+        {**_apk_finding(3), "location": {"file": "Dockerfile", "startLine": 3}},
+        apk_versions=_resolver(calls),
+    )
+
+    # Assert
+    assert assessment.decision == "manual"
+    assert "heredoc" in assessment.reason
+    assert assessment.plan is None
+    assert calls == []
+    assert (tmp_path / "Dockerfile").read_text(encoding="utf-8") == text
 
 
 @pytest.mark.parametrize(
@@ -776,6 +875,7 @@ def test_stage_chain_supplies_root_image_and_inherited_pins(tmp_path):
         ("RUN apk add busybox=1.37.0-r31", "already pinned"),
         ('RUN apk add "busybox>=1.37.0-r31"', "already pinned"),
         ("RUN apk add 'busybox>=1.37.0-r31'", "already pinned"),
+        ('RUN apk add "busybox>=${BUSYBOX_VERSION}"', "already pinned"),
         ('RUN apk add "busybox>=1.37.0-r31$(id)"', "quotes"),
         ("RUN apk add busybox>=1.37.0-r31", "combines commands"),
         ("COPY busybox /bin/", "not part of a RUN"),
@@ -873,7 +973,7 @@ def test_multi_line_config_plan_is_all_or_nothing(tmp_path):
         apply_config_line(tmp_path, assessment.plan)
 
     # Assert
-    assert len(assessment.plan.line_edits) == 2
+    assert len(assessment.plan.line_edits) == 3
     assert path.read_text(encoding="utf-8") == changed
 
 
@@ -936,8 +1036,8 @@ def test_windows_approval_applies_and_validates_config_fix_without_another_turn(
     assert opened["status"] == "AWAITING_HUMAN"
     assert "Dockerfile, nginx or GitLab CI line fixes" in opened["message"]
     assert updated == _STUDY_CONFIG.replace(
-        "    busybox \\", '    "busybox>=1.37.0-r31" \\'
-    )
+        "# Pin add only.\n", "# Pin add only.\nARG BUSYBOX_VERSION=1.37.0-r31\n"
+    ).replace("    busybox \\", '    "busybox>=${BUSYBOX_VERSION}" \\')
     assert execution["status"] == "COMPLETED", execution
     assert execution["config_ids"] == ["config"]
     assert execution["source_ids"] == []

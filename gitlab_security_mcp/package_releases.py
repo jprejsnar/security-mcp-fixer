@@ -73,6 +73,7 @@ _RAISE_PACKAGE_RELEASE_CATALOG_EXCEEDS_THE_SIZE_LIMIT = (
 
 MAX_RELEASE_BYTES = 20 * 1024 * 1024
 _HTTP_TIMEOUT_SECONDS = 30.0
+_NPM_CATALOG_ACCEPT = "application/vnd.npm.install-v1+json"
 _MAX_REPORTED_UNKNOWN_VERSIONS = 5
 
 
@@ -112,10 +113,12 @@ def release_catalog(
     ecosystem: str, package: str, *, log_path: Path | None = None
 ) -> dict:
     """Read published stable versions without sending repository data or credentials."""
+    headers = {}
     if ecosystem == "npm" and re.fullmatch(
         r"(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+", package
     ):
         url = f"https://registry.npmjs.org/{quote(package, safe='')}"
+        headers["Accept"] = _NPM_CATALOG_ACCEPT
     elif ecosystem == "NuGet" and re.fullmatch(r"[A-Za-z0-9._-]+", package):
         url = f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/index.json"
     elif ecosystem == "Maven" and re.fullmatch(
@@ -135,6 +138,7 @@ def release_catalog(
             url,
             source="package_releases",
             log_path=log_path,
+            headers=headers,
         ) as response:
             response.raise_for_status()
             content = bytearray()

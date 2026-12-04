@@ -1006,6 +1006,10 @@ What each job still does:
   `documentation.sources`, and explains the strategy in `documentation.summary`.
   `select_security_fixes` shows unchecked package boxes.
   `PACKAGE_SELECTION_REQUIRED` means the boxes are not done.
+  If release or compatibility review cannot be completed and no package
+  selection exists, call `complete_security_run(..., defer_package_updates=True)`.
+  This leaves the package updates unresolved and proceeds to the separate
+  false-positive review. It does not replace an open form or approved selection.
   `PACKAGE_FIXES_REQUIRED` means a checked update is not applied or recorded as
   blocked. Checked updates are qualified and applied, then production builds
   run. Unit tests are not executed. A build failure isolates failing groups,
@@ -1032,7 +1036,10 @@ What each job still does:
   with a reason. Leave `validation` empty. The server runs the production
   build, records it, and marks that outcome `failed` when the build does not
   pass. A validation string the host already supplied is kept, and the server
-  does not run a second build.
+  does not run a second build. For an approved container-package recipe update,
+  the host instead reports `applied_unverified` with its recipe checks. No
+  local container image build is run; the finding stays unresolved until a
+  separate image build and scan verify it.
   `CODE_FIX_RESULTS_REQUIRED` waits until every checked host item has an
   outcome. Nothing checked fixes nothing. The job still finishes into job 6.
 - **Job 6.** Consent is `CONSENT_REQUIRED` when no form is available,
@@ -1924,9 +1931,12 @@ Unknown reachability is not treated as a false positive. Secret detection and DA
 
 A cited nginx or GitLab CI line can change only after a source-bound AI review confirms the finding, the current line still matches the plan, and the live publisher page still contains the documented phrase. Supported line edits are `server_tokens on` to `off`, `autoindex on` to `off`, removal of `TLSv1` and `TLSv1.1` from `ssl_protocols` when `TLSv1.2` or `TLSv1.3` remains, and these GitLab CI variables when set to `true`, `1`, or `yes`: `SAST_DISABLED`, `DEPENDENCY_SCANNING_DISABLED`, `CONTAINER_SCANNING_DISABLED`, `SECRET_DETECTION_DISABLED`, and `DAST_DISABLED`. The replacement is `"false"`. `CODE_QUALITY_DISABLED` is left unchanged. Comments and unmatched lines stay on manual review. Missing configuration files and paths outside the checkout remain unresolved; neither establishes a false positive.
 
-Container-scanning Dockerfile findings stay on the image-tag path. Other Dockerfile lines, including `USER root`, are not rewritten unless a rule names one documented edit. The current Docker reference does not authorize an automatic `ADD` to `COPY` change.
+Container-scanning image-tag fixes use the image-tag path; eligible CNA-gap OS
+package fixes are host-led after approval. Other Dockerfile lines, including
+`USER root`, are not rewritten unless a rule names one documented edit. The
+current Docker reference does not authorize an automatic `ADD` to `COPY` change.
 
-KICS **Unpinned Package Version in Apk Add** (query `d3499f6d-1651-41bb-a9a7-de925fea487b`) receives a minimum-version requirement automatically, even when no version is named anywhere. Every bare package in the cited shell-form `RUN` gets `"name>=<current version>"` (for example, `"busybox>=1.37.0-r31"`), including packages on continuation lines and after `&&`. Quotes prevent the shell from treating `>` as output redirection. Option values such as `--virtual .build-deps`, existing `name=version` pins, `name~version` constraints, quoted `name>=version` requirements and comment lines are left as written. Minimum-version requirements are not used as exact-version evidence to infer the Alpine branch. The version comes only from Alpine's official data:
+KICS **Unpinned Package Version in Apk Add** (query `d3499f6d-1651-41bb-a9a7-de925fea487b`) receives a minimum-version requirement automatically, even when no version is named anywhere. Every bare package in the cited shell-form `RUN` gets a stage-local argument such as `ARG BUSYBOX_VERSION=1.37.0-r31` and a quoted requirement `"busybox>=${BUSYBOX_VERSION}"`, including packages on continuation lines and after `&&`. Quotes prevent the shell from treating `>` as output redirection. Option values such as `--virtual .build-deps`, existing `name=version` pins, `name~version` constraints, quoted `name>=version` requirements and comment lines are left as written. Minimum-version requirements are not used as exact-version evidence to infer the Alpine branch. The version comes only from Alpine's official data:
 
 1. `https://alpinelinux.org/releases.json` lists the branches that have not reached end of life.
 2. The Alpine branch is, in order: (a) named by an explicit `alpine:3.x` or `*-alpine3.x` stage tag; (b) **read from the stage image itself**, so the pin is the latest version compatible with that image even when GitLab names no version — the server anonymously reads the public registry's linux/amd64 manifest and config, takes the `alpine-minirootfs-3.x` entry from the image history, or else the base layer's `/etc/apk/repositories`; (c) otherwise the **only** supported branch whose `APKINDEX.tar.gz` (main, then community, x86_64) publishes every exact version the same stage already pins. `ARG` defaults are resolved, and a `FROM <stage>` chain inherits its parent stage's pins and root image. `latest`, unversioned `-alpine` tags and unresolved `ARG` images never select a branch by tag. Image metadata is read only from public registries (`docker.io`, `mcr.microsoft.com`, `ghcr.io`, `quay.io`, `public.ecr.aws`, `gcr.io`, `registry.k8s.io`) over HTTPS with an anonymous pull token when challenged; private or unresolved registries are never contacted and fall back to (c). Every blob must match its SHA-256 digest. Alpine and registry reads retry connection errors, timeouts, HTTP 429 and 5xx up to four attempts (1, 2 and 4 second backoff) and log the underlying error text.
@@ -2238,7 +2248,9 @@ An operating-system package in a container image (a container finding with an
 build. GitHub's advisory database, which has no OS ecosystems, and the paced NVD
 API are skipped. OSV and the CVE.org record are still read for evidence, but an
 upstream version range never marks a backported distribution build unaffected;
-such a finding requires manual review.
+such a finding requires manual review. When a published, package-matched CNA
+result is selected, its summary identifies the distribution and preserves any
+reason the record could not establish the installed version's status.
 GitLab solution lists such as `Upgrade to versions 7.30.2, 8.12.4 or above.`
 retain every explicit fixed version. The smallest version newer than the local
 dependency is checked as a candidate; plural wording does not discard the fix,
@@ -2320,6 +2332,35 @@ order, followed by authoritative CVE CNA data when NVD cannot establish package
 version bounds. Exact affected versions establish affected status; omissions
 establish safety only with an explicit unaffected default and fully supported
 version data. No fixed version is inferred from advisory prose.
+For a container OS package with a known distribution and image, a missing or
+unpublished CNA record, one that does not identify that distribution package,
+or one that cannot establish its version's status,
+is warned about beside the checkbox rather than automatically disqualifying the
+update. A rejected CVE record or lookup failure is not treated as a missing
+record. After human approval, the host uses GitLab's recommended version when
+provided, identifies the image recipe, and applies the version update using a
+stage-scoped `ARG` in a quoted package constraint. No Docker installation or
+local image build is required. The host reports `applied_unverified` and the
+recipe checks; the finding remains unresolved until a separate image build and
+scan verify it. A `fixed` outcome without that evidence is recorded as
+`applied_unverified`, not blocked. A verified `fixed` outcome requires evidence of that separate image build
+and installed package verification or rescan. These are host attestations, not
+independently verified MCP results; an application build alone is not container
+validation.
+Server-owned KICS Alpine package edits also introduce stage-local version
+arguments immediately before the affected `RUN`, for example
+`ARG WGET_VERSION=1.25.0` and `"wget>=${WGET_VERSION}"`. They avoid existing
+variable names and preserve unrelated instructions. Build arguments are
+overridable, so the built image must still be checked against the required
+minimum version.
+Package release reviews assess actual supported runtimes and production and test
+callers rather than assuming an ESM package cannot work with a CommonJS caller
+or that a declared range alone proves incompatibility. Unknown compatibility is
+not approval; paid releases remain blocked and the advisory fix floor remains
+in force. For pnpm, change only an identified target-package restriction that
+actually blocks an approved update. Preserve unrelated overrides and
+`minimumReleaseAgeExclude` entries; those exclusions allow earlier installation
+and are not version ceilings.
 Required Git pulls, edits, validation/rollback, and human-approved GitLab
 mutations stay serialized; parallelizing those steps could corrupt evidence or
 the checkout. Host AI instructions permit bounded fan-out of independent
@@ -2461,9 +2502,10 @@ where the MCP server runs:
   or Yarn manager; a compatible .NET SDK; or JDK 17+ and the repository's Maven
   or Gradle wrapper/tool. The application's declared versions and build
   requirements still apply. Put required executables on the server's `PATH`.
-- **Optional checks:** nginx and Docker for applicable configuration checks;
-  their absence is reported rather than silently treated as a successful check.
-  Node.js is also needed for the optional MCP Inspector.
+- **Optional checks:** nginx for applicable configuration checks; its absence is
+  reported rather than silently treated as a successful check. Docker is not
+  required and the server does not build container images locally. Node.js is
+  also needed for the optional MCP Inspector.
 - **Access and configuration:** a GitLab token and project permissions, access
   to the configured GitLab host and approved package indexes, and corporate
   DNS/VPN access where required. IT must provision any required corporate
@@ -2535,15 +2577,36 @@ Package lookup reads nested npm, pnpm, and Yarn lockfiles and retains each
 component's manifest, manager, and scanner-reported installed version. Node
 remediation and qualification checks use the owning component's directory.
 For pnpm components with `pnpm-workspace.yaml`, transitive override plans edit
-that workspace configuration while preserving comments and unrelated pins;
-otherwise they use the component's `package.json`. A new override goes at the
+that workspace configuration while preserving unrelated comments and pins.
+Existing exact pins or simple caret and tilde ranges that cover the observed
+installed version are updated at their original scope, including a sole
+existing unscoped override. When a package has no matching override, the server
+can add an installed-major selector if the remaining overrides are for
+disjoint majors. It never adds an unscoped pin. When it changes an existing pin,
+the server removes an inline note or a directly preceding comment block that
+names the replaced version rather than carrying forward stale claims.
+Ambiguous target overrides, flow-style override mappings, and legacy target
+overrides require manual review. A new override goes at the
 end of the `overrides` block, before the blank line that separates it from the
 next key, so `pnpm install` does not reformat the file and invalidate the
-reviewed edit's hash. Discovery does not waive
+reviewed edit's hash. A pnpm override requires the owning lockfile and refreshes
+it; scope and original override values are bound to approval. If writing the YAML
+would reformat unrelated content, the edit is blocked. A refreshed lockfile
+that still contains the reported installed version is blocked for manual review,
+even if another consumer resolves the target. For a two-document pnpm lockfile,
+the approved override and target must be present in the workspace document,
+and the old version must be absent from both workspace and boot documents.
+If an existing bounded selector pins the reported version but excludes
+requests for that exact version, the plan can add a separate exact-version
+selector to the same approval without widening the original range.
+Final batch validation checks each pnpm override again before building,
+so a later update cannot silently reintroduce a previously removed version.
+Discovery does not waive
 advisory verification, major-version review, or package qualification.
-Node, .NET, Java, NGINX, and Docker
+Node, .NET, Java, and NGINX
 are needed only for the validation paths that apply to that checkout. Platform
 support does not mean every toolchain or Python runtime has been certified.
+Docker is not needed for local validation.
 
 The MCP instructions tell the host AI to preserve JSON and YAML layout, keep
 the blank line before `allowBuilds:`, scope a single-consumer pnpm override,
@@ -2553,9 +2616,12 @@ regenerate the pnpm lockfile for workspace override changes, validate formats
 and frozen-lockfile compatibility, and report installed versions, target,
 consumer ranges and any blockers. Both workspace and lockfile changes belong
 together if a commit is later authorized; descriptions must match the files
-actually shown in a diff or review thread. These are instructions for host-led
-edits, not automatic enforcement: the server's own override writer can still
-produce unscoped pins, so its output requires independent review.
+actually shown in a diff or review thread. The host checks existing comments
+for stale versions and records the security reason and actual caller evidence.
+If an age gate is proven to block the target, a separate human approval is
+required before a host adds an exact package-and-version release-age exception.
+The server does not automatically bypass that policy or open a dedicated
+exception-approval dialog; without separate approval the update stays unresolved.
 
 ### Package Update Qualification
 
@@ -2564,7 +2630,9 @@ the public npm registry, NuGet flat-container index, or Maven Central metadata.
 These reads send only the package coordinate, never source code or credentials;
 private-only packages, unreadable catalogs, and missing stable releases require
 manual investigation rather than falling back to the advisory minimum.
-Deprecated npm releases and prereleases are excluded from the catalog.
+npm catalogs use the registry's abbreviated metadata to retain release history
+without downloading full package descriptions. Deprecated npm releases and
+prereleases are excluded from the catalog.
 Uncomparable release formats require manual investigation rather than silently
 selecting an older release.
 Publication alone does not establish support or runtime compatibility.
@@ -2965,8 +3033,12 @@ Guessed SAST rewrites remain unsupported.
 For `proposed_fix.major_upgrade=true`, also include the following review object.
 Use the scan ID returned by verification. Do not send `sha256`; the server hashes
 each reviewed path, and a supplied hash only detects a file that changed after
-review. A manifest or lockfile listed in `reviewed_files` is accepted as context
-but does not count as a caller. If the checkout changed since verification, the
+review. In the Windows approved batch, major upgrades are attempted before other
+package updates so earlier non-major lockfile edits do not invalidate their scans.
+Each major upgrade still requires a fresh scan; an earlier major update can change
+shared dependency files and require a new review. A manifest or lockfile listed
+in `reviewed_files` is accepted as context but does not count as a caller. If the
+checkout changed since verification, the
 plan adopts the current caller scan and the reason names its new `scan_id` and
 caller paths, so the host updates the review without re-verifying. Every missing
 piece, including each unreviewed scan reference by path, is reported in one
@@ -3049,7 +3121,7 @@ Manager guidance (fetched live before edits):
 
 | Repository | Automatic dependency fixes | Validation |
 | --- | --- | --- |
-| Node.js | npm, pnpm, Yarn Classic and supported modern Yarn manifest/resolution refreshes | Script-disabled install, advisory audit, production build; no test command |
+| Node.js | npm, pnpm, Yarn Classic and supported modern Yarn manifest/resolution refreshes | Script-disabled install and production build; GitLab and public advisory checks supply the finding evidence |
 | .NET 10 | NuGet project references and existing central `Directory.Packages.props` versions | SDK compatibility, restore, Release build; `.sln`, `.slnx`, C#, F#, and VB discovery; no test command |
 | Java 17+ | Maven versions/properties, Gradle coordinates/plugins/catalogs and supported transitive floors | Component-aware Maven package/dependency tree or Gradle assemble/scoped graph proof; no test execution |
 
@@ -4007,7 +4079,7 @@ are zipped to
 `~/softwareSecurityAuditReports/<GitLab project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip`.
 Only checkout log copies are then deleted. The spool stays until process exit so a
 later checkout archived by the same process still receives the process log.
-The spool is copied in at most 64 KiB chunks up to a flushed byte boundary,
+The server snapshots a flushed byte boundary, then copies the spool in at most 64 KiB chunks,
 without loading the complete process history into memory or chasing concurrent
 appends. An unreadable or truncated spool fails archival and preserves checkout
 logs instead of silently publishing an incomplete archive.
@@ -4405,7 +4477,10 @@ summary, not a misleading package-advisory failure.
 The server applies plans scoring at most 3. It does not perform arbitrary source
 rewrites or production/unit-test adaptations for any package version increment.
 A configuration edit changes only the planned lines of the cited instruction and
-keeps their line endings. Every planned line must still match before any is written.
+any required stage-local version arguments, and keeps their line endings. Every
+planned line must still match before any is written; new argument names must
+remain unused in the file. A preceding Dockerfile heredoc requires manual review
+rather than guessing whether the cited line is an instruction.
 Unsupported edits and breaking upgrades remain for manual review.
 
 Lockfile refreshes use the repository's selected manager. npm, pnpm and Yarn
@@ -4425,7 +4500,7 @@ edit both a manifest and a workspace file:
 | The declared direct dependency range already allows the fixed version | Only the applicable lockfile may need refreshing; `package.json` and `pnpm-workspace.yaml` can remain unchanged. |
 | A direct dependency needs a supported version-range bump | Its owning component's dependency entry in `package.json`, plus its lockfile when applicable. |
 | A pnpm transitive override is required and the owning component has `pnpm-workspace.yaml` | The top-level `overrides` mapping in that workspace file, plus the applicable lockfile. Comments and unrelated overrides are preserved. |
-| A pnpm override is required without that workspace file | `pnpm.overrides` in the owning `package.json`, plus the applicable lockfile. |
+| A pnpm override is required without that workspace file | Create the owning `pnpm-workspace.yaml` and refresh the existing `pnpm-lock.yaml`; legacy target overrides require manual review. |
 | An npm or Yarn transitive override is required | npm `overrides` or Yarn `resolutions` in the owning `package.json`, plus the applicable lockfile. |
 | No compatible supported plan or sufficient evidence exists | Keep the finding unresolved with its exact reason; do not fabricate a version or rewrite unsupported declarations. |
 
@@ -4442,11 +4517,11 @@ A Gradle plugin edit changes one `id ... version` declaration in `build.gradle`,
 
 | Stack | Commands |
 | --- | --- |
-| Node | After approved updates: frozen install with `--ignore-scripts` (modern Yarn: `--mode=skip-build`), production `build`, informational advisory audit. A `package.json` with no lockfile for its manager is skipped as an unchanged side library when another Node project in the checkout has its lockfile (package remediation always writes the lockfile it updates); `npm ci` is not run there. When the registry rejects the advisory audit endpoint (for example a Nexus proxy returning `ERR_PNPM_AUDIT_BAD_RESPONSE`), that project's audit is skipped for the rest of the server process. No eager clean/install, lint baseline, test discovery or test execution. |
+| Node | After approved updates: frozen install with `--ignore-scripts` (modern Yarn: `--mode=skip-build`) and production `build`. Package validation does not repeat the GitLab and public advisory checks with a registry audit. A `package.json` with no lockfile for its manager is skipped as an unchanged side library when another Node project in the checkout has its lockfile (package remediation always writes the lockfile it updates); `npm ci` is not run there. No eager clean/install, lint baseline, test discovery or test execution. |
 | .NET | Restore and Release production build; no `dotnet test`. A non-`net10.0` target is reported. |
 | Java | Maven `clean package -Dmaven.test.skip=true` and `dependency:tree`; Gradle `assemble -x test` with an owned no-tests initialization script. Every Gradle coordinate update requires fresh exact-target resolution in the scanner configuration (default `runtimeClasspath`). JDK 17+ and project toolchain compatibility remain required. |
 | NGINX | `nginx -t` when `nginx` is installed and a config file is present |
-| Container | `FROM` is required. `docker build --check` runs when Docker is available. A missing daemon is recorded as skipped. |
+| Container | Each Dockerfile must contain a `FROM` instruction. No Docker command or local image build runs. Applied image-tag changes remain unverified until a separate image build and scan. |
 
 A failed required command sets `VALIDATION_FAILED`; a missing required tool or
 incomplete required evidence yields `VALIDATION_INCOMPLETE`. Neither permits
@@ -4459,8 +4534,9 @@ later edit; a changed setting is, and the rejection names each changed file. Bat
 `continue_with_next_finding: true` when all candidates were rejected and the
 restored baseline proved green. Retain every rejection reason in the report. Unsafe
 restoration sets `manual_cleanup_required` and blocks further edits until cleanup
-and validation succeed. The Node audit is informational, not a substitute for
-the mandatory compatibility and resolved-license checks.
+and validation succeed. Outside package validation, the Node registry audit is
+informational. If the registry rejects the audit endpoint, it is not queried
+again for that project in the same server process.
 
 Package qualification skips pre-edit informational lint and test execution;
 if a non-package fix is applied before any lint baseline exists, the server can

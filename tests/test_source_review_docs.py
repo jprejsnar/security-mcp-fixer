@@ -30,6 +30,16 @@ _PACKAGE_EDIT_INSTRUCTION_FRAGMENTS = (
     "the same commit",
     "diff or review thread that actually includes that file",
     "supported pnpm frozen lockfile check",
+    "Do not assume an ESM package is incompatible with a CommonJS caller solely",
+    "Node runtimes, module-loading support",
+    "Remove or adjust only an identified target-package restriction",
+    "minimumReleaseAgeExclude entries",
+    "Update existing relevant scoped overrides",
+    "request separate human",
+    "package update alone does not authorize bypassing the age policy",
+    "Do not add a blanket",
+    "stage-scoped version ARG",
+    '"wget>=${WGET_VERSION}"',
 )
 
 

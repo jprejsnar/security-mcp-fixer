@@ -27,6 +27,10 @@ import httpx
 
 from gitlab_security_mcp.aaa import generate_aaa_test
 from gitlab_security_mcp.advisory import (
+    CNA_PACKAGE_UNMATCHED,
+    CNA_RECORD_MISSING,
+    CNA_RECORD_UNPUBLISHED,
+    CNA_VERSION_UNRESOLVED,
     PACKAGE_MISMATCH,
     AdvisoryClient,
     AdvisoryLookup,
@@ -60,6 +64,7 @@ from gitlab_security_mcp.manifests import (
     locate_package,
     manifests_were_parsed,
     parse_gradle_report,
+    verify_pnpm_lock_overrides,
 )
 from gitlab_security_mcp.official_docs import (
     DocReview,
@@ -124,6 +129,38 @@ from gitlab_security_mcp.versions import (
 )
 from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
 
+CONTAINER_PACKAGE_IDENTITY = "container_package"
+_CONTAINER_SCANNING_CATEGORY = "container_scanning"
+_CONTAINER_PACKAGE_ECOSYSTEM = "container"
+_CONTAINER_PACKAGE_STRATEGY = "container_package_review"
+_CONTAINER_CNA_WARNINGS = {
+    CNA_RECORD_MISSING: (
+        "WARNING: The CVE CNA security site does not yet have a record for this "
+        "GitLab finding."
+    ),
+    CNA_RECORD_UNPUBLISHED: "WARNING: The CVE CNA record is not published.",
+    CNA_PACKAGE_UNMATCHED: (
+        "WARNING: The CVE CNA record does not identify this distribution package."
+    ),
+    CNA_VERSION_UNRESOLVED: (
+        "WARNING: The CVE CNA record does not establish this package version's status."
+    ),
+}
+_CONTAINER_PACKAGE_INSTRUCTIONS = (
+    "Use GitLab's recommended version when supplied; otherwise verify a "
+    "distribution-specific target. Identify the Dockerfile for this image. "
+    "After human approval, use a stage-scoped ARG for each changed "
+    "package version and reference it in the quoted package constraint. Avoid "
+    "variable collisions and preserve unrelated instructions. Do not build an "
+    "image locally. Record the recipe update as unverified until the image is "
+    "built and scanned separately. Build arguments can be overridden."
+)
+_RELEASE_RUNTIME_REVIEW_GUIDANCE = (
+    " Do not infer incompatibility solely from ESM/CommonJS format or a declared "
+    "version range; assess actual supported runtimes, module-loading conditions "
+    "and production and test callers. Exclude only documented incompatibilities; "
+    "do not select a release whose compatibility cannot be established."
+)
 _VALIDATION_NOT_RUN_APPLICATION_FAILED = "NOT_RUN_FIX_APPLICATION_FAILED"
 _PACKAGE_STEP_SUCCESS_STATUSES = frozenset(
     {"QUALIFIED", "APPLIED", "VALIDATION_COMPLETE"}
@@ -154,6 +191,18 @@ _RAISE_SERVER_SHUTDOWN_INTERRUPTED_THE_APPROVED_PACKAGE_BATCH = (
 _RAISE_THE_LATEST_ELIGIBLE_TARGET_IS_R_BUT_THE = "The latest eligible target is {!r}, but the release review does not identify that exact target. Review the current catalog and resubmit; a newly published release cannot inherit an older target's support or fee review."
 _RAISE_LATEST_ELIGIBLE_TARGET_IS_AFFECTED = "Latest eligible target {} is affected by public advisory evidence; manual investigation required"
 _RAISE_TARGET_ADVISORY_PACKAGE_MISMATCH = "Target advisory evidence does not match the requested package; manual investigation required"
+_PNPM_BATCH_RESOLUTION_MISSING = (
+    "The approved pnpm override plan has no lockfile or selector evidence."
+)
+_PNPM_BATCH_RESOLUTION_PASSED = "Approved pnpm overrides still resolve in the batch."
+_PNPM_BATCH_RESOLUTION_OPERATION = "checking final pnpm batch resolution"
+_STATUS_PACKAGE_DEFERRAL_UNAVAILABLE = "PACKAGE_DEFERRAL_UNAVAILABLE"
+_PACKAGE_DEFERRAL_UNAVAILABLE_REASON = (
+    "Only job 3 with no existing package selection can be deferred."
+)
+_PACKAGE_DEFERRAL_REASON = (
+    "Unapproved package updates were deferred and remain unresolved."
+)
 # qualify_package_update is refused until the human selects, so reviews must travel
 # with select_security_fixes; a stored review from an earlier call is still reused.
 # A retry needs only what the review must match; the host already holds the rest.
@@ -1448,6 +1497,7 @@ class Engine:
                             "files",
                             "manager",
                             "major_upgrade",
+                            "pnpm_override_selectors",
                         }
                     },
                 }
@@ -1484,6 +1534,7 @@ class Engine:
                     "strategy",
                     "files",
                     "manager",
+                    "pnpm_override_selectors",
                 )
             }
         elif plan.get("strategy") == "config_line":
@@ -1498,6 +1549,11 @@ class Engine:
                     "replacement_line",
                     "line_edits",
                 )
+            }
+        elif plan.get("strategy") == _CONTAINER_PACKAGE_STRATEGY:
+            identity[CONTAINER_PACKAGE_IDENTITY] = {
+                key: deepcopy(plan.get(key))
+                for key in ("strategy", "package", "installed", "target")
             }
         return identity
 
@@ -1525,6 +1581,24 @@ class Engine:
             "request_id": request_id,
             "candidates": snapshot,
         }
+
+    @_serialized
+    def defer_package_updates(self) -> dict:
+        """Close a package job that has no selection without authorizing edits."""
+        if (
+            self.state.workflow.get("current") != JOB_PACKAGES
+            or self.state.fix_selection
+        ):
+            return {
+                "status": _STATUS_PACKAGE_DEFERRAL_UNAVAILABLE,
+                "reason": _PACKAGE_DEFERRAL_UNAVAILABLE_REASON,
+            }
+        snapshot = self.fix_selection_candidates()
+        if snapshot["status"] != "OK":
+            return snapshot
+        return self.record_fix_selection(
+            snapshot["candidates"], [], "SKIPPED", _PACKAGE_DEFERRAL_REASON
+        )
 
     @_serialized
     def record_fix_selection(
@@ -1869,6 +1943,15 @@ class Engine:
             package_ids = [
                 finding_id for finding_id in selected_ids if finding_id in reviews
             ]
+            package_ids.sort(
+                key=lambda finding_id: (
+                    not bool(
+                        (
+                            (self._finding(finding_id) or {}).get("proposedFix") or {}
+                        ).get("major_upgrade")
+                    )
+                )
+            )
             config_ids = [
                 finding_id
                 for finding_id in selected_ids
@@ -2074,6 +2157,7 @@ class Engine:
                         "target=null and honest supported/runtime_compatible values; the finding is "
                         "then blocked and nothing is edited. Never exclude a release merely because it is a major upgrade. "
                         "Every paid release must be flagged for user investigation."
+                        + _RELEASE_RUNTIME_REVIEW_GUIDANCE
                     ),
                 }
             selection = reviewed_selection(
@@ -2509,6 +2593,7 @@ class Engine:
             doc_pages=tuple(proposed.get("doc_pages") or ()),
             gradle_configurations=tuple(proposed.get("gradle_configurations") or ()),
             gradle_force=bool(proposed.get("gradle_force", False)),
+            pnpm_override_selectors=proposed.get("pnpm_override_selectors"),
         )
         self._progress(
             finding_id,
@@ -3046,6 +3131,39 @@ class Engine:
             logger.warning(_LOG_GRADLE_TARGET_REJECTED, row["detail"])
         return row
 
+    def _pnpm_target_check(self, finding: dict, plan: dict) -> dict:
+        """Check that later package edits did not invalidate an earlier pnpm update."""
+        lockfile = next(
+            (path for path in plan["files"] if Path(path).name == "pnpm-lock.yaml"),
+            None,
+        )
+        selectors = plan.get("pnpm_override_selectors")
+        status = "PASSED"
+        detail = _PNPM_BATCH_RESOLUTION_PASSED
+        try:
+            if lockfile is None or not selectors:
+                raise ValueError(_PNPM_BATCH_RESOLUTION_MISSING)
+            verify_pnpm_lock_overrides(
+                self.repo_root,
+                lockfile,
+                plan["package"],
+                selectors,
+                plan["target"],
+                plan["installed"],
+            )
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, _PNPM_BATCH_RESOLUTION_OPERATION)
+            status, detail = "FAILED", str(exc)
+        return {
+            "kind": _DEPENDENCY_RESOLUTION_CHECK,
+            "status": status,
+            "required": True,
+            "finding_id": finding["id"],
+            "package": plan["package"],
+            "expected_version": plan["target"],
+            "detail": detail,
+        }
+
     def _validate_current_batch(
         self,
         *,
@@ -3091,6 +3209,8 @@ class Engine:
             plan = (finding.get("packageQualification") or {}).get("plan") or {}
             if plan.get("manager") == "gradle" and ":" in plan.get("package", ""):
                 resolution_checks.append(self._gradle_target_check(finding, plan))
+            elif plan.get("manager") == "pnpm" and plan.get("strategy") == "override":
+                resolution_checks.append(self._pnpm_target_check(finding, plan))
         resolution_failed = any(row["status"] != "PASSED" for row in resolution_checks)
         if resolution_failed:
             outcome = {
@@ -4658,6 +4778,38 @@ class Engine:
                 self._prompt(finding, looked_up, local_review_reason),
             )
 
+        cna_warning = _CONTAINER_CNA_WARNINGS.get(looked_up.cna_status)
+        if (
+            category == _CONTAINER_SCANNING_CATEGORY
+            and operating_system
+            and (finding.get("location") or {}).get("image")
+            and component
+            and hit is None
+            and cna_warning
+            and looked_up.affected is not False
+        ):
+            target = lowest_fixed(
+                installed,
+                finding.get("fixedVersions")
+                or parse_fixed_versions(finding.get("solution")),
+            )
+            reason = f"{cna_warning} {_CONTAINER_PACKAGE_INSTRUCTIONS}"
+            return (
+                "CHANGE_REQUIRED",
+                reason,
+                [*evidence, reason],
+                {
+                    "strategy": _CONTAINER_PACKAGE_STRATEGY,
+                    "ecosystem": _CONTAINER_PACKAGE_ECOSYSTEM,
+                    "package": component,
+                    "installed": installed,
+                    "target": target,
+                    "files": [],
+                    "description": reason,
+                },
+                None,
+            )
+
         if (
             category == "dependency_scanning"
             and hit is not None
@@ -4804,7 +4956,8 @@ class Engine:
                     f"{package_name} has advisory fix {fixed}, but no supported automatic "
                     "manifest or image edit was found. Review the container recipe, update "
                     "the affected package or choose a verified rebuilt base image, then "
-                    "rebuild and rescan. A package version must not be used as an unrelated image tag."
+                    "verify it through a separate image scan without building locally. "
+                    "A package version must not be used as an unrelated image tag."
                 )
                 return (
                     "MANUAL_REVIEW",

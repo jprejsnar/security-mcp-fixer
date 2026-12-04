@@ -23,6 +23,7 @@ from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.git_ops import branch_name_for
 
 _PROGRESS_MANUAL_REVIEW = "MANUAL_REVIEW"
+_NO_LOCAL_IMAGE_BUILD_DETAIL = "without building locally"
 
 
 def test_corporate_dns_failure_blocks_prechecks_without_work(tmp_path, corporate_dns):
@@ -375,9 +376,13 @@ def test_server_logs_go_to_stderr(capsys):
     assert len(server.logger.handlers) == 2
     captured = capsys.readouterr()
     assert "ide-log-marker" in captured.err
-    from gitlab_security_mcp.util import read_server_log
+    from gitlab_security_mcp.util import server_log_snapshot
 
-    assert "ide-log-marker" in read_server_log()
+    snapshot = server_log_snapshot()
+    assert snapshot is not None
+    path, size = snapshot
+    with path.open("rb") as spool:
+        assert b"ide-log-marker" in spool.read(size)
     assert not any(
         type(handler).__name__ == "RichHandler"
         for handler in logging.getLogger().handlers
@@ -2637,16 +2642,17 @@ def test_advisory_verified_dependency_fix_across_stacks(
 
 
 @pytest.mark.parametrize(
-    "package, installed, target, major",
+    "package, installed, target, major, previous_scope",
     [
-        ("minimatch", "11.0.0", "11.0.1", False),
-        ("glob", "14.0.1", "14.0.2", False),
-        ("minimatch", "10.2.6", "11.0.1", True),
-        ("glob", "10.5.0", "14.0.2", True),
+        ("minimatch", "11.0.0", "11.0.1", False, None),
+        ("glob", "14.0.1", "14.0.2", False, None),
+        ("minimatch", "10.2.6", "11.0.1", True, None),
+        ("glob", "10.5.0", "14.0.2", True, None),
+        ("glob", "14.0.2", "14.0.6", False, "glob@13"),
     ],
 )
 def test_nested_node_finding_reaches_advisory_in_dotnet_repo(
-    tmp_path, package, installed, target, major
+    tmp_path, package, installed, target, major, previous_scope
 ):
     """Nested node finding reaches advisory in dotnet repo."""
     # Arrange
@@ -2662,13 +2668,21 @@ def test_nested_node_finding_reaches_advisory_in_dotnet_repo(
     finding = _finding(package, package, "CVE-TEST", installed)
     finding["location"] = {"file": "frontend/pnpm-lock.yaml"}
     advisory = Mock()
-    advisory.lookup.return_value = AdvisoryLookup(
-        outcome="resolved",
-        affected=True,
-        lowest_fixed_version=target,
-        fixed_versions=[target],
-        summary="Verified fixed version",
-    )
+    if previous_scope:
+        (frontend / "pnpm-workspace.yaml").write_text(
+            f"overrides:\n  # Previous pin: {installed}\n  '{previous_scope}': {installed}\n",
+            encoding="utf-8",
+        )
+        finding["fixedVersions"] = [target]
+        advisory.lookup.return_value = AdvisoryLookup(outcome="not_found")
+    else:
+        advisory.lookup.return_value = AdvisoryLookup(
+            outcome="resolved",
+            affected=True,
+            lowest_fixed_version=target,
+            fixed_versions=[target],
+            summary="Verified fixed version",
+        )
     engine = Engine(tmp_path, gitlab=FakeGitLab([finding]), advisory=advisory)
     engine.state.status = "FINDINGS_LISTED"
     engine.state.findings = [finding]
@@ -2678,7 +2692,14 @@ def test_nested_node_finding_reaches_advisory_in_dotnet_repo(
     blocked = engine.apply_minimal_fix(package)
 
     # Assert
-    advisory.lookup.assert_called_once_with(finding, "npm", package, installed)
+    if previous_scope:
+        advisory.lookup.assert_any_call(finding, "npm", package, installed)
+        advisory.lookup.assert_any_call(finding, "npm", package, target)
+        assert verified["proposed_fix"]["pnpm_override_selectors"] == {
+            previous_scope: installed
+        }
+    else:
+        advisory.lookup.assert_called_once_with(finding, "npm", package, installed)
     assert verified["decision"] == "CHANGE_REQUIRED"
     if major:
         assert any("Major-version candidate" in item for item in verified["evidence"])
@@ -2998,8 +3019,9 @@ def test_unresolved_java_transitive_dependency_is_not_false_positive(tmp_path):
     assert not engine.state.false_positives
 
 
-def test_modern_yarn_validation_uses_supported_commands(tmp_path):
-    """Modern yarn validation uses supported commands."""
+@pytest.mark.parametrize("package_checks", [False, True])
+def test_modern_yarn_validation_uses_supported_commands(tmp_path, package_checks):
+    """Package remediation relies on GitLab rather than auditing the registry again."""
     # Arrange
     from unittest.mock import Mock
 
@@ -3007,7 +3029,7 @@ def test_modern_yarn_validation_uses_supported_commands(tmp_path):
     from gitlab_security_mcp.validate import run_validation
 
     (tmp_path / "package.json").write_text(
-        '{"packageManager":"yarn@4.9.2","scripts":{"test":"node --test"}}',
+        '{"packageManager":"yarn@4.9.2","scripts":{"build":"tsc","test":"node --test"}}',
         encoding="utf-8",
     )
     (tmp_path / "yarn.lock").write_text("__metadata:\n  version: 8\n", encoding="utf-8")
@@ -3023,12 +3045,20 @@ def test_modern_yarn_validation_uses_supported_commands(tmp_path):
     runner.run.side_effect = run
 
     # Act
-    result = run_validation(tmp_path, runner, lambda name: name, timeout=30)
+    result = run_validation(
+        tmp_path,
+        runner,
+        lambda name: name,
+        timeout=30,
+        package_checks=package_checks,
+        skip_lint=True,
+    )
 
     # Assert
     assert result["status"] == "VALIDATION_COMPLETE"
     assert ["yarn", "install", "--immutable", "--mode=skip-build"] in calls
-    assert ["yarn", "npm", "audit", "--json"] in calls
+    assert ["yarn", "run", "build"] in calls
+    assert (["yarn", "npm", "audit", "--json"] in calls) is not package_checks
     assert ["yarn", "install", "--frozen-lockfile"] not in calls
 
 
@@ -3651,7 +3681,7 @@ def test_container_package_fix_without_supported_edit_requires_review(repo, fixe
         assert result["proposed_fix"] is None
         if fixed:
             assert "openssl has advisory fix 3.5.8" in result["reason"]
-            assert "rebuild and rescan" in result["reason"]
+            assert _NO_LOCAL_IMAGE_BUILD_DETAIL in result["reason"]
             assert "unrelated image tag" in result["reason"]
             assert result["user_prompt"]
             assert engine.state.no_solution == []
@@ -3692,9 +3722,163 @@ def test_container_os_package_lookup_names_its_distribution(repo):
     assert advisory.lookup.call_args.kwargs == {"distribution": "ubuntu 26.04"}
 
 
+@pytest.mark.parametrize("package", ["libssl3", "libcrypto3"])
+@pytest.mark.parametrize(
+    "record,warning",
+    [
+        ("missing", "does not yet have"),
+        ("missing-osv", "does not yet have"),
+        ("unpublished", "not published"),
+        ("unmatched", "does not identify"),
+        ("no-versions", "does not establish"),
+        ("rejected", None),
+        ("rejected-osv", None),
+        ("invalid-state", None),
+        ("error", None),
+    ],
+)
+def test_container_cna_gap_is_an_approved_host_fix_not_a_guessed_edit(
+    repo, package, record, warning
+):
+    """Distinguish CNA gaps from network failures for real distribution findings."""
+    # Arrange
+    import httpx
+
+    from gitlab_security_mcp.advisory import AdvisoryClient
+
+    cve = "CVE-2026-12345"
+    finding = _finding("os-package", package, cve, version="3.5.9-r2")
+    finding.update(
+        category="container_scanning",
+        location={
+            "image": "registry.example.invalid/app:sha",
+            "operatingSystem": "alpine 3.22",
+        },
+        fixedVersions=["3.5.10-r0"],
+    )
+    if record == "no-versions":
+        finding["fixedVersions"] = []
+        finding["solution"] = "Upgrade to 3.5.10-r0"
+
+    def handler(request):
+        """Serve the requested CNA state and optional package-matched OSV data."""
+        if request.url.host != "cveawg.mitre.org":
+            if record in {"missing-osv", "rejected-osv"}:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": cve,
+                        "affected": [
+                            {
+                                "package": {"name": package},
+                                "ranges": [
+                                    {
+                                        "type": "SEMVER",
+                                        "events": [
+                                            {"introduced": "0"},
+                                            {"fixed": "3.5.10"},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+        if record in {"missing", "missing-osv"}:
+            return httpx.Response(404)
+        if record == "error":
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            json={
+                "cveMetadata": {
+                    "cveId": cve,
+                    "state": {
+                        "unpublished": "RESERVED",
+                        "rejected": "REJECTED",
+                        "rejected-osv": "REJECTED",
+                        "invalid-state": "UNKNOWN",
+                    }.get(record, "PUBLISHED"),
+                },
+                "containers": {
+                    "cna": {
+                        "affected": [
+                            {
+                                "product": package
+                                if record == "no-versions"
+                                else "openssl"
+                            }
+                        ]
+                    }
+                },
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as advisory:
+            engine = Engine(repo, gitlab=FakeGitLab([finding]), advisory=advisory)
+            engine.state.status = "FINDINGS_LISTED"
+            engine.state.findings = [finding]
+
+            # Act
+            result = engine.verify_security_finding(finding["id"])
+            candidates = engine.fix_selection_candidates()["candidates"]
+
+            # Assert
+            if warning is None:
+                assert result["decision"] == "MANUAL_REVIEW"
+                assert not candidates
+                if record.startswith("rejected"):
+                    assert "rejected" in result["reason"]
+            else:
+                assert result["decision"] == "CHANGE_REQUIRED"
+                assert warning in result["reason"]
+                assert result["proposed_fix"]["target"] == "3.5.10-r0"
+                assert len(candidates) == 1
+                assert package in candidates[0]["proposed_fix"]["package"]
+                assert not engine.state.changes
+
+
+def test_container_cna_gap_does_not_override_unaffected_evidence(repo):
+    """Never use a CNA gap to discard an independent unaffected conclusion."""
+    # Arrange
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.advisory import CNA_RECORD_MISSING
+
+    finding = _finding("os-package", "libssl3", "CVE-2026-12345", "3.5.9-r2")
+    finding.update(
+        category="container_scanning",
+        location={
+            "image": "registry.example.invalid/app:sha",
+            "operatingSystem": "alpine",
+        },
+    )
+    advisory = Mock()
+    advisory.lookup.return_value = AdvisoryLookup(
+        outcome="resolved",
+        affected=False,
+        cna_status=CNA_RECORD_MISSING,
+        summary="The installed version is unaffected.",
+    )
+    engine = Engine(repo, gitlab=FakeGitLab([finding]), advisory=advisory)
+    engine.state.status = "FINDINGS_LISTED"
+    engine.state.findings = [finding]
+
+    # Act
+    result = engine.verify_security_finding(finding["id"])
+
+    # Assert
+    assert result["decision"] != "CHANGE_REQUIRED"
+    assert result["proposed_fix"] is None
+
+
 def test_image_bump_and_aaa_test(repo):
     """Image bump and aaa test."""
     # Arrange
+    from gitlab_security_mcp import report, workflow
+
     (repo / "Dockerfile").write_text("FROM nginx:1.25.1\n", encoding="utf-8")
     (repo / "package.json").write_text(
         json.dumps(
@@ -3755,6 +3939,10 @@ def test_image_bump_and_aaa_test(repo):
     applied = engine.apply_minimal_fix("img")
     generated = engine.generate_aaa_test("img")
     test_text = (repo / generated["path"]).read_text(encoding="utf-8")
+    engine.state.changes[0]["validation_pending"] = False
+    payload, _markdown = report.render(
+        engine.state, staged=[], diff_stat="", diff_files=""
+    )
 
     # Assert
     assert decision["decision"] == "CHANGE_REQUIRED"
@@ -3765,6 +3953,9 @@ def test_image_bump_and_aaa_test(repo):
     assert any(item["name"] == "docker" for item in applied["change"]["documentation"])
     assert generated["status"] == "GENERATED"
     assert "Arrange" in test_text and "Act" in test_text and "Assert" in test_text
+    unresolved = next(row for row in payload["unresolved_issues"] if row["id"] == "img")
+    assert unresolved["decision"] == workflow.CONTAINER_APPLIED_UNVERIFIED
+    assert unresolved["reason"] == report._IMAGE_RESCAN_REASON
 
 
 def test_missing_package_is_a_false_positive_without_guessing(repo):
@@ -3926,7 +4117,7 @@ def test_generated_test_never_overwrites_an_existing_file(repo):
     assert existing.read_text(encoding="utf-8") == "// mine\n"
 
 
-def test_report_says_unknown_when_the_index_cannot_be_read(tmp_path):
+def test_report_says_unknown_when_the_index_cannot_be_read():
     """Report says unknown when the index cannot be read."""
     # Arrange
     from gitlab_security_mcp.report import render

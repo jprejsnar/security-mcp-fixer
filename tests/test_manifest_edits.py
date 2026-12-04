@@ -16,6 +16,11 @@ from gitlab_security_mcp.manifests import (
     update_npm_spec,
 )
 
+DOCKERFILE_NAME = "Dockerfile"
+VALIDATION_COMPLETE = "VALIDATION_COMPLETE"
+VALIDATION_FAILED = "VALIDATION_FAILED"
+VALIDATION_TIMEOUT_SECONDS = 30
+
 
 def test_state_fdopen_failure_closes_descriptor(tmp_path, monkeypatch):
     """State fdopen failure closes descriptor."""
@@ -89,6 +94,32 @@ def test_invalid_validation_metadata_fails_closed(tmp_path, contents):
     assert any(
         row["required"] and row["status"] == "FAILED" for row in result["results"]
     )
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [("FROM alpine:3.22\n", VALIDATION_COMPLETE), ("RUN true\n", VALIDATION_FAILED)],
+)
+def test_container_validation_checks_recipe_without_running_docker(
+    tmp_path, contents, expected
+):
+    """Validate the recipe even when Docker is discoverable, without launching it."""
+    # Arrange
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.validate import run_validation
+
+    (tmp_path / DOCKERFILE_NAME).write_text(contents, encoding="utf-8")
+    runner = Mock()
+    which = Mock(side_effect=lambda name: name)
+
+    # Act
+    result = run_validation(tmp_path, runner, which, timeout=VALIDATION_TIMEOUT_SECONDS)
+
+    # Assert
+    assert result["status"] == expected
+    runner.run.assert_not_called()
+    which.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -449,13 +480,411 @@ def test_pnpm_override_goes_before_the_blank_line_that_ends_its_block(
         "    typescript: '6'",
     ]
     workspace.write_bytes((newline.join(lines) + newline).encode("utf-8"))
-    lines.insert(3, "  glob: 15.0.0")
+    lines.insert(
+        3,
+        "  glob@14: 15.0.0 # Security update; verify affected callers and release-age policy.",
+    )
 
     # Act
-    add_npm_override(tmp_path, "glob", "15.0.0", "pnpm", "frontend/pnpm-workspace.yaml")
+    add_npm_override(
+        tmp_path,
+        "glob",
+        "15.0.0",
+        "pnpm",
+        "frontend/pnpm-workspace.yaml",
+        installed="14.0.1",
+    )
 
     # Assert
     assert workspace.read_bytes().decode("utf-8") == newline.join(lines) + newline
+
+
+def test_pnpm_updates_existing_scoped_pins_without_bypassing_release_age(tmp_path):
+    """Keep the original scoped majors, comments, and unrelated age exemptions."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = (
+        "overrides:\n"
+        "  # Existing scoped security pins; callers were reviewed.\n"
+        "  minimatch@9: 11.0.4\n"
+        "  minimatch@10: 11.0.4\n"
+        "  minimatch@11: 11.0.4\n"
+        "  other@1: 1.0.0\n"
+        "\n"
+        "minimumReleaseAge: 1440\n"
+        "minimumReleaseAgeExclude:\n"
+        "  - minimatch@11.0.4\n"
+        "  - other@1.0.0\n"
+        "\n"
+        "allowBuilds:\n"
+        "  esbuild: true\n"
+    )
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+    workspace.write_text(original, encoding="utf-8")
+    from gitlab_security_mcp.manifests import pnpm_override_selectors
+
+    selectors = pnpm_override_selectors(
+        tmp_path, "minimatch", "11.0.4", "pnpm-workspace.yaml"
+    )
+
+    # Act
+    add_npm_override(
+        tmp_path,
+        "minimatch",
+        "11.0.10",
+        "pnpm",
+        "pnpm-workspace.yaml",
+        installed="11.0.4",
+        selectors=selectors,
+    )
+
+    # Assert
+    updated = workspace.read_text(encoding="utf-8")
+    expected = original.replace(": 11.0.4\n", ": 11.0.10\n")
+    assert updated == expected
+    assert set(selectors) == {"minimatch@9", "minimatch@10", "minimatch@11"}
+    assert "  minimatch: " not in updated
+    assert "  - minimatch@11.0.10" not in updated
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "  cross-spawn: 7.0.0\n  cross-spawn@7: 7.0.0\n",
+        "  cross-spawn: npm:alternate@7.0.0\n",
+        "  cross-spawn@^7: 8.0.0\n",
+        "  '*': 7.0.0\n",
+        "  'parent>cross-spawn@7': 7.0.1\n  cross-spawn@7: 7.0.0\n",
+        "  'cross-spawn@^7': 7.0.1\n  cross-spawn@7: 7.0.0\n",
+    ],
+)
+def test_pnpm_ambiguous_existing_overrides_are_not_rewritten(tmp_path, override):
+    """Do not introduce a pin that overlaps an unknown or competing selector."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = "overrides:\n" + override
+    workspace.write_text(original, encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="review"):
+        add_npm_override(
+            tmp_path,
+            "cross-spawn",
+            "7.1.2",
+            "pnpm",
+            installed="7.0.0",
+        )
+
+    # Assert
+    assert workspace.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    "original, expected_selector, previous, retained",
+    [
+        (
+            "  # Requested minimum is 7.0.0.\n  example: ^7.0.0\n",
+            "example",
+            "^7.0.0",
+            "",
+        ),
+        (
+            "  # Old resolution: 7.0.2.\n  example: ~7.0.1\n",
+            "example",
+            "~7.0.1",
+            "",
+        ),
+        (
+            '  # Keep the newer consumer separate.\n  "example@^8": 8.0.3\n',
+            "example@7",
+            None,
+            '  # Keep the newer consumer separate.\n  "example@^8": 8.0.3\n',
+        ),
+    ],
+)
+def test_pnpm_updates_existing_range_or_adds_disjoint_scope(
+    tmp_path, original, expected_selector, previous, retained
+):
+    """Keep the original scope or add a new selector only for the affected major."""
+    # Arrange
+    from gitlab_security_mcp.manifests import pnpm_override_selectors
+
+    manifest = "pnpm-workspace.yaml"
+    workspace = tmp_path / manifest
+    workspace.write_text("overrides:\n" + original, encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    selected = pnpm_override_selectors(tmp_path, "example", "7.0.2", manifest)
+    add_npm_override(
+        tmp_path, "example", "8.0.3", "pnpm", installed="7.0.2", selectors=selected
+    )
+
+    # Assert
+    assert selected == {expected_selector: previous}
+    updated = workspace.read_text(encoding="utf-8")
+    assert updated.startswith(
+        "overrides:\n" + retained + f"  {expected_selector}: 8.0.3"
+    )
+
+
+@pytest.mark.parametrize(
+    "scope, expected_supplement",
+    [(">=6.0.0 <7.0.1", {"example@7.0.2": None}), ("<7.0.3", {})],
+)
+def test_pnpm_bounded_override_covers_direct_requests_for_the_old_version(
+    tmp_path, scope, expected_supplement
+):
+    """Include the exact-version selector in approval only when not already covered."""
+    # Arrange
+    from gitlab_security_mcp.manifests import pnpm_override_selectors
+
+    manifest = "pnpm-workspace.yaml"
+    workspace = tmp_path / manifest
+    selector = f"example@{scope}"
+    workspace.write_text(f"overrides:\n  '{selector}': 7.0.2\n", encoding="utf-8")
+
+    # Act
+    selected = pnpm_override_selectors(tmp_path, "example", "7.0.2", manifest)
+    add_npm_override(
+        tmp_path, "example", "7.0.3", "pnpm", installed="7.0.2", selectors=selected
+    )
+
+    # Assert
+    assert selected == {selector: "7.0.2", **expected_supplement}
+    updated = workspace.read_text(encoding="utf-8")
+    assert f"'{selector}': 7.0.3" in updated
+    assert ("example@7.0.2: 7.0.3" in updated) == bool(expected_supplement)
+
+
+def test_pnpm_rejects_changed_scope_after_approval(tmp_path):
+    """A newly added selector invalidates the previously reviewed scope."""
+    # Arrange
+    from gitlab_security_mcp.manifests import pnpm_override_selectors
+
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+    workspace.write_text("overrides:\n  cross-spawn@7: 7.0.0\n", encoding="utf-8")
+    selectors = pnpm_override_selectors(
+        tmp_path, "cross-spawn", "7.0.0", "pnpm-workspace.yaml"
+    )
+    changed = "overrides:\n  cross-spawn@7: 7.0.0\n  cross-spawn@6: 7.0.0\n"
+    workspace.write_text(changed, encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="approve"):
+        add_npm_override(
+            tmp_path,
+            "cross-spawn",
+            "7.1.2",
+            "pnpm",
+            installed="7.0.0",
+            selectors=selectors,
+        )
+
+    # Assert
+    assert workspace.read_text(encoding="utf-8") == changed
+
+
+def test_pnpm_override_removes_stale_comments_only_for_updated_pins(tmp_path):
+    """Drop a stale note as a block, without changing unrelated comments."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = (
+        "overrides:\r\n"
+        "  # Requested minimum intentionally crosses majors to 11.0.4.\r\n"
+        "  # This is not a CVE security floor.\r\n"
+        "  'minimatch@9': '11.0.4' # Requested version was 11.0.4.\r\n"
+        "  # A separate consumer still needs its override.\r\n"
+        "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
+        "  # This is about 11.0.40, not the current pin.\r\n"
+        "  minimatch@10: 11.0.4 # Keep scoped to this consumer major.\r\n"
+    )
+    workspace.write_bytes(original.encode("utf-8"))
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    add_npm_override(tmp_path, "minimatch", "11.0.10", "pnpm", installed="11.0.4")
+
+    # Assert
+    assert workspace.read_bytes().decode("utf-8") == (
+        "overrides:\r\n"
+        "  'minimatch@9': '11.0.10'\r\n"
+        "  # A separate consumer still needs its override.\r\n"
+        "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
+        "  # This is about 11.0.40, not the current pin.\r\n"
+        "  minimatch@10: 11.0.10 # Keep scoped to this consumer major.\r\n"
+    )
+
+
+@pytest.mark.parametrize("overrides", ["{}", "{other@1: 1.0.0}"])
+def test_pnpm_flow_overrides_require_manual_review(tmp_path, overrides):
+    """Do not add a comment by reflowing an inline overrides mapping."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = f"overrides: {overrides}\nallowBuilds: {{esbuild: true}}\n"
+    workspace.write_text(original, encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="Flow-style"):
+        add_npm_override(tmp_path, "example", "1.0.1", "pnpm", installed="1.0.0")
+
+    # Assert
+    assert workspace.read_text(encoding="utf-8") == original
+
+
+def test_pnpm_override_does_not_reformat_unrelated_workspace_content(tmp_path):
+    """Reject the edit if the YAML writer changes other sections' indentation."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = (
+        "packages:\n    - apps/*\noverrides:\n    other@1: 1.0.0\n\n"
+        "allowBuilds:\n    esbuild: true\n"
+    )
+    workspace.write_text(original, encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="reformat unrelated"):
+        add_npm_override(tmp_path, "example", "1.0.1", "pnpm", installed="1.0.0")
+
+    # Assert
+    assert workspace.read_text(encoding="utf-8") == original
+
+
+def test_pnpm_override_does_not_reformat_other_override_entries(tmp_path):
+    """Preserve unrelated entries even inside the edited overrides block."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    original = "overrides:\n    other@1: 1.0.0\n"
+    workspace.write_text(original, encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+
+    # Act
+    with pytest.raises(ValueError, match="reformat unrelated"):
+        add_npm_override(tmp_path, "example", "1.0.1", "pnpm", installed="1.0.0")
+
+    # Assert
+    assert workspace.read_text(encoding="utf-8") == original
+
+
+def test_pnpm_lock_override_verification_accepts_registry_port_in_flow_mapping(
+    tmp_path,
+):
+    """Parse pnpm's lockfile syntax when a registry URL contains a port."""
+    # Arrange
+    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "overrides:\n"
+        "  cross-spawn@7: 7.1.2\n"
+        "packages:\n"
+        "  cross-spawn@7.1.2:\n"
+        "    resolution: {tarball: http://127.0.0.1:1234/package.tgz}\n",
+        encoding="utf-8",
+    )
+
+    # Act
+    result = verify_pnpm_lock_overrides(
+        tmp_path,
+        "pnpm-lock.yaml",
+        "cross-spawn",
+        {"cross-spawn@7": None},
+        "7.1.2",
+        "7.0.0",
+    )
+
+    # Assert
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    "boot_version, workspace_version, rejection",
+    [
+        ("5.0.0", "7.1.2", None),
+        ("7.0.0", "7.1.2", "still contains"),
+        ("7.1.2", "6.0.0", "does not contain"),
+    ],
+)
+def test_pnpm_lock_override_checks_workspace_and_boot_documents(
+    tmp_path, boot_version, workspace_version, rejection
+):
+    """Use the workspace for override proof without ignoring a vulnerable boot copy."""
+    # Arrange
+    from contextlib import nullcontext
+
+    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+
+    lockfile = "pnpm-lock.yaml"
+    (tmp_path / lockfile).write_text(
+        "---\nlockfileVersion: '9.0'\n"
+        "importers:\n  .:\n    packageManagerDependencies:\n"
+        "      pnpm: {specifier: 12.15.0, version: 12.15.0}\n"
+        f"packages:\n  example@{boot_version}: {{}}\n"
+        "---\nlockfileVersion: '9.0'\n"
+        "overrides:\n  example@7: 7.1.2\n"
+        f"packages:\n  example@{workspace_version}: {{}}\n",
+        encoding="utf-8",
+    )
+
+    # Act / Assert
+    with pytest.raises(ValueError, match=rejection) if rejection else nullcontext():
+        verify_pnpm_lock_overrides(
+            tmp_path, lockfile, "example", {"example@7": None}, "7.1.2", "7.0.0"
+        )
+
+
+def test_pnpm_lock_override_must_resolve_the_approved_target(tmp_path):
+    """A lockfile entry for an unused selector does not prove a package update."""
+    # Arrange
+    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "overrides:\n  cross-spawn@7.1.2: 7.1.2\npackages:\n  cross-spawn@6.0.0: {}\n",
+        encoding="utf-8",
+    )
+
+    # Act
+    with pytest.raises(ValueError, match="does not contain"):
+        verify_pnpm_lock_overrides(
+            tmp_path,
+            "pnpm-lock.yaml",
+            "cross-spawn",
+            {"cross-spawn@7.1.2": None},
+            "7.1.2",
+            "7.0.0",
+        )
+
+    # Assert
+    assert (tmp_path / "pnpm-lock.yaml").is_file()
+
+
+def test_pnpm_lock_override_rejects_reported_version_even_when_target_exists(tmp_path):
+    """A target used elsewhere does not prove that the finding was fixed."""
+    # Arrange
+    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "overrides:\n  cross-spawn@7: 7.1.2\n"
+        "packages:\n  cross-spawn@7.0.0: {}\n  cross-spawn@7.1.2: {}\n",
+        encoding="utf-8",
+    )
+
+    # Act
+    with pytest.raises(ValueError, match="still contains"):
+        verify_pnpm_lock_overrides(
+            tmp_path,
+            "pnpm-lock.yaml",
+            "cross-spawn",
+            {"cross-spawn@7": None},
+            "7.1.2",
+            "7.0.0",
+        )
+
+    # Assert
+    assert (tmp_path / "pnpm-lock.yaml").is_file()
 
 
 def test_nested_nuget_version_does_not_borrow_the_next_package(tmp_path):

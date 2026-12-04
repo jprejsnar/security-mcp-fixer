@@ -24,6 +24,8 @@ _TEST_WAIT_SECONDS = 5
 _TEST_WORKER_COUNT = 2
 _MANUAL_REVIEW = "MANUAL_REVIEW"
 _RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
+_NPM_COMPACT_MEDIA_TYPE = "application/vnd.npm.install-v1+json"
+_CATALOG_TEST_LIMIT_BYTES = 1024
 
 
 def _support(**changes):
@@ -117,6 +119,36 @@ def test_registry_failure_never_falls_back_to_an_advisory_floor(monkeypatch, fai
 
     # Assert
     assert client.is_closed
+
+
+def test_large_npm_history_uses_compact_catalog_without_dropping_stable_versions(
+    monkeypatch,
+):
+    """Keep the same size bound and still evaluate all comparable releases."""
+    # Arrange
+    package = "example"
+
+    def respond(request):
+        versions = {"1.0.1": {}, "3.0.0": {}, "4.0.0": {"deprecated": "Unsupported"}}
+        payload = {"name": package, "versions": versions}
+        if request.headers.get("Accept") != _NPM_COMPACT_MEDIA_TYPE:
+            payload["readme"] = "x" * _CATALOG_TEST_LIMIT_BYTES
+        return httpx.Response(200, json=payload)
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(
+        "gitlab_security_mcp.package_releases.httpx.Client", lambda **_: client
+    )
+    monkeypatch.setattr(
+        "gitlab_security_mcp.package_releases.MAX_RELEASE_BYTES",
+        _CATALOG_TEST_LIMIT_BYTES,
+    )
+
+    # Act
+    catalog = release_catalog("npm", package)
+
+    # Assert
+    assert catalog["versions"] == ["3.0.0", "1.0.1"]
 
 
 def test_supported_runtime_and_paid_exclusions_choose_latest_free_eligible_release():
@@ -790,6 +822,11 @@ def test_release_review_sends_only_selectable_versions(release_engine, monkeypat
     assert result["advisory_floor"] == "1.0.1"
     assert result["catalog"]["versions"] == ["3.0.0", "2.0.0", "1.0.1"]
     assert result["catalog"]["omitted_below_floor"] == 301
+    assert (
+        "Do not infer incompatibility solely from ESM/CommonJS"
+        in result["requirements"]
+    )
+    assert "production and test callers" in result["requirements"]
     assert release_engine.select_package_version("one", _support())["status"] == (
         "VERSION_SELECTED"
     )
