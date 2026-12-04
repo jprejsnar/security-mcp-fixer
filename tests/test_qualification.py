@@ -760,6 +760,54 @@ def test_changed_dependency_files_prevent_edit_reuse(duplicate_package_update):
     assert len(installs) == 2
 
 
+@pytest.mark.parametrize("old_version_returns", [False, True])
+def test_pnpm_reuse_after_owned_lockfile_refresh(package_engine, old_version_returns):
+    """A later approved edit allows reuse only if the original fix still holds."""
+    # Arrange
+    lockfile_name = "pnpm-lock.yaml"
+    lockfile = package_engine.repo_root / lockfile_name
+    plan = {
+        "manager": "pnpm",
+        "strategy": "override",
+        "package": "example",
+        "installed": "1.0.0",
+        "target": "1.0.1",
+        "files": [lockfile_name],
+        "pnpm_override_selectors": {"example@1": None},
+    }
+    fixed_lock = "overrides:\n  example@1: 1.0.1\npackages:\n  example@1.0.1: {}\n"
+    primary = package_engine.state.findings[0]
+    later = {**primary, "id": "later-approved-update"}
+    package_engine.state.findings.append(later)
+    for finding, text in (
+        (primary, fixed_lock),
+        (
+            later,
+            fixed_lock
+            + "  another@2.0.0: {}\n"
+            + ("  example@1.0.0: {}\n" if old_version_returns else ""),
+        ),
+    ):
+        lockfile.write_text(text, encoding="utf-8")
+        finding["packageQualification"] = {
+            "plan": plan if finding is primary else {**plan, "package": "another"},
+            "applied_dependency_hashes": dependency_file_hashes(
+                package_engine.repo_root, {lockfile_name: None}
+            ),
+        }
+        package_engine.state.changes.append(
+            {"finding_id": finding["id"], "package_update": True, "status": "APPLIED"}
+        )
+
+    # Act
+    match = package_engine._matching_package_change(
+        {**plan, "description": "Finding-specific advisory evidence"}
+    )
+
+    # Assert
+    assert match == (None if old_version_returns else package_engine.state.changes[0])
+
+
 def test_shared_update_failure_restores_original_dependency(duplicate_package_update):
     """Shared finding associations keep the physical edit's guarded rollback."""
     # Arrange

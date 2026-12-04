@@ -16,6 +16,7 @@ from gitlab_security_mcp.manifests import (
     add_nuget_reference,
     bumped_spec,
     dockerfile_images,
+    gradle_alignment_property,
     gradle_uses_enforced_platform,
     gradle_version_files,
     image_name_tag,
@@ -33,6 +34,11 @@ from gitlab_security_mcp.official_docs import manager_documentation
 from gitlab_security_mcp.util import json_object, log_unexpected, resolve_inside
 from gitlab_security_mcp.versions import parse_version
 
+_GRADLE_SHARED_VERSION_BUMP = (
+    "Update shared Gradle property {key} from {installed} to {target} to align "
+    "{members}. Verify resolved versions and the production build without tests."
+)
+_MANIFEST_BUMP = "manifest_bump"
 _RAISE_REFUSING_TO_READ_OUTSIDE_THE_REPOSITORY = (
     "Refusing to read outside the repository: {}"
 )
@@ -87,6 +93,7 @@ class Plan:
     doc_pages: tuple[dict, ...] = ()
     gradle_configurations: tuple[str, ...] = ()
     gradle_force: bool = False
+    gradle_alignment_members: tuple[str, ...] = ()
     pnpm_override_selectors: dict[str, str | None] | None = None
 
     def as_dict(self) -> dict:
@@ -116,6 +123,7 @@ class Plan:
             ],
             "gradle_configurations": list(self.gradle_configurations),
             "gradle_force": self.gradle_force,
+            "gradle_alignment_members": list(self.gradle_alignment_members),
             "pnpm_override_selectors": self.pnpm_override_selectors,
             "qualifiers": {
                 "status": "REQUIRED",
@@ -195,7 +203,24 @@ def plan_remediation(
         ) or "runtimeClasspath"
         scopes = tuple(sorted(hit.configuration_versions or {}))
         names = {scope.rsplit(":", 1)[-1] for scope in scopes}
-        if scopes and (
+        manifest = (finding.get("dependencyResolution") or {}).get(
+            "manifest"
+        ) or hit.manifest
+        try:
+            alignment = gradle_alignment_property(root, manifest, hit.name)
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, f"planning Gradle alignment for {hit.name}")
+            return None, str(exc)
+        if alignment:
+            key, members = alignment
+            package_plan.strategy = _MANIFEST_BUMP
+            package_plan.files = [manifest]
+            package_plan.gradle_configurations = scopes
+            package_plan.gradle_alignment_members = members
+            package_plan.description = _GRADLE_SHARED_VERSION_BUMP.format(
+                key=key, installed=installed, target=fixed, members=", ".join(members)
+            )
+        elif scopes and (
             configuration not in names
             or names - {"runtimeClasspath", "compileClasspath"}
         ):

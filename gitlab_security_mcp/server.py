@@ -303,9 +303,10 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    reviewed_files:[{path,assessment}]}. Do not send sha256; the server hashes
    each path.
 After the human selects, call qualify_package_update for each selected package
-update (not needed after the Windows form, which runs them itself), apply_minimal_fix
-for each selected eligible fix with no build between package edits, and
-run_validation_matrix once for that package batch. generate_aaa_test applies
+update, apply_minimal_fix for each selected eligible fix with no build between
+package edits, and run_validation_matrix once for that package batch, only
+when the server has handed off manual package editing. The Windows form runs
+all three steps itself; never call them for that batch. generate_aaa_test applies
 only to a selected supported base-image change in the source/config job.
 Call complete_security_run after each approved batch, even when every finding
     is blocked or no fix is selected. Follow the seven jobs above; source

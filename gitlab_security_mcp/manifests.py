@@ -1626,6 +1626,8 @@ def add_java_override(
     path = _destination(root, manifest)
     text = _read(path)
     if path.name in {"build.gradle", "build.gradle.kts"}:
+        if gradle_alignment_property(root, manifest, package):
+            raise ValueError(_GRADLE_ALIGNMENT_OVERRIDE)
         key = _gradle_floor_key(package)
         properties = java_project_root(root, manifest, "gradle") / "gradle.properties"
         start, end = (
@@ -1824,8 +1826,103 @@ def _gradle_floor_key(package: str) -> str:
     return "securityMcp." + package.replace(":", ".") + ".version"
 
 
+_GRADLE_RULE_COMMENTS = re.compile(r"/\*[\s\S]*?\*/|//[^\r\n]*")
+_GRADLE_EACH_DEPENDENCY = re.compile(
+    r"\beachDependency\s*\{\s*(?:(?:DependencyResolveDetails\s+)?"
+    r"(?P<receiver>[A-Za-z_]\w*)\s*->\s*)?"
+)
+_GRADLE_DEPENDENCY_IF = re.compile(
+    r"""\s*if\s*\((?P<condition>(?:[^(){}]|\([^(){}]*\))*)\)\s*\{"""
+    r"""(?P<body>(?:[^{}'"]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')*)\}"""
+)
+_GRADLE_ALIGNMENT_CONDITION = re.compile(
+    r"""\s*(?P<prefix>(?:[A-Za-z_]\w*\.)?)requested\.group\s*==\s*"""
+    r"""(?P<quote>['"])(?P<group>[\w.+-]+)(?P=quote)\s*&&\s*"""
+    r"""(?P<names>\([^()]*\)|[^(){}]+?)\s*"""
+)
+_GRADLE_ALIGNMENT_AMBIGUOUS = (
+    "Multiple Gradle version properties match this dependency alignment rule; "
+    "review the owning build before updating it."
+)
+_GRADLE_ALIGNMENT_SHADOWED = (
+    "An existing security-mcp pin overlaps this shared Gradle version property; "
+    "remove the superseded override before retrying from a clean baseline."
+)
+_GRADLE_ALIGNMENT_OVERRIDE = (
+    "Update the shared Gradle version property instead of adding a coordinate pin."
+)
+
+
+def gradle_alignment_property(
+    root: Path, manifest: str, package: str
+) -> tuple[str, tuple[str, ...]] | None:
+    """Recognize a literal coordinate list controlled by one existing Gradle property."""
+    path = _destination(root, manifest)
+    if path.name not in {"build.gradle", "build.gradle.kts"}:
+        return None
+    group, artifact = _split_maven_name(package)
+    text = _read(path)
+    properties = java_project_root(root, manifest, "gradle") / "gradle.properties"
+    if not properties.is_file():
+        return None
+    property_text = _read(properties)
+    keys: dict[str, set[str]] = {}
+    code = _GRADLE_RULE_COMMENTS.sub(" ", text)
+    for closure in _GRADLE_EACH_DEPENDENCY.finditer(code):
+        receiver = f"{closure['receiver']}." if closure["receiver"] else ""
+        prefix = re.escape(receiver)
+        name_test = rf"""{prefix}requested\.name\s*==\s*(['"])([\w.+-]+)\1"""
+        position = closure.end()
+        while branch := _GRADLE_DEPENDENCY_IF.match(code, position):
+            position = branch.end()
+            rule = _GRADLE_ALIGNMENT_CONDITION.fullmatch(branch["condition"])
+            version = re.match(
+                rf"\s*{prefix}useVersion\(\s*([A-Za-z_]\w*)\s*\)", branch["body"]
+            )
+            if (
+                not rule
+                or rule["group"] != group
+                or rule["prefix"] != receiver
+                or not version
+            ):
+                continue
+            names = [
+                re.fullmatch(name_test, part.strip())
+                for part in rule["names"]
+                .strip()
+                .removeprefix("(")
+                .removesuffix(")")
+                .split("||")
+            ]
+            key = version[1]
+            if all(names) and re.search(
+                rf"(?m)^[ \t]*{re.escape(key)}[ \t]*=", property_text
+            ):
+                keys.setdefault(key, set()).update(
+                    match[2] for match in names if match is not None
+                )
+    matching = [(key, names) for key, names in keys.items() if artifact in names]
+    if not matching:
+        return None
+    if len(matching) != 1:
+        raise ValueError(_GRADLE_ALIGNMENT_AMBIGUOUS)
+    key, names = matching[0]
+    members = tuple(f"{group}:{name}" for name in sorted(names))
+    if any(
+        re.search(
+            rf"(?m)^[ \t]*{re.escape(_gradle_floor_key(member))}[ \t]*=", property_text
+        )
+        or f"// security-mcp:start {member}\n" in text.replace("\r\n", "\n")
+        for member in members
+    ):
+        raise ValueError(_GRADLE_ALIGNMENT_SHADOWED)
+    return key, members
+
+
 def _gradle_property_reference(root: Path, manifest: str, package: str) -> str | None:
-    """Recognize only explicit Gradle-property interpolation for this coordinate."""
+    """Find an explicit shared rule or interpolated version for this coordinate."""
+    if alignment := gradle_alignment_property(root, manifest, package):
+        return alignment[0]
     text = _read(_destination(root, manifest))
     match = re.search(
         rf'"{re.escape(package)}:\$(?:\{{([A-Za-z_][\w.-]*)\}}|([A-Za-z_]\w*))"', text

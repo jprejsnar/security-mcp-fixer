@@ -2601,6 +2601,13 @@ requests for that exact version, the plan can add a separate exact-version
 selector to the same approval without widening the original range.
 Final batch validation checks each pnpm override again before building,
 so a later update cannot silently reintroduce a previously removed version.
+For Gradle `eachDependency` rules that explicitly list aligned modules and
+select a shared version from `gradle.properties`, the approved update edits
+that property and its existing `.github/versions.md` pins table rather than
+adding a module-specific override. Validation checks the scanned dependency
+and rejects mismatched or unresolved family members in the Gradle report.
+An existing generated pin that overlaps the shared rule requires review
+before retrying from a clean baseline.
 Discovery does not waive
 advisory verification, major-version review, or package qualification.
 Node, .NET, Java, and NGINX
@@ -4043,6 +4050,10 @@ item log identifies the checkout, finding ID, package, and current step. Steps
 include local evidence, public advisories, target planning, compatibility/license
 review, lint/policy checks, official documentation, application, and post-update
 validation. Tool start/finish messages include the outcome and elapsed time.
+Separately approved findings for the same pnpm override share the physical edit
+only when the current lockfile still proves the target replaced the old version.
+The server logs reuse and keeps the linked findings together during rollback
+and revalidation.
 Each tool call and allowlisted command also writes one stderr performance
 record and one estimated host-token record. The performance record has wall-clock duration, process CPU time and percent, working-set memory
 and its change, garbage-collection counts, objects collected, and
@@ -4052,6 +4063,9 @@ interval. Fan-out batches log worker count, item count, duration, the thread
 that joined them, and the CPU, memory and GC interval for the batch. A worker
 failure or cancellation also records the exception message, its cause chain,
 and stack frames that name the file and line without copying source text.
+Resource intervals label their scope as `process`. Overlapping requests and
+workers share these counters: do not sum their CPU or GC deltas or attribute
+working-set changes to a single request. Use the enclosing batch for aggregate cost.
 Each network call, including every GraphQL page inside a fan-out, writes the
 same interval plus the request and response byte counts, and on failure the
 same exception message, cause, and stack. A named GraphQL operation, such as

@@ -151,6 +151,83 @@ def test_existing_gradle_property_and_policy_row_are_preserved(tmp_path, filenam
     }
 
 
+@pytest.mark.parametrize("sibling_version", ["1.0.1", "1.0.0"])
+def test_gradle_shared_alignment_bumps_single_pin_and_checks_siblings(
+    tmp_path, sibling_version
+):
+    """Keep transitive siblings on the same property and reject a split resolution."""
+    # Arrange
+    filename = "build.gradle"
+    original = (
+        "allprojects {\n"
+        "  configurations.configureEach {\n"
+        "    resolutionStrategy.eachDependency { DependencyResolveDetails details ->\n"
+        "      if (details.requested.group == 'unrelated') {\n"
+        "        details.useVersion(other)\n"
+        '        details.because "align to ${other}"\n'
+        "      }\n"
+        "      if (details.requested.group == 'example'\n"
+        "          && (details.requested.name == 'library'\n"
+        "          || details.requested.name == 'sibling')) {\n"
+        "        details.useVersion(familyVersion)\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    manifest = tmp_path / filename
+    manifest.write_text(original, encoding="utf-8")
+    properties = tmp_path / "gradle.properties"
+    properties.write_text("familyVersion=1.0.0\nother=7.0.0\n", encoding="utf-8")
+    policy = tmp_path / ".github" / "versions.md"
+    policy.parent.mkdir()
+    policy.write_text(
+        "| Pin | Value | Source |\n|---|---|---|\n"
+        "| familyVersion | `1.0.0` | `gradle.properties` |\n",
+        encoding="utf-8",
+    )
+    report = (
+        "runtimeClasspath - runtime\n"
+        "\\--- example:library:1.0.1\n"
+        "testRuntimeClasspath - test\n"
+        f"\\--- example:sibling:{sibling_version}\n"
+    )
+    runner = Mock()
+    runner.run.return_value = CommandResult([], 0, report, "", 0, False, "", "")
+    engine = Engine(tmp_path, runner=runner, gitlab=Mock(), which=lambda name: name)
+    finding = {
+        "id": "aligned-transitive",
+        "component": "example:library",
+        "location": {"file": filename},
+        "packageQualification": {},
+    }
+    hit = gradle_report_package(
+        tmp_path,
+        manifest,
+        "example:library",
+        "runtimeClasspath - runtime\n\\--- example:library:1.0.0\n",
+    )
+    plan, reason = plan_remediation(tmp_path, finding, hit, "1.0.1")
+    assert plan is not None, reason
+
+    # Act
+    result = apply_plan(tmp_path, plan, runner, lambda name: name)
+    check = engine._gradle_target_check(finding, plan.as_dict())
+
+    # Assert
+    assert result["status"] == "APPLIED"
+    assert manifest.read_text(encoding="utf-8") == original
+    assert (
+        properties.read_text(encoding="utf-8") == "familyVersion=1.0.1\nother=7.0.0\n"
+    )
+    assert policy.read_text(encoding="utf-8").splitlines()[2:] == [
+        "| familyVersion | `1.0.1` | `gradle.properties` |"
+    ]
+    assert check["status"] == ("PASSED" if sibling_version == "1.0.1" else "FAILED")
+    if sibling_version != "1.0.1":
+        assert "example:sibling" in check["detail"]
+
+
 def test_catalog_reference_updates_its_existing_central_policy(tmp_path):
     """Keep the catalog reference and synchronize its explicit version-policy key."""
     # Arrange

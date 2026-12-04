@@ -196,6 +196,25 @@ _PNPM_BATCH_RESOLUTION_MISSING = (
 )
 _PNPM_BATCH_RESOLUTION_PASSED = "Approved pnpm overrides still resolve in the batch."
 _PNPM_BATCH_RESOLUTION_OPERATION = "checking final pnpm batch resolution"
+_PNPM_PHYSICAL_OVERRIDE_KEYS = (
+    "manager",
+    "strategy",
+    "package",
+    "installed",
+    "target",
+    "files",
+    "pnpm_override_selectors",
+    "gradle_alignment_members",
+)
+_LOG_PNPM_OVERRIDE_REUSED = "Reusing verified pnpm edit for %s from finding %s"
+_GRADLE_ALIGNMENT_MISMATCH = (
+    "Shared Gradle property did not align {package} to {target}; "
+    "resolved {versions}, unresolved: {unresolved}."
+)
+_REUSED_PACKAGE_EDIT_DETAIL = (
+    "Shares the verified dependency edit from {finding_id}; no files rewritten or "
+    "package commands rerun. Final validation is still required."
+)
 _STATUS_PACKAGE_DEFERRAL_UNAVAILABLE = "PACKAGE_DEFERRAL_UNAVAILABLE"
 _PACKAGE_DEFERRAL_UNAVAILABLE_REASON = (
     "Only job 3 with no existing package selection can be deferred."
@@ -1498,6 +1517,7 @@ class Engine:
                             "manager",
                             "major_upgrade",
                             "pnpm_override_selectors",
+                            "gradle_alignment_members",
                         }
                     },
                 }
@@ -1999,7 +2019,7 @@ class Engine:
                         "finding_id": args[0] if args else None,
                         "stage": operation,
                         "status": result["status"],
-                        "reason": result.get("reason"),
+                        "reason": result.get("reason") or result.get("detail"),
                         "started_at": started_at,
                         "duration_ms": round((monotonic() - started) * 1000, 3),
                     }
@@ -2593,6 +2613,9 @@ class Engine:
             doc_pages=tuple(proposed.get("doc_pages") or ()),
             gradle_configurations=tuple(proposed.get("gradle_configurations") or ()),
             gradle_force=bool(proposed.get("gradle_force", False)),
+            gradle_alignment_members=tuple(
+                proposed.get("gradle_alignment_members") or ()
+            ),
             pnpm_override_selectors=proposed.get("pnpm_override_selectors"),
         )
         self._progress(
@@ -2626,7 +2649,9 @@ class Engine:
                 "files": list(reused_change["files"]),
                 "commands": [],
                 "description": plan.description,
-                "detail": f"Shares the unchanged dependency edit from {reused_change['finding_id']}; no files rewritten or package commands rerun. Final validation is still required.",
+                "detail": _REUSED_PACKAGE_EDIT_DETAIL.format(
+                    finding_id=reused_change["finding_id"]
+                ),
             }
             if reused_change
             else apply_plan(self.repo_root, plan, self.runner, self.which)
@@ -2830,9 +2855,12 @@ class Engine:
                 (
                     group
                     for group in groups
-                    if templates[group[0]]["plan"] == templates[finding_id]["plan"]
-                    and templates[group[0]]["policy_sha256"]
-                    == templates[finding_id]["policy_sha256"]
+                    if by_id[finding_id].get("reused_from") in group
+                    or (
+                        templates[group[0]]["plan"] == templates[finding_id]["plan"]
+                        and templates[group[0]]["policy_sha256"]
+                        == templates[finding_id]["policy_sha256"]
+                    )
                 ),
                 None,
             )
@@ -2918,11 +2946,14 @@ class Engine:
             for finding_id in selected:
                 receipt = self._finding(finding_id)["packageQualification"]
                 proposed = receipt["plan"]
-                review = self._documentation().read_before_fix(
-                    self._finding(finding_id), proposed.get("doc_pages") or []
-                )
-                if not review.complete:
-                    raise ValueError(review.reason())
+                reused_from = by_id[finding_id].get("reused_from")
+                reuse = reused_from in active
+                if not reuse:
+                    review = self._documentation().read_before_fix(
+                        self._finding(finding_id), proposed.get("doc_pages") or []
+                    )
+                    if not review.complete:
+                        raise ValueError(review.reason())
                 receipt["tree"] = tree_snapshot(self.repo_root)
                 receipt["version_alignment_before"] = capture_version_alignment(
                     self.repo_root, receipt["tree"]
@@ -2939,7 +2970,11 @@ class Engine:
                         if item.name in proposed
                     }
                 )
-                outcome = apply_plan(self.repo_root, plan, self.runner, self.which)
+                outcome = (
+                    {"status": "APPLIED"}
+                    if reuse
+                    else apply_plan(self.repo_root, plan, self.runner, self.which)
+                )
                 expected = dependency_file_hashes(self.repo_root, originals)
                 receipt["applied_dependency_hashes"] = dependency_file_hashes(
                     self.repo_root, receipt["dependency_before"]
@@ -2955,6 +2990,7 @@ class Engine:
                     qualification_status="PENDING_VALIDATION",
                     validation_pending=True,
                 )
+                active += (finding_id,)
             selected_plans = [
                 self._finding(finding_id)["packageQualification"]["plan"]
                 for finding_id in selected
@@ -3081,8 +3117,13 @@ class Engine:
         """Reject an ineffective Gradle edit before spending time on a production build."""
         finding["packageQualification"].pop("resolved_dependency", None)
         required = set(plan.get("gradle_configurations") or ())
+        members = plan.get("gradle_alignment_members") or ()
+        alignment = dict.fromkeys(members, plan["target"])
         resolved = self._resolve_gradle_package(
-            finding, self._snapshot()[0], configurations=tuple(sorted(required))
+            finding,
+            self._snapshot()[0],
+            configurations=tuple(sorted(required)),
+            **({"alignment": alignment} if alignment else {}),
         )
         observed = (resolved.configuration_versions or {}) if resolved else {}
         versions = {version for values in observed.values() for version in values}
@@ -3128,6 +3169,8 @@ class Engine:
                 f"observed {json.dumps(observed, sort_keys=True)}. "
                 + _RAISE_GRADLE_DID_NOT_RESOLVE_THE_EXACT_FIXED_VERSION
             )
+            if alignment and inspection.get("detail"):
+                row["detail"] += " " + inspection["detail"]
             logger.warning(_LOG_GRADLE_TARGET_REJECTED, row["detail"])
         return row
 
@@ -3911,17 +3954,46 @@ class Engine:
         ]
 
     def _matching_package_change(self, proposed: dict) -> dict | None:
-        """Reuse only an identical reviewed plan whose updater-owned bytes still match."""
-        for change in self._package_changes():
+        """Reuse an owned physical edit without sharing finding-specific approval."""
+        changes = self._package_changes()
+        latest_hashes = {}
+        applied = []
+        for change in changes:
             receipt = (self._finding(change["finding_id"]) or {}).get(
                 "packageQualification"
             ) or {}
-            expected = receipt.get("applied_dependency_hashes")
+            hashes = receipt.get("applied_dependency_hashes") or {}
+            latest_hashes.update(hashes)
+            applied.append((change, receipt.get("plan") or {}, hashes))
+        pnpm_override = (
+            proposed.get("manager") == "pnpm" and proposed.get("strategy") == "override"
+        )
+        for change, plan, expected in applied:
             if (
-                receipt.get("plan") == proposed
+                not pnpm_override
+                and plan == proposed
                 and expected
                 and not changed_dependency_files(self.repo_root, expected)
             ):
+                return change
+            if (
+                pnpm_override
+                and all(
+                    plan.get(key) == proposed.get(key)
+                    for key in _PNPM_PHYSICAL_OVERRIDE_KEYS
+                )
+                and expected
+                and not changed_dependency_files(
+                    self.repo_root, {path: latest_hashes[path] for path in expected}
+                )
+                and self._pnpm_target_check(
+                    self._finding(change["finding_id"]), proposed
+                )["status"]
+                == "PASSED"
+            ):
+                logger.info(
+                    _LOG_PNPM_OVERRIDE_REUSED, proposed["package"], change["finding_id"]
+                )
                 return change
         return None
 
@@ -4263,6 +4335,7 @@ class Engine:
         files: list[Path],
         *,
         configurations: tuple[str, ...] = (),
+        alignment: dict[str, str] | None = None,
     ) -> PackageHit | None:
         """Find the actual classpaths before choosing a configuration-specific edit."""
         location = (finding.get("location") or {}).get("file")
@@ -4318,8 +4391,10 @@ class Engine:
                     if len(configurations) == 1 and ":" not in configurations[0]
                     else (None,)
                 )
+            if alignment:
+                inspections = (None,)
             for scope in inspections:
-                if scope is None and not configurations:
+                if scope is None and not configurations and not alignment:
                     scoped_inspection = deepcopy(row)
                     self._progress(
                         finding["id"],
@@ -4332,6 +4407,22 @@ class Engine:
                     row["initial_inspection"] = scoped_inspection
                 if row["status"] == "FAILED":
                     raise ValueError(row["detail"])
+                for member, target in (alignment or {}).items():
+                    versions = {
+                        version
+                        for selected in parsed.versions.get(member, {}).values()
+                        for version in selected
+                    }
+                    unresolved = member in parsed.unresolved
+                    if unresolved or versions - {target}:
+                        raise ValueError(
+                            _GRADLE_ALIGNMENT_MISMATCH.format(
+                                package=member,
+                                target=target,
+                                versions=sorted(versions),
+                                unresolved=unresolved,
+                            )
+                        )
                 if configurations:
                     parsed = replace(
                         parsed,

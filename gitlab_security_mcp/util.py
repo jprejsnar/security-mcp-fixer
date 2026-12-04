@@ -38,6 +38,7 @@ _RAISE_UNSAFE = "Unsafe {}"
 _HTTP_LOG_LOCK = threading.Lock()
 _LOG_PROCESS_MEMORY_UNAVAILABLE = "Could not read process memory: %s"
 _LOG_HTTP_TIMING_WRITE = "Could not write HTTP timing log %s: %s"
+_RESOURCE_SCOPE = "process"
 _LOG_CONVERTED_FAILURE = (
     "Converted %s into a failed result during %s: %s; cause: %s; traceback follows"
 )
@@ -429,6 +430,7 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
     memory = after["memory_bytes"]
     previous = before["memory_bytes"]
     return {
+        "resource_scope": _RESOURCE_SCOPE,
         "cpu_seconds": round(cpu, 6),
         "cpu_percent": round((cpu / wall_seconds) * 100, 2) if wall_seconds else 0.0,
         "memory_bytes": memory,
