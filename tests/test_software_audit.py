@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -112,6 +113,10 @@ def _record_human_audit(engine, choice="generate_report"):
     return server._software_audit_result(engine, choice)
 
 
+_HEARTBEAT_OBSERVATION_SECONDS = 2.0
+_HEARTBEAT_POLL_SECONDS = 0.01
+
+
 def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_alive(
     tmp_path, monkeypatch
 ):
@@ -163,10 +168,17 @@ def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_aliv
         assert audit["status"] == "GENERATE_AUDIT_REPORT"
         assert audit["coverage"]["files"] == ["app.java"]
         path = engine.repo_root / ".security-mcp" / "progress.json"
-        first = await asyncio.to_thread(path.read_text, encoding="utf-8")
-        await asyncio.sleep(0.04)
-        second = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
-        assert second["updated_at"] != json.loads(first)["updated_at"]
+        first = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+        deadline = time.monotonic() + _HEARTBEAT_OBSERVATION_SECONDS
+        second = first
+        while (
+            second["updated_at"] == first["updated_at"] and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(_HEARTBEAT_POLL_SECONDS)
+            second = json.loads(
+                await asyncio.to_thread(path.read_text, encoding="utf-8")
+            )
+        assert second["updated_at"] != first["updated_at"]
         task = next(item for item in second["tasks"] if item["id"] == "software-audit")
         assert task["status"] == "WAITING_FOR_AI"
         assert (task["completed"], task["total"]) == (0, 1)

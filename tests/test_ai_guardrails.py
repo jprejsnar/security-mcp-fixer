@@ -77,6 +77,10 @@ def test_startup_files_load_once_per_editor():
     assert _NAMED_LITERALS in body
     assert _NUMERIC_POLICY in body
     assert _LITERAL_REVIEW in body
+    assert "A conversation summary is an index, not source" in body
+    assert "keep the Python 3.11 floor" in body
+    assert "separate from the conversation-compaction rules" in body
+    assert "Regenerate `.github/workflows/actions.lock` with `gh actions-lock`" in body
     assert "Do not spend host AI tokens" in body
     assert "Run the suite once, after the change is finished, at the end." in body
     assert "ruff format gitlab_security_mcp server.py tests" in body

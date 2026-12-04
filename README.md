@@ -4625,6 +4625,13 @@ Run development commands from this MCP project's root. Use the equivalent
 .\.venv\Scripts\python.exe -W error::DeprecationWarning -W error::ResourceWarning -m pytest -q -W error::pytest.PytestUnraisableExceptionWarning -W error::pytest.PytestUnhandledThreadExceptionWarning
 ```
 
+GitHub Actions runs that check on Python 3.11 and 3.14 from
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml). The workflow grants
+`GITHUB_TOKEN` read access to contents and runs on `push` and `pull_request`.
+Action commits are pinned in [`.github/workflows/actions.lock`](.github/workflows/actions.lock).
+After an action reference changes, regenerate that lockfile with `gh actions-lock`.
+Do not hand-edit it. Dependabot opens updates for those actions.
+
 The native wrapping tests are opt-in and require an interactive Windows desktop.
 They open clearly marked synthetic windows, verify both columns wrap and reflow
 after resizing, check scrolling and pane removal, then automatically cancel or
