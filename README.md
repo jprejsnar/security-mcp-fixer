@@ -932,7 +932,9 @@ flowchart TD
   branch -->|"Blocking failure"| blocked
   list -->|"Blocking failure"| blocked
   blocked --> reportOut
-  index --> serverVerify
+  index --> releases
+  reviews -->|"Review cannot finish; no selection exists"| defer["Explicitly defer package updates; record blockers"]
+  defer --> sourceReview
   isolate -->|"Recovery succeeds"| sourceReview
   isolate -->|"Manual cleanup required"| blocked
   build -->|"Pass"| sourceReview
@@ -1381,7 +1383,7 @@ runs one allowlisted command at a time.
 ```mermaid
 flowchart TB
   launcher["Root server.py: source launcher"] --> tools["Package server.py: eighteen MCP tools and error boundary"]
-  tools --> desktop["desktop_approval.py: Windows fix-selection and false-positive windows"]
+  tools --> desktop["desktop_approval.py: owned Windows package, source, false-positive, and audit approval windows"]
   tools --> progress["Request-scoped progress middleware"]
   progress --> hostDisplay["Severity positions, Windows console, notifications and bounded transcript"]
   progress --> progressCleanup["Bounded drain; cancel and await sender; reject late callbacks"]
@@ -1397,8 +1399,7 @@ flowchart TB
     versions["versions.py: affected ranges and version comparison"]
     configFindings["config_findings.py: cited nginx, GitLab CI and Dockerfile apk lines"]
     alpinePackages["alpine_packages.py: image Alpine release, releases.json and APKINDEX current versions"]
-    sourceFindings["source_findings.py: source workflows; the server hashes each reviewed file"]
-    sourceEvidence["ai_source_review.py: cited line and a short window, not the whole file"]
+    sourceFindings["source_findings.py: source review, file hashes, and bounded citations"]
   end
 
   engine --> gitlabClient
@@ -1413,16 +1414,15 @@ flowchart TB
   configFindings --> alpinePackages
   alpinePackages --> fanout
   engine --> sourceFindings
-  tools --> sourceEvidence
-  sourceEvidence --> hostReview["Calling host AI traces source; no MCP sampling"]
+  tools --> sourceFindings
+  sourceFindings --> hostReview["Calling host AI traces source; no MCP sampling"]
   hostReview -->|"Submit source_review for each finding"| tools
   engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup; ZIP spool from this run's start"]
   engine --> qualification["qualification.py: review, approvals, snapshots, check evidence; pnpm-workspace.yaml fingerprinted by parsed settings"]
   tools --> serverVerify["Server-side verification: non-source findings, at most 8 workers, no host call each"]
   serverVerify --> engine
-  tools --> workflowGate["workflow.py: seven-job order, next_tool handoffs, checkpoint after each job"]
-  workflowGate --> recovery["run_recovery.py: Git-directory owner lock, checkpoint, continue or abort"]
-  recovery --> spool["util.py: process log spool; owner-lock claim marks this run's start"]
+  tools --> workflowGate["workflow.py: seven-job order, progress, Git-directory owner lock, and checkpoint recovery"]
+  workflowGate --> spool["util.py: process log spool; owner-lock claim marks this run's start"]
   artifactsReview --> spool
   engine --> remediation["remediate.py: scored plans and supported edits"]
   remediation --> configFindings
@@ -1443,9 +1443,10 @@ flowchart TB
 
   engine --> state["state.py: active RunState and inspection snapshot"]
   engine --> report["report.py: security table, validation and batch isolation evidence"]
-  tools --> completion["complete_security_run: candidate list and report"]
+  tools --> completion["complete_security_run: advance ordered jobs and produce the final report"]
   tools --> submit["submit_false_positive_approvals: human checkbox form"]
-  completion --> dismissal["Engine checks identity, source freshness and selected dismissal intent"]
+  completion -->|"Job 4, when review is ready"| submit
+  submit -->|"Human-checked items only"| dismissal["Engine checks identity, source freshness and selected dismissal intent"]
   dismissal --> readback["Independent GitLab read: DISMISSED and FALSE_POSITIVE"]
   readback -->|"Verified receipt or explicit unconfirmed outcome"| report
   state --> atomic["util.py: repository boundaries and atomic file publication"]
@@ -1768,8 +1769,10 @@ provide `audit_prompt` and `output_path`. Passing `choice` or `selected_ids` doe
 not consent and does not select findings. A host that cannot display a form
 authorizes no audit and no audit fix.
 `get_run_status` retains the workflow checklist and audit result
-after a native approval callback. A server restart is not a request to resume
-saved run state.
+after a native approval callback. Package/source selection, false-positive
+approval, and optional audit approval share background-task registration and
+cleanup, but keep separate request IDs and permission checks. A server restart
+is not a request to resume saved run state.
 
 Gradle's resolved Maven versions retain stable suffixes such as `.Final`,
 `.RELEASE`, and `.GA` in reports and edits; comparisons recognize those suffixes
@@ -3805,20 +3808,23 @@ environment and list anything still behind:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install --upgrade -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install --upgrade --upgrade-strategy eager -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pip list --outdated
 .\.venv\Scripts\python.exe -m pip check
 ```
 
 ```bash
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install --upgrade -r requirements.txt -r requirements-dev.txt
+.venv/bin/python -m pip install --upgrade --upgrade-strategy eager -r requirements-dev.txt
 .venv/bin/python -m pip list --outdated
 .venv/bin/python -m pip check
 ```
 
-An empty outdated list means every installed package is the newest release
-pip can select. `pip check` must report no broken requirements. Run the unit
+`--upgrade-strategy eager` updates transitive dependencies within their
+constraints. `pip list --outdated` compares versions with the configured index
+but does not prove that a newer release fits the entire dependency graph.
+Keep package bounds and the Python 3.11 minimum unless deliberately changing
+support. `pip check` must report no broken requirements. Run the unit
 suite before trusting a development environment, then start the MCP connection
 again. Restarting loads the upgraded libraries; an open server keeps the old
 process.
@@ -4600,11 +4606,12 @@ returning a source-edit plan. Python 3.11+ supplies `tomllib` directly.
 Retain tests for active safety contracts; remove obsolete scaffolding and tests
 for deleted behavior, not callbacks or platform paths merely absent from one run.
 
-Editor instructions have one source. Edit `ai/guardrails.md`, `ai/skill.md`,
-and `ai/agent.md`. Shared sentences live in `ai/common.md`; the startup file
+Editor instructions have canonical sources in `ai/guardrails.md`, `ai/skill.md`,
+`ai/agent.md`, and `ai/common.md`. Shared sentences live in `ai/common.md`; the startup file
 includes that block once. Then run `scripts/sync_ai_guardrails.py` with this
 checkout's `.venv` interpreter. The script writes the Cursor rule, the Copilot
-instructions, both agent copies, and both skill copies. Do not hand-edit those
+instructions, both agent copies, and both skill copies. Verify with the
+script's `--check` option and `tests/test_ai_guardrails.py`. Do not hand-edit those
 generated files, and do not add a root `AGENTS.md`. `ai/quality-sources.md` is
 the bibliography and is not loaded at startup.
 

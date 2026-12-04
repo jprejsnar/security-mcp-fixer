@@ -119,6 +119,7 @@ def test_unreviewed_packages_can_be_deferred_to_false_positive_approval(
     repo_root = str(tmp_path)
 
     async def exercise():
+        """Compare normal completion with an explicit package deferral."""
         before = await server.complete_security_run(ctx, repo_root)
         after = await server.complete_security_run(
             ctx, repo_root, defer_package_updates=True

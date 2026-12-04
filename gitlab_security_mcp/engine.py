@@ -96,7 +96,6 @@ from gitlab_security_mcp.qualification import (
 )
 from gitlab_security_mcp.remediate import Plan, apply_plan, plan_remediation
 from gitlab_security_mcp.report import write_report
-from gitlab_security_mcp.run_recovery import release_run
 from gitlab_security_mcp.security_artifacts import review_security_artifacts
 from gitlab_security_mcp.source_findings import (
     assess_source,
@@ -127,7 +126,7 @@ from gitlab_security_mcp.versions import (
     parse_fixed_versions,
     parse_version,
 )
-from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
+from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE, release_run
 
 CONTAINER_PACKAGE_IDENTITY = "container_package"
 _CONTAINER_SCANNING_CATEGORY = "container_scanning"
@@ -162,6 +161,9 @@ _RELEASE_RUNTIME_REVIEW_GUIDANCE = (
     "do not select a release whose compatibility cannot be established."
 )
 _VALIDATION_NOT_RUN_APPLICATION_FAILED = "NOT_RUN_FIX_APPLICATION_FAILED"
+_ROLLBACK_RESTORED = "ROLLED_BACK"
+_CHECK_PASSED = "PASSED"
+_PACKAGE_APPLICATION_FAILED = "The planned fix could not be applied."
 _PACKAGE_STEP_SUCCESS_STATUSES = frozenset(
     {"QUALIFIED", "APPLIED", "VALIDATION_COMPLETE"}
 )
@@ -536,6 +538,13 @@ class _ValidationRunner:
         return self.results[key]
 
 
+def _required_validation_failures(rows: list[dict]) -> list[dict]:
+    """Keep only failures that can block the update."""
+    return [
+        row for row in rows if row.get("required") and row["status"] != _CHECK_PASSED
+    ]
+
+
 def _validation_diagnostics(result: dict) -> dict:
     """Keep actual build outcomes and compact failure evidence across rollback."""
     builds = [
@@ -554,8 +563,7 @@ def _validation_diagnostics(result: dict) -> dict:
     )
     failures = [
         {key: row[key] for key in _CHECK_DIAGNOSTIC_FIELDS if key in row}
-        for row in result.get("results", [])
-        if row.get("required") and row["status"] != "PASSED"
+        for row in _required_validation_failures(result.get("results", []))
     ]
     return {
         "build_status": build_status,
@@ -2710,22 +2718,17 @@ class Engine:
                 finding["packageQualification"]["status"] = "PENDING_VALIDATION"
         elif outcome["status"] in {"FIX_FAILED", "FIX_FAILED_LOCKFILE"}:
             attempt = receipt if package_update else finding["localFixAttempt"]
-            rollback = rollback_dependency_files(self.repo_root, attempt)
-            change["rollback"] = rollback
-            safe = (
-                rollback["status"] == "ROLLED_BACK"
-                and tree_snapshot(self.repo_root) == attempt["tree"]
+            rollback = change["rollback"] = rollback_dependency_files(
+                self.repo_root, attempt
             )
+            safe = self._restored_tree_matches(rollback, attempt["tree"])
             outcome["continue_with_next_finding"] = safe
             self.state.manual_cleanup_required = not safe
             self._product_baseline = None
             if package_update:
                 receipt["status"] = change["qualification_status"] = "REJECTED"
-            change["detail"] = (
-                (outcome.get("detail") or "The planned fix could not be applied.")
-                + " "
-                + rollback["detail"]
-            )
+            detail = outcome.get("detail") or _PACKAGE_APPLICATION_FAILED
+            change["detail"] = detail + " " + rollback["detail"]
             if not self.state.validation_results and not any(
                 item.get("validation_pending") for item in self.state.changes
             ):
@@ -2734,8 +2737,7 @@ class Engine:
                 {
                     "id": finding_id,
                     "component": finding.get("component"),
-                    "reason": outcome.get("detail")
-                    or "The planned fix could not be applied.",
+                    "reason": detail,
                 }
             )
         self._remember()
@@ -2839,6 +2841,13 @@ class Engine:
             self._remember()
             return outcome
 
+    def _restored_tree_matches(self, rollback: dict, expected: dict) -> bool:
+        """Require complete restoration, not merely a successful dependency write."""
+        return (
+            rollback["status"] == _ROLLBACK_RESTORED
+            and tree_snapshot(self.repo_root) == expected
+        )
+
     def _isolate_package_batch(self, changes: list[dict], initial: dict) -> dict:
         """Split failed groups, retain passing combinations, and guard every restore."""
         templates = {
@@ -2898,8 +2907,9 @@ class Engine:
                     "validation": _validation_diagnostics(result),
                     "failures": [
                         deepcopy(row)
-                        for row in result.get("results", [])
-                        if row.get("required") and row["status"] != "PASSED"
+                        for row in _required_validation_failures(
+                            result.get("results", [])
+                        )
                     ],
                 }
             )
@@ -2921,12 +2931,9 @@ class Engine:
             )
             for change in changes:
                 change["rollback"] = deepcopy(rollback)
-                if rollback["status"] == "ROLLED_BACK":
-                    change.update(status="ROLLED_BACK", validation_pending=False)
-            if (
-                rollback["status"] != "ROLLED_BACK"
-                or tree_snapshot(self.repo_root) != baseline_tree
-            ):
+                if rollback["status"] == _ROLLBACK_RESTORED:
+                    change.update(status=_ROLLBACK_RESTORED, validation_pending=False)
+            if not self._restored_tree_matches(rollback, baseline_tree):
                 raise ValueError(
                     "Batch isolation stopped: later edits were preserved; manual cleanup is required. "
                     + rollback["detail"]
@@ -3275,24 +3282,28 @@ class Engine:
         allowed_files = [
             path for change in self.state.changes for path in change.get("files") or []
         ]
-        version_updates = [
-            (
-                (self._finding(change["finding_id"]) or {}).get("packageQualification")
-                or {}
-            ).get("plan")
+        package_receipts = [
+            (self._finding(change["finding_id"]) or {}).get("packageQualification")
             or {}
             for change in package_changes
         ]
+        version_updates = [receipt.get("plan") or {} for receipt in package_receipts]
         expected_dependencies = {
             path: digest
-            for change in package_changes
-            for path, digest in (
-                (self._finding(change["finding_id"]) or {}).get("packageQualification")
-                or {}
-            )
-            .get("applied_dependency_hashes", {})
-            .items()
+            for receipt in package_receipts
+            for path, digest in receipt.get("applied_dependency_hashes", {}).items()
         }
+
+        def verify_batch_tree(receipt: dict) -> dict:
+            """Use the same approved write set before and after custom checks."""
+            return validate_edits(
+                self.repo_root,
+                receipt,
+                allowed_files,
+                expected_dependencies=expected_dependencies,
+                version_updates=version_updates,
+            )
+
         for receipt in () if resolution_failed else baseline_policies or []:
             checks = run_checks(
                 self.repo_root,
@@ -3329,13 +3340,7 @@ class Engine:
                     raise ValueError(
                         _RAISE_QUALIFICATION_POLICY_CHANGED_AFTER_APPLICATION_RE_REVIEW_REQUIRED
                     )
-                validate_edits(
-                    self.repo_root,
-                    receipt,
-                    allowed_files,
-                    expected_dependencies=expected_dependencies,
-                    version_updates=version_updates,
-                )
+                verify_batch_tree(receipt)
                 if resolution_failed:
                     continue
                 if product_validation_status != "VALIDATION_COMPLETE":
@@ -3391,13 +3396,7 @@ class Engine:
                     raise ValueError(
                         _RAISE_POST_UPDATE_CONFIGURED_PRODUCT_CHECKS_DID_NOT_PASS
                     )
-                validated_tree = validate_edits(
-                    self.repo_root,
-                    receipt,
-                    allowed_files,
-                    expected_dependencies=expected_dependencies,
-                    version_updates=version_updates,
-                )
+                validated_tree = verify_batch_tree(receipt)
                 if outcome["status"] == "VALIDATION_COMPLETE":
                     receipt["validated_tree"] = validated_tree
             except (
@@ -3434,11 +3433,7 @@ class Engine:
                     "Accepted: source/check scripts unchanged; production builds, exact dependency resolution and test-free policy checks passed. Unit/integration tests were not run."
                 )
             else:
-                failures = [
-                    row
-                    for row in outcome["results"]
-                    if row.get("required") and row["status"] != "PASSED"
-                ]
+                failures = _required_validation_failures(outcome["results"])
                 change["detail"] = "Package update rejected: " + "; ".join(
                     f"{row.get('kind') or row.get('command') or 'validation'}: {row.get('detail', row['status'])}"
                     for row in failures
@@ -3449,13 +3444,10 @@ class Engine:
                 change["validation_pending"] = False
                 continue
             attempt = self._finding(change["finding_id"])["localFixAttempt"]
-            rollback = rollback_dependency_files(self.repo_root, attempt)
-            change["rollback"] = rollback
-            failures = [
-                row
-                for row in outcome["results"]
-                if row.get("required") and row["status"] != "PASSED"
-            ]
+            rollback = change["rollback"] = rollback_dependency_files(
+                self.repo_root, attempt
+            )
+            failures = _required_validation_failures(outcome["results"])
             change["detail"] = (
                 "Security fix rejected: "
                 + "; ".join(
@@ -3464,12 +3456,9 @@ class Engine:
                 + " "
                 + rollback["detail"]
             )
-            safe = (
-                rollback["status"] == "ROLLED_BACK"
-                and tree_snapshot(self.repo_root) == attempt["tree"]
-            )
-            if rollback["status"] == "ROLLED_BACK":
-                change["status"] = "ROLLED_BACK"
+            safe = self._restored_tree_matches(rollback, attempt["tree"])
+            if rollback["status"] == _ROLLBACK_RESTORED:
+                change["status"] = _ROLLBACK_RESTORED
                 change["validation_pending"] = False
             outcome["continue_with_next_finding"] = safe
             outcome.setdefault("rollbacks", []).append(

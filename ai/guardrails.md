@@ -15,6 +15,7 @@ This is the startup guardrail.
 ## This repository
 
 - Stay on the Python 3.11 syntax floor. Follow `pyproject.toml` and the Arrange-Act-Assert test comments. Before adopting a Python API this repository does not already use, read its current page, including versionchanged notes. Do not adopt an API that needs a newer interpreter than 3.11.
+- For a dependency refresh, compare the configured index's stable releases with the declared bounds and the Python 3.11 floor. Keep matching direct requirements in `pyproject.toml`, `requirements.txt`, and `requirements-dev.txt` aligned. Verify the resolved environment with `pip check`; an outdated listing by itself does not prove a release is compatible. Do not raise a Python floor or widen a dependency bound just to make an outdated listing empty.
 - This server is the Python package `gitlab_security_mcp` on stdio. Do not rewrite it as a Node or LiteMCP server.
 - stdout is the MCP protocol. Logs go to stderr. The editor must launch this server with an absolute command.
 - Do not commit, push, or dismiss a GitLab finding unless the user asks. Human checkboxes start unchecked.
@@ -26,6 +27,7 @@ This is the startup guardrail.
 - An MCP tool needs a stable name, a description of what it returns, validated inputs, and a structured error. Do not catch an error and return success. Use `MCPServer`. Do not import the removed `FastMCP`, add a second transport, or publish a secret in a plugin manifest.
 - Read GitLab findings and dismiss false positives with the current GraphQL vulnerability API. Do not call the deprecated vulnerability REST API or a removed dismissal mutation.
 - After a code change, fix, or enhancement, update `README.md` in the same change so its current-operation text, diagrams, and artifact tables match the code. Leave dated historical release notes as history.
+- Follow the current tool response and its `next_tool` instead of replaying a completed job. Pass the same checkout to the next tool. Report the exact blocker if a prerequisite cannot be met; continue independent work without bypassing a human approval or claiming that an unrun check passed.
 - Do not spend host AI tokens on work this server or a command can do. The server hashes reviewed files, returns cited source so the host does not open that file again, reuses a stored package qualification instead of a pasted review, runs the production build for a reported source fix, and appends the audit coverage appendix. Do not ask the host to recompute those hashes, re-read those pages, paste command logs, or restate the inventory.
 - Run the suite once, after the change is finished, at the end. Do not run it after each edit. Use the checkout's `.venv` interpreter (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` elsewhere), not a global `python`: `-m ruff format gitlab_security_mcp server.py tests`, then `-m ruff check gitlab_security_mcp server.py tests`, then `-m pytest -q`. `tests/test_python_standards.py` fails unformatted code and text I/O without `encoding`, and it checks `server.py` with those same paths. After an `editor-progress` change, also run `node --test test/` in `editor-progress`.
 

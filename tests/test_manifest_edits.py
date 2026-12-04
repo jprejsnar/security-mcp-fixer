@@ -813,8 +813,6 @@ def test_pnpm_lock_override_checks_workspace_and_boot_documents(
 ):
     """Use the workspace for override proof without ignoring a vulnerable boot copy."""
     # Arrange
-    from contextlib import nullcontext
-
     from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
 
     lockfile = "pnpm-lock.yaml"
@@ -829,11 +827,15 @@ def test_pnpm_lock_override_checks_workspace_and_boot_documents(
         encoding="utf-8",
     )
 
-    # Act / Assert
-    with pytest.raises(ValueError, match=rejection) if rejection else nullcontext():
-        verify_pnpm_lock_overrides(
-            tmp_path, lockfile, "example", {"example@7": None}, "7.1.2", "7.0.0"
-        )
+    # Act
+    args = (tmp_path, lockfile, "example", {"example@7": None}, "7.1.2", "7.0.0")
+    if not rejection:
+        assert verify_pnpm_lock_overrides(*args) is None
+        return
+
+    # Assert
+    with pytest.raises(ValueError, match=rejection):
+        verify_pnpm_lock_overrides(*args)
 
 
 def test_pnpm_lock_override_must_resolve_the_approved_target(tmp_path):

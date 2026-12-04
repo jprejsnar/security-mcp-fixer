@@ -129,6 +129,7 @@ def test_large_npm_history_uses_compact_catalog_without_dropping_stable_versions
     package = "example"
 
     def respond(request):
+        """Return full metadata only when the compact media type is not requested."""
         versions = {"1.0.1": {}, "3.0.0": {}, "4.0.0": {"deprecated": "Unsupported"}}
         payload = {"name": package, "versions": versions}
         if request.headers.get("Accept") != _NPM_COMPACT_MEDIA_TYPE:

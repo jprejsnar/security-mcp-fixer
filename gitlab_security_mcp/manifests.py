@@ -1426,6 +1426,7 @@ def verify_pnpm_lock_overrides(
         raise ValueError(_RAISE_PNPM_LOCKFILE_OVERRIDE_MISMATCH)
 
     def resolved_versions(document: dict) -> list[str]:
+        """Find resolved versions of the target package in one lock document."""
         packages = document.get("packages")
         package_keys = (
             "\n".join(f"  {key}:" for key in packages if isinstance(key, str))

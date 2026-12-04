@@ -1,6 +1,6 @@
 ---
 name: ai-guardrails
-description: Edit or sync this repository's AI guardrails. Use when changing ai/guardrails.md, ai/common.md, the Cursor rule, Copilot instructions, or scripts/sync_ai_guardrails.py.
+description: Edit, verify, or sync this repository's AI guardrails, including their canonical sources, generated editor files, and sync script.
 ---
 
 # AI guardrails

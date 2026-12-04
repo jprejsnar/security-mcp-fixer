@@ -15,7 +15,6 @@ import httpx
 import pytest
 
 from gitlab_security_mcp import package_releases, security_artifacts, util
-from gitlab_security_mcp.ai_source_review import SourceEvidence, cited_lines
 from gitlab_security_mcp.commands import CommandResult, progress_sink
 from gitlab_security_mcp.git_ops import (
     GitOps,
@@ -65,9 +64,11 @@ from gitlab_security_mcp.software_audit import (
 from gitlab_security_mcp.source_findings import (
     _MAX_APPROVAL_REASON,
     MAX_SOURCE_BYTES,
+    SourceEvidence,
     _page_line,
     _read_source,
     assess_source,
+    cited_lines,
 )
 from gitlab_security_mcp.state import RunState
 

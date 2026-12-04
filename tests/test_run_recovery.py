@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from gitlab_security_mcp import run_recovery, server, workflow
+from gitlab_security_mcp import server, workflow
 from gitlab_security_mcp.engine import Engine
 from tests.conftest import commit_all, git
 
@@ -29,7 +29,7 @@ def interrupted(repo):
     commit_all(repo)
     git(repo, "checkout", "-b", BRANCH)
     first = Engine(repo, gitlab=Mock(), advisory=Mock())
-    assert run_recovery.claim_run(repo, first.git) is None
+    assert workflow.claim_run(repo, first.git) is None
     workflow.start(first)
     first.state.branch_name = BRANCH
     first.state.status = "FINDINGS_LISTED"
@@ -42,17 +42,17 @@ def interrupted(repo):
     # A crashed process holds no lock; closing the engine releases it the same way.
     first.close()
     yield repo
-    run_recovery.release_run(repo)
+    workflow.release_run(repo)
 
 
 def test_resume_restarts_only_the_interrupted_job(interrupted):
     """Continue keeps finished jobs and their edits and undoes the half-done job."""
     # Arrange
     engine = Engine(interrupted, gitlab=Mock(), advisory=Mock())
-    found = run_recovery.interrupted_run(interrupted)
+    found = workflow.interrupted_run(interrupted)
 
     # Act
-    result = run_recovery.resume_run(engine)
+    result = workflow.resume_run(engine)
 
     # Assert
     assert found["status"] == "PRIOR_RUN_INTERRUPTED"
@@ -65,7 +65,7 @@ def test_resume_restarts_only_the_interrupted_job(interrupted):
     jobs = engine.state.workflow["jobs"]
     assert [job["status"] for job in jobs[:3]] == ["FINISHED", "FINISHED", "RUNNING"]
     assert engine.state.branch_name == BRANCH
-    assert run_recovery.interrupted_run(interrupted) is None
+    assert workflow.interrupted_run(interrupted) is None
     engine.close()
 
 
@@ -76,7 +76,7 @@ def test_checkpoint_preserves_a_file_another_program_holds_open(repo, monkeypatc
     commit_all(repo)
     git(repo, "checkout", "-b", BRANCH)
     first = Engine(repo, gitlab=Mock(), advisory=Mock())
-    assert run_recovery.claim_run(repo, first.git) is None
+    assert workflow.claim_run(repo, first.git) is None
     workflow.start(first)
     first.state.branch_name = BRANCH
     first.state.status = "FINDINGS_LISTED"
@@ -97,7 +97,7 @@ def test_checkpoint_preserves_a_file_another_program_holds_open(repo, monkeypatc
     workflow.advance(first)
     first.close()
     engine = Engine(repo, gitlab=Mock(), advisory=Mock())
-    result = run_recovery.resume_run(engine)
+    result = workflow.resume_run(engine)
 
     # Assert
     try:
@@ -115,7 +115,7 @@ def test_abort_stashes_edits_and_leaves_a_clean_main(interrupted):
     engine = Engine(interrupted, gitlab=Mock(), advisory=Mock())
 
     # Act
-    result = run_recovery.abort_run(engine)
+    result = workflow.abort_run(engine)
 
     # Assert
     assert result["status"] == "PRIOR_RUN_ABORTED"
@@ -126,7 +126,7 @@ def test_abort_stashes_edits_and_leaves_a_clean_main(interrupted):
     assert result["stash"] in git(interrupted, "stash", "list").stdout
     assert BRANCH not in git(interrupted, "branch", "--list").stdout
     assert engine.state.status == "NOT_STARTED"
-    assert run_recovery.interrupted_run(interrupted) is None
+    assert workflow.interrupted_run(interrupted) is None
     engine.close()
 
 
@@ -135,17 +135,15 @@ def test_a_run_owned_by_another_live_server_is_not_offered(interrupted, legacy, 
     """Another editor window's active run must not be resumed or aborted from here."""
     # Arrange
     if legacy:
-        lock_path = (
-            interrupted / run_recovery.RESUME_DIRECTORY / LEGACY_OWNER_LOCK_FILENAME
-        )
+        lock_path = interrupted / workflow.RESUME_DIRECTORY / LEGACY_OWNER_LOCK_FILENAME
     else:
         lock_path = interrupted / ".git" / OWNER_LOCK_FILENAME
     handle = os.open(lock_path, os.O_RDWR | os.O_CREAT)
-    run_recovery._lock(handle)
+    workflow._lock(handle)
 
     # Act
     try:
-        found = run_recovery.interrupted_run(interrupted)
+        found = workflow.interrupted_run(interrupted)
     finally:
         os.close(handle)
 
@@ -168,7 +166,7 @@ def test_prechecks_do_not_replace_state_if_lock_fails(repo, monkeypatch, caplog)
         """Model an OS lock failure unrelated to contention."""
         raise OSError(errno.EIO, "simulated lock I/O error")
 
-    monkeypatch.setattr(run_recovery, "_lock", failed_lock)
+    monkeypatch.setattr(workflow, "_lock", failed_lock)
 
     # Act
     result = server.run_prechecks(str(repo))
@@ -194,7 +192,7 @@ def test_linked_worktree_lock_is_outside_git_clean_scope(repo, tmp_path):
 
     # Act
     try:
-        assert run_recovery.claim_run(worktree, engine.git) is None
+        assert workflow.claim_run(worktree, engine.git) is None
         lock_path = engine.git.git_directory() / OWNER_LOCK_FILENAME
         untracked = git(worktree, "ls-files", "--others", "--exclude-standard").stdout
 
@@ -232,7 +230,7 @@ def test_resume_refuses_and_logs_when_the_checkout_moved(interrupted, caplog):
 
     # Act
     with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
-        result = run_recovery.resume_run(engine)
+        result = workflow.resume_run(engine)
 
     # Assert
     assert result["status"] == "RESUME_BLOCKED"
@@ -244,7 +242,7 @@ def test_resume_refuses_and_logs_when_the_checkout_moved(interrupted, caplog):
         and "interrupted-run resume" in record.getMessage()
     )
     assert warning.exc_info is not None
-    assert not run_recovery.owns_run(interrupted)
+    assert not workflow.owns_run(interrupted)
     engine.close()
 
 
@@ -254,15 +252,15 @@ def test_a_finished_run_leaves_nothing_to_resume(repo):
     (repo / "app.txt").write_text(BASE, encoding="utf-8")
     commit_all(repo)
     engine = Engine(repo, gitlab=Mock(), advisory=Mock())
-    assert run_recovery.claim_run(repo, engine.git) is None
+    assert workflow.claim_run(repo, engine.git) is None
     workflow.start(engine)
 
     # Act
     for _ in range(workflow.JOB_COUNT):
         workflow.advance(engine)
-    owned = run_recovery.owns_run(repo)
+    owned = workflow.owns_run(repo)
     engine.close()
 
     # Assert
     assert owned is False
-    assert run_recovery.interrupted_run(repo) is None
+    assert workflow.interrupted_run(repo) is None

@@ -1646,7 +1646,7 @@ def test_missing_or_oversized_source_is_not_sent_for_ai_review(
 ):
     """Keep unavailable evidence unresolved rather than sending a clipped source."""
     # Arrange
-    from gitlab_security_mcp.ai_source_review import MAX_REVIEW_BYTES
+    from gitlab_security_mcp.source_findings import MAX_REVIEW_BYTES
 
     engine, source, _review = _source_engine(tmp_path)
     if failure == "missing":

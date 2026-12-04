@@ -47,8 +47,7 @@ from mcp.types import (
 from mcp.types import Tool as MCPTool
 from pydantic import BaseModel, Field, WithJsonSchema, create_model
 
-from gitlab_security_mcp import __version__, desktop_approval, run_recovery, workflow
-from gitlab_security_mcp.ai_source_review import SourceEvidence, cited_lines
+from gitlab_security_mcp import __version__, desktop_approval, workflow
 from gitlab_security_mcp.commands import (
     contain_for_lifetime,
     lifetime_creationflags,
@@ -94,7 +93,11 @@ from gitlab_security_mcp.software_audit import (
     record_audit_coverage,
     render_audit_prompt,
 )
-from gitlab_security_mcp.source_findings import SourceReview
+from gitlab_security_mcp.source_findings import (
+    SourceEvidence,
+    SourceReview,
+    cited_lines,
+)
 from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
@@ -500,7 +503,6 @@ _LOG_PROGRESS_DELIVERY_TIMEOUT = (
 _LOG_ENGINE_CLOSE_FAILED = "Could not close the engine for %s"
 _LOG_TOOL_FAILED = "%s failed"
 _LOG_SOURCE_REVIEW_BLOCKED = "AI source review blocked for %s: %s"
-_LOG_DESKTOP_TASK_FAILED = "Desktop task failed repo=%s request=%s"
 _LOG_FIX_SELECTION_FINISHED = (
     "Desktop fix selection finished: %s; %s approved for local edits."
 )
@@ -1423,8 +1425,8 @@ async def _progress_middleware(
         )
         status = payload.get("status", "") if isinstance(payload, dict) else ""
         ownership_blocked = status in (
-            run_recovery.RUN_ACTIVE_ELSEWHERE,
-            run_recovery.RUN_OWNER_LOCK_ERROR,
+            workflow.RUN_ACTIVE_ELSEWHERE,
+            workflow.RUN_OWNER_LOCK_ERROR,
         )
         tool_outcome = (
             "FAILED"
@@ -1693,15 +1695,15 @@ def _resolve_recovery(
     selected = _engine_for(repo_root)
     with _resume_notices_lock:
         _resume_notices.pop(selected.repo_root, None)
-    notice = run_recovery.interrupted_run(selected.repo_root)
+    notice = workflow.interrupted_run(selected.repo_root)
     if notice is None:
         result = {**_NO_INTERRUPTED_RUN, "repo_root": str(selected.repo_root)}
-    elif notice["status"] != run_recovery.PRIOR_RUN_INTERRUPTED:
+    elif notice["status"] != workflow.PRIOR_RUN_INTERRUPTED:
         result = notice
     elif action == "continue":
-        result = run_recovery.resume_run(selected)
+        result = workflow.resume_run(selected)
     else:
-        result = run_recovery.abort_run(selected)
+        result = workflow.abort_run(selected)
     logger.info(
         _LOG_RECOVERY_DECISION, selected.repo_root, source, action, result["status"]
     )
@@ -1733,13 +1735,10 @@ def _recovery_notice(name: object, arguments: object) -> dict[str, Any] | None:
             return None
         with _resume_notices_lock:
             notice = _resume_notices.pop(root, None)
-        if (
-            notice is not None
-            and notice["status"] == run_recovery.PRIOR_RUN_INTERRUPTED
-        ):
+        if notice is not None and notice["status"] == workflow.PRIOR_RUN_INTERRUPTED:
             logger.info(_LOG_RECOVERY_NOTICE_DELIVERED, root, name)
             return notice
-        notice = run_recovery.interrupted_run(root)
+        notice = workflow.interrupted_run(root)
     except (OSError, ValueError, RuntimeError) as exc:
         log_unexpected(exc, _RECOVERY_CHECK.format(name))
         return None
@@ -1758,8 +1757,8 @@ def _offer_recovery_window() -> None:
     try:
         if root is None or not desktop_approval.available():
             return
-        info = run_recovery.interrupted_run(root)
-        if info is None or info["status"] != run_recovery.PRIOR_RUN_INTERRUPTED:
+        info = workflow.interrupted_run(root)
+        if info is None or info["status"] != workflow.PRIOR_RUN_INTERRUPTED:
             return
         choices = [
             choice
@@ -1847,6 +1846,19 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_TOOL_JOBS = {
+    "pull_main_twice": (JOB_PRECHECKS,),
+    "create_security_branch": (JOB_PRECHECKS,),
+    _TOOL_LIST_SECURITY_FINDINGS: (JOB_DOWNLOAD,),
+    _TOOL_VERIFY_SECURITY_FINDING: (JOB_PACKAGES, JOB_FALSE_POSITIVES),
+    _TOOL_SELECT_PACKAGE_VERSION: (JOB_PACKAGES,),
+    "qualify_package_update": (JOB_PACKAGES,),
+    "apply_minimal_fix": (JOB_PACKAGES, JOB_SOURCE),
+    "generate_aaa_test": (JOB_SOURCE,),
+    "run_validation_matrix": (JOB_PACKAGES, JOB_SOURCE),
+}
+
+
 def _run(
     tool_name: str, *args, repo_root: str | None = None, **kwargs
 ) -> dict[str, Any]:
@@ -1856,23 +1868,9 @@ def _run(
         selected = _engine_for(repo_root)
         if tool_name == "get_run_status":
             return _live_run_status(selected, **kwargs)
-        stages = {
-            "pull_main_twice": (JOB_PRECHECKS,),
-            "create_security_branch": (JOB_PRECHECKS,),
-            _TOOL_LIST_SECURITY_FINDINGS: (JOB_DOWNLOAD,),
-            _TOOL_VERIFY_SECURITY_FINDING: (JOB_PACKAGES, JOB_FALSE_POSITIVES),
-            "select_package_version": (JOB_PACKAGES,),
-            "qualify_package_update": (JOB_PACKAGES,),
-            "apply_minimal_fix": (JOB_PACKAGES, JOB_SOURCE),
-            "generate_aaa_test": (JOB_SOURCE,),
-            "run_validation_matrix": (JOB_PACKAGES, JOB_SOURCE),
-        }
-        blocked = (
-            workflow.require(selected, *stages[tool_name])
-            if tool_name in stages
-            else None
-        )
-        if blocked:
+        if (jobs := _TOOL_JOBS.get(tool_name)) and (
+            blocked := workflow.require(selected, *jobs)
+        ):
             return blocked
         if tool_name == _TOOL_SELECT_PACKAGE_VERSION:
             finding_id = args[0]
@@ -1909,7 +1907,7 @@ def _run(
         }:
             return selected.run_approved_fix(tool_name, *args, **kwargs)
         if tool_name == _TOOL_RUN_PRECHECKS:
-            owner_blocker = run_recovery.claim_run(selected.repo_root, selected.git)
+            owner_blocker = workflow.claim_run(selected.repo_root, selected.git)
             if owner_blocker:
                 _log_run_receipt(owner_blocker["status"], selected.state.workflow)
                 return {**owner_blocker, "no_changes_attempted": True}
@@ -2076,11 +2074,11 @@ async def verify_security_finding(
         repo_root=repo_root,
         source_review=source_review.model_dump() if source_review is not None else None,
     )
-    if source_review is not None:
-        if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
+    if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
+        if source_review is not None:
             _compact_reviewed_workflow(result)
         return result
-    if result.get("decision") != _DECISION_SOURCE_REVIEW_REQUIRED:
+    if source_review is not None:
         return result
     if not (result.get("source_workflow") or {}).get("source"):
         result["ai_source_review"] = {"status": "FAILED", "reason": result["reason"]}
@@ -2359,28 +2357,6 @@ _NATIVE_SELECTION_HANDOFF_MESSAGE = (
 )
 
 
-def _desktop_task_done(
-    task: asyncio.Task,
-    *,
-    tasks: dict[str, asyncio.Task],
-    request_id: str,
-    repo_root: Path,
-) -> None:
-    """Release ownership and retrieve failures that escaped background cleanup."""
-    if tasks.get(request_id) is task:
-        tasks.pop(request_id)
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error is not None:
-        logger.error(
-            _LOG_DESKTOP_TASK_FAILED,
-            repo_root,
-            request_id,
-            exc_info=(type(error), error, error.__traceback__),
-        )
-
-
 async def _resume_desktop_workflow(
     ctx: Context, selected: Engine, owner_state: RunState
 ) -> None:
@@ -2613,19 +2589,13 @@ async def _open_fix_selection(
         )
         if result["status"] != "AWAITING_HUMAN":
             return result
-        task = asyncio.create_task(
+        desktop_approval.start_owned_task(
+            _desktop_fix_selection_tasks,
+            selected.repo_root,
+            request_id,
             _finish_desktop_fix_selection(
                 ctx, selected, request_id, candidates, schema, dialog, started, prepared
-            )
-        )
-        _desktop_fix_selection_tasks[request_id] = task
-        task.add_done_callback(
-            partial(
-                _desktop_task_done,
-                tasks=_desktop_fix_selection_tasks,
-                request_id=request_id,
-                repo_root=selected.repo_root,
-            )
+            ),
         )
         await started.wait()
         return {
@@ -3195,19 +3165,13 @@ async def submit_false_positive_approvals(
         if result["status"] != "AWAITING_HUMAN":
             await dialog.close()
             return result
-        task = asyncio.create_task(
+        desktop_approval.start_owned_task(
+            _desktop_approval_tasks,
+            selected.repo_root,
+            receipt["request_id"],
             _finish_desktop_approval(
                 ctx, selected, receipt["request_id"], candidates, schema, dialog
-            )
-        )
-        _desktop_approval_tasks[receipt["request_id"]] = task
-        task.add_done_callback(
-            partial(
-                _desktop_task_done,
-                tasks=_desktop_approval_tasks,
-                request_id=receipt["request_id"],
-                repo_root=selected.repo_root,
-            )
+            ),
         )
         return result
     report_note = (
@@ -4183,19 +4147,13 @@ async def _open_audit_approval(
             )
         if not _audit_request_is_current(selected, state, request_id):
             raise ValueError(_RAISE_THE_AUDIT_APPROVAL_BELONGS_TO_A_REPLACED_RUN)
-        task = asyncio.create_task(
+        desktop_approval.start_owned_task(
+            _desktop_audit_tasks,
+            selected.repo_root,
+            request_id,
             _finish_audit_approval(
                 ctx, selected, request_id, stage, dialog, prepared or {}, schema
-            )
-        )
-        _desktop_audit_tasks[request_id] = task
-        task.add_done_callback(
-            partial(
-                _desktop_task_done,
-                tasks=_desktop_audit_tasks,
-                request_id=request_id,
-                repo_root=selected.repo_root,
-            )
+            ),
         )
         return pending
     except BaseException:

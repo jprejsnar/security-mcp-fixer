@@ -7,9 +7,10 @@ import json
 import logging
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from gitlab_security_mcp.commands import (
     contain_for_lifetime,
@@ -57,6 +58,30 @@ _RAISE_APPROVAL_WINDOW_PID_RETURNED_AN_INVALID_CHOICE = (
 )
 
 logger = logging.getLogger("gitlab_security_mcp")
+_LOG_DESKTOP_TASK_FAILED = "Desktop task failed repo=%s request=%s"
+
+
+def start_owned_task(
+    tasks: dict[str, asyncio.Task],
+    repo_root: Path,
+    request_id: str,
+    worker: Coroutine[Any, Any, None],
+) -> None:
+    """Keep the request's task owned until completion and log escaping failures."""
+    task = tasks[request_id] = asyncio.create_task(worker)
+
+    def release(completed: asyncio.Task) -> None:
+        """Remove only the completed task and retrieve its exception."""
+        if tasks.get(request_id) is completed:
+            tasks.pop(request_id)
+        if not completed.cancelled() and (error := completed.exception()) is not None:
+            logger.error(
+                _LOG_DESKTOP_TASK_FAILED, repo_root, request_id, exc_info=error
+            )
+
+    task.add_done_callback(release)
+
+
 _LOG_STARTING_APPROVAL_WINDOW = "Starting approval window pid=%s title=%r choices=%s"
 _LOG_SOFTWARE_AUDIT_CHOICE_WINDOW_CLOSED_WITH = (
     "Software-audit choice window closed with choice=%s"

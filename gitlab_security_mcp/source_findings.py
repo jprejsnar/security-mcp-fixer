@@ -10,6 +10,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from gitlab_security_mcp.config_findings import config_kind
 from gitlab_security_mcp.gitlab_client import MAX_DISMISSAL_REASON_LENGTH
+from gitlab_security_mcp.manifests import SKIP_DIRS
 from gitlab_security_mcp.official_docs import REQUIRED_DOCS, cited_security_pages
 from gitlab_security_mcp.util import log_unexpected, read_bounded, resolve_inside
 
@@ -50,6 +51,16 @@ _RAISE_FALSE_POSITIVE_MUST_BE_A_COMPLETE_SENTENCE_DESCRIBING = (
     "False-positive {} must be a complete sentence describing the cited code"
 )
 _RAISE_SOURCE_REVIEW_MUST_BE_AN_OBJECT = "source_review must be an object"
+_RAISE_CITED_TEXT_IS_NOT_IN_THE_FILE_THE = (
+    "Cited text is not in the file the server hashed"
+)
+_RAISE_NOT_A_FILE_INSIDE_THE_CHECKOUT = "Not a file inside the checkout: {}"
+_RAISE_NOT_A_PERMITTED_SOURCE_CONFIGURATION_FILE = (
+    "Not a permitted source/configuration file: {}"
+)
+_RAISE_AI_SOURCE_REVIEW_EXCEEDED_ITS_COMPLETE_FILE_EVIDENCE = (
+    "AI source review exceeded its complete-file evidence budget"
+)
 
 _MIN_AUDIT_SENTENCE = 24
 _MAX_APPROVAL_REASON = 400
@@ -60,6 +71,101 @@ _CONTEXT_LINES_BEFORE = 8
 _CONTEXT_LINES_AFTER = 7
 
 MAX_SOURCE_BYTES = 1_000_000
+MAX_REVIEW_BYTES = 256_000
+SOURCE_SUFFIXES = {
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".cs",
+    ".fs",
+    ".vb",
+    ".java",
+    ".kt",
+    ".py",
+    ".pyw",
+    ".pyi",
+    ".csproj",
+    ".fsproj",
+    ".vbproj",
+    ".props",
+    ".targets",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".properties",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".config",
+    ".gradle",
+    ".kts",
+    ".sql",
+    ".html",
+    ".cshtml",
+    ".razor",
+    ".vue",
+    ".svelte",
+}
+SOURCE_NAMES = {"dockerfile", "jenkinsfile", "requirements.txt", "pipfile"}
+
+
+class SourceEvidence:
+    """Keep host AI file access inside source/configuration files in one checkout."""
+
+    def __init__(self, root: Path):
+        """Bound the combined complete-file evidence and retain read receipts."""
+        self.root = root.resolve()
+        self.reads: dict[str, dict] = {}
+        self.bytes_read = 0
+
+    def read(self, relative: str) -> dict:
+        """Return a hashed complete file within the host's evidence budget."""
+        path = resolve_inside(self.root, relative)
+        if path is None or not path.is_file():
+            raise ValueError(_RAISE_NOT_A_FILE_INSIDE_THE_CHECKOUT.format(relative))
+        local = path.relative_to(self.root)
+        if any(part.lower() in SKIP_DIRS for part in local.parts[:-1]) or (
+            path.suffix.lower() not in SOURCE_SUFFIXES
+            and path.name.lower() not in SOURCE_NAMES
+            and config_kind(str(path)) is None
+        ):
+            raise ValueError(
+                _RAISE_NOT_A_PERMITTED_SOURCE_CONFIGURATION_FILE.format(relative)
+            )
+        key = str(local)
+        if key not in self.reads:
+            row = read_source_evidence(self.root, key)
+            size = len(row["content"].encode("utf-8"))
+            if self.bytes_read + size > MAX_REVIEW_BYTES:
+                raise ValueError(
+                    _RAISE_AI_SOURCE_REVIEW_EXCEEDED_ITS_COMPLETE_FILE_EVIDENCE
+                )
+            self.bytes_read += size
+            self.reads[key] = row
+        return self.reads[key]
+
+
+def cited_lines(row: dict, source: str) -> dict:
+    """Return a bounded citation with the complete source file's hash."""
+    cited = row.get("cited_text", "")
+    if cited and cited not in source:
+        raise ValueError(_RAISE_CITED_TEXT_IS_NOT_IN_THE_FILE_THE)
+    context = row.get("context")
+    return {
+        "path": row["path"],
+        "sha256": row["sha256"],
+        "line": row.get("line"),
+        "cited_text": cited,
+        "context": list(context) if isinstance(context, list) else [],
+    }
+
+
 # Names and review limits from the TypeScript utility-types reference
 # (typescript-util-types, Web Dev Simplified). These are compile-time types,
 # not runtime checks.
