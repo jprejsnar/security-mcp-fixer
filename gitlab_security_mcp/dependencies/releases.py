@@ -10,8 +10,8 @@ from xml.etree.ElementTree import ParseError
 
 import httpx
 
+from gitlab_security_mcp.dependencies.versions import parse_version
 from gitlab_security_mcp.util import parse_xml, timed_http_stream
-from gitlab_security_mcp.versions import parse_version
 
 _RAISE_RELEASE_CATALOG_CONTAINS_VERSIONS_THAT_CANNOT_BE_COMPARED = "Release catalog contains versions that cannot be compared safely; manual version investigation required: {}"
 _RAISE_PACKAGE_RELEASE_CATALOG_HAS_NO_VALID_VERSION_LIST = (

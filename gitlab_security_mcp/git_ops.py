@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 from gitlab_security_mcp.commands import (
     ABORT_STASH_PATHSPEC,
+    BLOB_OBJECT_ID,
     GIT_DIRECTORY_FLAG,
     GIT_REV_PARSE,
     CommandResult,
@@ -27,6 +28,9 @@ _RAISE_CANNOT_INFER_A_GITLAB_PROJECT_FROM_ORIGIN_ON = "Cannot infer a GitLab pro
 _RAISE_THIS_DIRECTORY_IS_NOT_A_GIT_WORKING_TREE = (
     "This directory is not a git working tree"
 )
+_RAISE_GIT_BLOB_ID_UNREADABLE = "Git did not return a blob id"
+_HASH_OBJECT_STDIN = ["hash-object", "-w", "--stdin"]
+_CAT_FILE_BLOB = ["cat-file", "blob"]
 _RAISE_GIT_ORIGIN_COULD_NOT_BE_READ_COMPLETELY_CONFIGURE = "Git origin could not be read completely. Configure a GitLab origin or supply project_id explicitly to list_security_findings."
 _RAISE_GIT_ORIGIN_MUST_HAVE_EXACTLY_ONE_FETCH_URL = (
     "Git origin must have exactly one fetch URL for automatic project discovery"
@@ -286,6 +290,31 @@ class GitOps:
     def restore_from_head(self, path: str) -> None:
         """Put one tracked file back to its committed content, in index and worktree."""
         self._git(["restore", "--source=HEAD", "--staged", "--worktree", "--", path])
+
+    def store_blob(self, data: bytes) -> str:
+        """Write file bytes to the object database and return the blob id.
+
+        The index and worktree stay unchanged. Resume reads the blob later.
+        """
+        raw = self.runner.run_bytes(
+            ["git", *_HASH_OBJECT_STDIN],
+            stdin=data,
+            timeout=_DEFAULT_GIT_TIMEOUT_SECONDS,
+        )
+        blob_id = raw.decode("ascii").strip()
+        if BLOB_OBJECT_ID.fullmatch(blob_id) is None:
+            raise RuntimeError(_RAISE_GIT_BLOB_ID_UNREADABLE)
+        return blob_id
+
+    def read_blob(self, blob_id: str) -> bytes:
+        """Return the bytes stored for one checkpoint blob id."""
+        if BLOB_OBJECT_ID.fullmatch(blob_id) is None:
+            raise ValueError(_RAISE_GIT_BLOB_ID_UNREADABLE)
+        return self.runner.run_bytes(
+            ["git", *_CAT_FILE_BLOB, blob_id],
+            stdin=None,
+            timeout=_DEFAULT_GIT_TIMEOUT_SECONDS,
+        )
 
     def checkout_main(self) -> None:
         """Switch a clean checkout back to main."""

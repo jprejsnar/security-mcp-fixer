@@ -10,7 +10,7 @@ import pytest
 from gitlab_security_mcp.commands import assert_allowed
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.git_ops import gitlab_project_from_remote
-from gitlab_security_mcp.gitlab_client import FetchResult, GitLabClient
+from gitlab_security_mcp.gitlab.client import FetchResult, GitLabClient
 from tests.conftest import commit_all, git
 
 

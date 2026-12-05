@@ -13,8 +13,8 @@ from mcp.shared.memory import create_client_server_memory_streams
 
 from gitlab_security_mcp import server
 from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.official_docs import REQUIRED_DOCS
-from gitlab_security_mcp.source_findings import (
+from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS
+from gitlab_security_mcp.review.source_findings import (
     TYPESCRIPT_UTILITY_REVIEW,
     source_languages,
 )

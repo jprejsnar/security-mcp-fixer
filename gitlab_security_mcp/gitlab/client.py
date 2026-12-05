@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
+from gitlab_security_mcp.dependencies.versions import parse_fixed_versions
 from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.util import (
     log_unexpected,
@@ -26,7 +27,6 @@ from gitlab_security_mcp.util import (
     timed_http_stream,
     utc_now_iso,
 )
-from gitlab_security_mcp.versions import parse_fixed_versions
 
 _RAISE_GITLAB_TRACKED_REF_LOOKUP_EXCEEDED_THE_PAGE_LIMIT = (
     "GitLab tracked-ref lookup exceeded the page limit"

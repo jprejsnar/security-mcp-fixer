@@ -21,6 +21,14 @@ import httpx
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from gitlab_security_mcp.commands import progress_sink
+from gitlab_security_mcp.dependencies.versions import (
+    collect_fixed_versions,
+    describe_ranges,
+    first_unaffected,
+    lowest_fixed,
+    osv_version_affected,
+    parse_version,
+)
 from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.util import (
     ADVISORY_READ_FAILURES,
@@ -33,14 +41,6 @@ from gitlab_security_mcp.util import (
     redact,
     share_in_flight,
     timed_http_stream,
-)
-from gitlab_security_mcp.versions import (
-    collect_fixed_versions,
-    describe_ranges,
-    first_unaffected,
-    lowest_fixed,
-    osv_version_affected,
-    parse_version,
 )
 
 _RAISE_ADVISORY_RESPONSE_MUST_BE_A_JSON_OBJECT_OR = (

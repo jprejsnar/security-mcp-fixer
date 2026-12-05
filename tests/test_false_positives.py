@@ -21,7 +21,7 @@ from mcp.types import ClientCapabilities
 
 from gitlab_security_mcp import __version__, server
 from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.gitlab_client import (
+from gitlab_security_mcp.gitlab.client import (
     _GITLAB_READ_ATTEMPTS,
     DISMISS_FALSE_POSITIVE,
     DISMISSAL_CONFIRMATION_QUERY,
@@ -29,14 +29,18 @@ from gitlab_security_mcp.gitlab_client import (
     GitLabClient,
     normalize_finding,
 )
-from gitlab_security_mcp.official_docs import (
+from gitlab_security_mcp.report import render
+from gitlab_security_mcp.review.official_docs import (
     DocReview,
     DocSource,
     cited_security_pages,
     cited_security_pages_ok,
 )
-from gitlab_security_mcp.report import render
-from gitlab_security_mcp.source_findings import assessment_false_positive_comment
+from gitlab_security_mcp.review.source_findings import (
+    _CONTEXT_LINES_AFTER,
+    _CONTEXT_LINES_BEFORE,
+    assessment_false_positive_comment,
+)
 from tests.conftest import documentation_client
 
 GID = "gid://gitlab/Vulnerability/123"
@@ -413,7 +417,7 @@ def test_desktop_close_reaps_the_process_and_closes_its_pipes():
     # Arrange
     import sys
 
-    from gitlab_security_mcp.desktop_approval import DesktopApproval
+    from gitlab_security_mcp.approval.windows import DesktopApproval
 
     async def exercise():
         """Stop a live child before it can exit on its own."""
@@ -451,7 +455,7 @@ def test_desktop_close_after_the_response_closes_pipes_again():
     # Arrange
     import sys
 
-    from gitlab_security_mcp.desktop_approval import DesktopApproval
+    from gitlab_security_mcp.approval.windows import DesktopApproval
 
     async def exercise():
         """Read a cancel response, then close the finished dialog."""
@@ -713,7 +717,7 @@ def test_desktop_approval_failures_are_reported_without_dismissal(
 def test_desktop_termination_failure_still_closes_pipes():
     """Release every pipe even when terminating the owned window fails."""
     # Arrange
-    from gitlab_security_mcp.desktop_approval import DesktopApproval
+    from gitlab_security_mcp.approval.windows import DesktopApproval
 
     process = Mock(returncode=None, wait=AsyncMock())
     process.terminate.side_effect = PermissionError("Synthetic termination denial")
@@ -735,7 +739,7 @@ def test_desktop_termination_failure_still_closes_pipes():
 def test_desktop_dialog_diagnostics_reach_server_logs(stdout, caplog):
     """Log successful-window stderr and give unreadable output process context."""
     # Arrange
-    from gitlab_security_mcp.desktop_approval import DesktopApproval
+    from gitlab_security_mcp.approval.windows import DesktopApproval
 
     process = Mock(pid=4321, returncode=0)
     process.communicate = AsyncMock(
@@ -766,7 +770,7 @@ def test_desktop_dialog_diagnostics_reach_server_logs(stdout, caplog):
 def test_owned_native_choice_accepts_only_displayed_buttons(choice):
     """Validate detached Yes/No answers without inferring an unknown choice as approval."""
     # Arrange
-    from gitlab_security_mcp.desktop_approval import DesktopApproval
+    from gitlab_security_mcp.approval.windows import DesktopApproval
 
     process = Mock(pid=4321, returncode=0)
     process.communicate = AsyncMock(
@@ -1572,8 +1576,11 @@ def test_host_receives_full_source_and_must_record_review(tmp_path, monkeypatch)
     assert "content" not in cited
     assert cited["cited_text"] in source.read_text(encoding="utf-8")
     assert cited["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert "already in cited_source" in pending["reason"]
-    assert "Do not open that file again" in pending["reason"]
+    assert "not the whole file" in pending["reason"]
+    assert f"{_CONTEXT_LINES_BEFORE} lines before" in pending["reason"]
+    assert f"{_CONTEXT_LINES_AFTER} lines after" in pending["reason"]
+    assert "Open the cited file when the caller" in pending["reason"]
+    assert "not the whole file" in pending["source_workflow"]["steps"][0]
     assert recorded["decision"] == "FALSE_POSITIVE"
     engine.gitlab.dismiss_false_positive.assert_not_called()
 
@@ -1646,7 +1653,7 @@ def test_missing_or_oversized_source_is_not_sent_for_ai_review(
 ):
     """Keep unavailable evidence unresolved rather than sending a clipped source."""
     # Arrange
-    from gitlab_security_mcp.source_findings import MAX_REVIEW_BYTES
+    from gitlab_security_mcp.review.source_findings import MAX_REVIEW_BYTES
 
     engine, source, _review = _source_engine(tmp_path)
     if failure == "missing":
@@ -2153,7 +2160,7 @@ def test_dismissal_requires_independent_persisted_state_and_reason(
     # Arrange
     queries = []
     path = tmp_path / "http-timings.jsonl"
-    monkeypatch.setattr("gitlab_security_mcp.gitlab_client.sleep", lambda _delay: None)
+    monkeypatch.setattr("gitlab_security_mcp.gitlab.client.sleep", lambda _delay: None)
 
     def handler(request):
         """Acknowledge the write, then provide independently controlled evidence."""

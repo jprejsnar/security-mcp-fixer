@@ -2,7 +2,7 @@
 
 import pytest
 
-from gitlab_security_mcp.versions import (
+from gitlab_security_mcp.dependencies.versions import (
     bump_npm_spec,
     describe_ranges,
     first_unaffected,

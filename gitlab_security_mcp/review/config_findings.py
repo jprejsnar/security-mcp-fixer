@@ -14,8 +14,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from gitlab_security_mcp.alpine_packages import AlpineLookupError, ApkPins
-from gitlab_security_mcp.remediate import Plan
+from gitlab_security_mcp.dependencies.alpine import AlpineLookupError, ApkPins
+from gitlab_security_mcp.dependencies.remediate import Plan
 from gitlab_security_mcp.util import atomic_write_text, log_unexpected, resolve_inside
 
 _RAISE_THE_CONFIGURATION_PLAN_DOES_NOT_NAME_EXACT_LINES = (

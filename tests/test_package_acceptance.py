@@ -13,18 +13,22 @@ from mcp import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
 from gitlab_security_mcp import server
-from gitlab_security_mcp.advisory import AdvisoryLookup
 from gitlab_security_mcp.commands import CommandResult, CommandRunner, assert_allowed
-from gitlab_security_mcp.engine import Engine, _ValidationRunner
-from gitlab_security_mcp.manifests import (
+from gitlab_security_mcp.dependencies.manifests import (
     PackageHit,
     add_java_override,
     gradle_report_package,
     parse_gradle_report,
 )
-from gitlab_security_mcp.qualification import run_checks
-from gitlab_security_mcp.remediate import apply_plan, plan_remediation
-from gitlab_security_mcp.validate import _prepare_node, _product_result, run_validation
+from gitlab_security_mcp.dependencies.remediate import apply_plan, plan_remediation
+from gitlab_security_mcp.dependencies.validate import (
+    _prepare_node,
+    _product_result,
+    run_validation,
+)
+from gitlab_security_mcp.engine import Engine, _ValidationRunner
+from gitlab_security_mcp.review.advisory import AdvisoryLookup
+from gitlab_security_mcp.review.qualification import run_checks
 from tests.conftest import (
     documentation_client,
     manager_doc_sources,
@@ -279,7 +283,7 @@ def test_catalog_reference_updates_its_existing_central_policy(tmp_path):
 def test_manager_documentation_outage_blocks_edits(manager, ecosystem, filename):
     """Require each relevant publisher page, not merely language home pages."""
     # Arrange
-    from gitlab_security_mcp.official_docs import manager_documentation
+    from gitlab_security_mcp.review.official_docs import manager_documentation
 
     plan = {"manager": manager, "ecosystem": ecosystem, "files": [filename]}
     required = manager_documentation(plan)
@@ -905,7 +909,7 @@ def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path)
 def test_build_only_trial_cannot_hide_known_breakage_or_missing_evidence(invalid):
     """Uncertainty permits a disclosed trial, never a known break or missing review."""
     # Arrange
-    from gitlab_security_mcp.qualification import review_package
+    from gitlab_security_mcp.review.qualification import review_package
 
     review = _review("example:library", "Maven")
     review.update(
@@ -935,7 +939,7 @@ def test_build_only_trial_cannot_hide_known_breakage_or_missing_evidence(invalid
 def test_build_only_trial_requires_known_nonmajor_versions(tmp_path, installed, target):
     """Do not bypass major-upgrade review or guess an unknown upgrade size."""
     # Arrange
-    from gitlab_security_mcp.qualification import review_major_upgrade
+    from gitlab_security_mcp.review.qualification import review_major_upgrade
 
     review = {"validation_mode": "build_only"}
     plan = {"installed": installed, "target": target}

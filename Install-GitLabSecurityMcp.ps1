@@ -141,7 +141,7 @@ if (-not $PSCmdlet.ShouldProcess($installRoot, "Install or repair GitLab securit
 }
 
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    & py -3 -m venv $installRoot
+    & py -3.15 -m venv $installRoot
     if ($LASTEXITCODE -ne 0) {
         throw "Virtual environment creation failed (exit code $LASTEXITCODE)."
     }
@@ -158,7 +158,7 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Installed dependencies failed pip check. Review the errors above; installation is not verified.'
 }
 if ($EnableAuditContinuation) {
-    & $python -m gitlab_security_mcp.audit_host --install
+    & $python -m gitlab_security_mcp.audit.host --install
     if ($LASTEXITCODE -ne 0) {
         throw 'Editor audit continuation hook installation failed. Review the error above.'
     }
@@ -184,12 +184,15 @@ if ($leftovers.Count -gt 0) {
 }
 Write-Host 'Installation and dependency checks completed. Reopen VS Code/Cursor and start the MCP server.'
 $extensionVersion = (& $python -c "import gitlab_security_mcp; print(gitlab_security_mcp.__version__)" | Select-Object -Last 1).Trim()
-Write-Host "The MCP server installs the bundled progress extension $extensionVersion into the VS Code or Cursor window that starts it. Reload the MCP server (or the window) after this install."
+& $python -c "from gitlab_security_mcp.progress.extension import install_progress_extension; install_progress_extension()"
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning 'The progress extension installer did not finish. Use the VSIX path below.'
+}
 $progressVsix = Join-Path $installRoot "gitlab-security-progress-$extensionVersion.vsix"
-& $python -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress_extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
+& $python -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress.extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $progressVsix -PathType Leaf)) {
-    Write-Host "Manual fallback if automatic installation is blocked: Extensions: Install from VSIX with $progressVsix"
+    Write-Host "The installer installs progress extension $extensionVersion into the editor that launched it. Otherwise use Extensions: Install from VSIX with $progressVsix. The MCP server only writes progress.json."
 }
 else {
-    Write-Warning 'Writing the manual-fallback progress extension VSIX failed. Review the error above; automatic installation is unaffected.'
+    Write-Warning 'Writing the progress extension VSIX failed. Review the error above.'
 }

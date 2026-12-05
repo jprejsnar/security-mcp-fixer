@@ -3,12 +3,12 @@
 import httpx
 import pytest
 
-from gitlab_security_mcp.advisory import PACKAGE_MISMATCH, AdvisoryClient
-from gitlab_security_mcp.versions import (
+from gitlab_security_mcp.dependencies.versions import (
     first_unaffected,
     is_major_upgrade,
     osv_version_affected,
 )
+from gitlab_security_mcp.review.advisory import PACKAGE_MISMATCH, AdvisoryClient
 
 FINDING = {"identifiers": ["CVE-2021-23337"], "title": "lodash"}
 CNA_UNRESOLVED_SUMMARY = "structured versions do not establish"
@@ -255,7 +255,7 @@ def test_distribution_package_skips_github_and_nvd_and_is_never_cleared():
 def test_nvd_unaffected_reason_explains_installed_version_and_bounds(version, affected):
     """Explain the archived libexpat decision without mistaking a fix for its cause."""
     # Arrange
-    from gitlab_security_mcp.advisory import _from_nvd
+    from gitlab_security_mcp.review.advisory import _from_nvd
 
     record = {
         "cve": {
@@ -541,7 +541,7 @@ def test_solution_version_is_verified_outside_all_affected_ranges(
 def test_advisory_cache_is_bounded_and_cleared_on_close(monkeypatch, status):
     """Evict old successful and missing records and release them on shutdown."""
     # Arrange
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     monkeypatch.setattr(advisory, "MAX_CACHE_ENTRIES", 2)
 
@@ -569,7 +569,7 @@ def test_advisory_close_failure_still_releases_cached_payloads(monkeypatch):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     http = Mock()
     http.close.side_effect = OSError("Transport close failed")
@@ -873,7 +873,7 @@ def test_major_upgrade_detection():
 
 def _forget_process_schedule(monkeypatch):
     """Act as another server process: only the shared schedule file remains."""
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     monkeypatch.setattr(advisory, "_nvd_next_at", 0.0)
     monkeypatch.setattr(advisory, "_nvd_retry_until", 0.0)
@@ -906,7 +906,7 @@ def test_nvd_retry_after_cooldown_is_shared_by_separate_server_processes(
 ):
     """One window's Retry-After holds back every other window's next NVD request."""
     # Arrange
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     starts = []
 
@@ -935,7 +935,7 @@ def test_nvd_paces_this_process_when_the_shared_schedule_is_unavailable(
     import logging
     from contextlib import contextmanager
 
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     @contextmanager
     def unavailable(_path):

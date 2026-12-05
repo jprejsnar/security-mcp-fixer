@@ -12,7 +12,6 @@ from socket import SOCK_STREAM, gaierror
 
 import pytest
 
-from gitlab_security_mcp.advisory import AdvisoryLookup
 from gitlab_security_mcp.commands import (
     CommandResult,
     CommandRunner,
@@ -21,6 +20,7 @@ from gitlab_security_mcp.commands import (
 )
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.git_ops import branch_name_for
+from gitlab_security_mcp.review.advisory import AdvisoryLookup
 
 _PROGRESS_MANUAL_REVIEW = "MANUAL_REVIEW"
 _NO_LOCAL_IMAGE_BUILD_DETAIL = "without building locally"
@@ -636,7 +636,7 @@ def test_validation_execution_failure_returns_failed_result(tmp_path, failure):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / "package.json").write_text(
         '{"scripts":{"test":"test"}}', encoding="utf-8"
@@ -1127,7 +1127,7 @@ class FakeGitLab:
 
     def fetch(self, project_id):
         """Return normalized retrieval metadata for the requested project."""
-        from gitlab_security_mcp.gitlab_client import FetchResult
+        from gitlab_security_mcp.gitlab.client import FetchResult
 
         return FetchResult(
             ok=True,
@@ -1212,7 +1212,7 @@ def test_plural_gitlab_fix_reaches_transitive_pnpm_plan(tmp_path, target_affecte
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.gitlab_client import normalize_finding
+    from gitlab_security_mcp.gitlab.client import normalize_finding
 
     frontend = tmp_path / "frontend"
     frontend.mkdir()
@@ -2445,7 +2445,7 @@ def test_supported_runtime_validation_matrix(tmp_path, stack, runtime, expected)
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import assert_allowed
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     manifests = {
         "node": ("package.json", '{"scripts":{"test":"node --test"}}'),
@@ -2500,7 +2500,7 @@ def test_dotnet_10_project_formats_are_detected_and_validated(tmp_path, filename
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     contents = (
         "<Solution />"
@@ -3027,7 +3027,7 @@ def test_modern_yarn_validation_uses_supported_commands(tmp_path, package_checks
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import assert_allowed
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / "package.json").write_text(
         '{"packageManager":"yarn@4.9.2","scripts":{"build":"tsc","test":"node --test"}}',
@@ -3076,7 +3076,7 @@ def test_modern_yarn_lockfile_refresh(tmp_path, strategy, expected):
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import assert_allowed
-    from gitlab_security_mcp.remediate import Plan, apply_plan
+    from gitlab_security_mcp.dependencies.remediate import Plan, apply_plan
 
     (tmp_path / "package.json").write_text(
         '{"packageManager":"yarn@4.9.2"}', encoding="utf-8"
@@ -3157,7 +3157,7 @@ def test_split_frontend_backend_validation_uses_component_directories(tmp_path):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     frontend = tmp_path / "frontend"
     backend = tmp_path / "backend"
@@ -3745,7 +3745,7 @@ def test_container_cna_gap_is_an_approved_host_fix_not_a_guessed_edit(
     # Arrange
     import httpx
 
-    from gitlab_security_mcp.advisory import AdvisoryClient
+    from gitlab_security_mcp.review.advisory import AdvisoryClient
 
     cve = "CVE-2026-12345"
     finding = _finding("os-package", package, cve, version="3.5.9-r2")
@@ -3846,7 +3846,7 @@ def test_container_cna_gap_does_not_override_unaffected_evidence(repo):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.advisory import CNA_RECORD_MISSING
+    from gitlab_security_mcp.review.advisory import CNA_RECORD_MISSING
 
     finding = _finding("os-package", "libssl3", "CVE-2026-12345", "3.5.9-r2")
     finding.update(
@@ -4096,7 +4096,7 @@ def test_major_version_fix_needs_caller_qualification(repo):
 def test_generated_test_never_overwrites_an_existing_file(repo):
     """Generated test never overwrites an existing file."""
     # Arrange
-    from gitlab_security_mcp.aaa import generate_aaa_test
+    from gitlab_security_mcp.dependencies.aaa import generate_aaa_test
 
     (repo / "package.json").write_text(
         json.dumps({"scripts": {"test": "node --test"}}), encoding="utf-8"

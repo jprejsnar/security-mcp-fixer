@@ -5,9 +5,7 @@ import json
 import httpx
 import pytest
 
-from gitlab_security_mcp.advisory import AdvisoryClient
-from gitlab_security_mcp.gitlab_client import GitLabClient, normalize_finding
-from gitlab_security_mcp.manifests import (
+from gitlab_security_mcp.dependencies.manifests import (
     iter_files,
     locate_package,
     update_csproj_version,
@@ -15,7 +13,9 @@ from gitlab_security_mcp.manifests import (
     update_npm_spec,
     update_pom_version,
 )
-from gitlab_security_mcp.remediate import plan_remediation
+from gitlab_security_mcp.dependencies.remediate import plan_remediation
+from gitlab_security_mcp.gitlab.client import GitLabClient, normalize_finding
+from gitlab_security_mcp.review.advisory import AdvisoryClient
 
 OSV = {
     "id": "GHSA-test",
@@ -263,7 +263,7 @@ def test_nested_pnpm_plan_applies_only_in_frontend(
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.remediate import apply_plan
+    from gitlab_security_mcp.dependencies.remediate import apply_plan
 
     frontend = tmp_path / "frontend"
     frontend.mkdir()
@@ -322,7 +322,7 @@ def test_nested_nuget_update_restores_backend_without_changing_frontend(
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.remediate import apply_plan
+    from gitlab_security_mcp.dependencies.remediate import apply_plan
 
     frontend = tmp_path / "frontend"
     frontend.mkdir()
@@ -396,7 +396,7 @@ def test_nested_nuget_update_restores_backend_without_changing_frontend(
 def test_package_plans_require_version_specific_qualifiers(ecosystem):
     """Attach compatibility, approval, and test obligations to package fixes."""
     # Arrange
-    from gitlab_security_mcp.remediate import Plan
+    from gitlab_security_mcp.dependencies.remediate import Plan
 
     plan = Plan(
         "manifest_bump", 2, ecosystem, "example", "1.0.0", "1.0.1", [], None, "Patch"
@@ -484,7 +484,7 @@ def test_nested_pnpm_workspace_override_preserves_existing_configuration(tmp_pat
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.remediate import apply_plan
+    from gitlab_security_mcp.dependencies.remediate import apply_plan
 
     frontend = tmp_path / "frontend"
     frontend.mkdir()
@@ -534,7 +534,7 @@ def test_pnpm_refresh_cannot_report_success_with_stale_override_lockfile(tmp_pat
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.remediate import apply_plan
+    from gitlab_security_mcp.dependencies.remediate import apply_plan
 
     (tmp_path / "package.json").write_text('{"name":"fixture"}\n', encoding="utf-8")
     (tmp_path / "pnpm-workspace.yaml").write_text(
@@ -560,7 +560,7 @@ def test_pnpm_refresh_cannot_report_success_with_stale_override_lockfile(tmp_pat
 def test_pnpm_plan_retains_scanner_version_used_for_scope(tmp_path):
     """Keep the same installed version for planning, approval, and lock verification."""
     # Arrange
-    from gitlab_security_mcp.manifests import PackageHit
+    from gitlab_security_mcp.dependencies.manifests import PackageHit
 
     (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
     (tmp_path / "pnpm-lock.yaml").write_text("packages: {}\n", encoding="utf-8")
@@ -590,7 +590,7 @@ def test_pnpm_plan_retains_scanner_version_used_for_scope(tmp_path):
 def test_unreadable_walk_cannot_prove_package_absence(tmp_path, monkeypatch):
     """Propagate permission failures rather than returning an empty checkout."""
     # Arrange
-    from gitlab_security_mcp import manifests
+    from gitlab_security_mcp.dependencies import manifests
 
     failure = PermissionError("Unreadable product directory")
 
@@ -1026,10 +1026,10 @@ def test_report_findings_limit_marks_results_truncated():
 def test_gitlab_read_retries_a_transient_status_without_a_long_wait(monkeypatch):
     """A short GitLab 429 is retried; a long Retry-After fails with one request."""
     # Arrange
-    from gitlab_security_mcp.gitlab_client import DISMISS_FALSE_POSITIVE
+    from gitlab_security_mcp.gitlab.client import DISMISS_FALSE_POSITIVE
 
     delays = []
-    monkeypatch.setattr("gitlab_security_mcp.gitlab_client.sleep", delays.append)
+    monkeypatch.setattr("gitlab_security_mcp.gitlab.client.sleep", delays.append)
     finding_calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1074,7 +1074,7 @@ def test_gitlab_read_retries_a_transient_status_without_a_long_wait(monkeypatch)
 def test_gitlab_response_over_the_size_limit_is_rejected():
     """A success body larger than the cap is discarded instead of parsed."""
     # Arrange
-    from gitlab_security_mcp.gitlab_client import MAX_GITLAB_RESPONSE_BYTES
+    from gitlab_security_mcp.gitlab.client import MAX_GITLAB_RESPONSE_BYTES
 
     def handler(request: httpx.Request) -> httpx.Response:
         """Return a report body one byte past the retained limit."""
@@ -1254,7 +1254,7 @@ def test_gitlab_slash_coordinates_resolve_to_canonical_maven_packages(
 def test_gradle_report_keeps_configuration_versions_separate(tmp_path, hint):
     """Tool and application classpaths can legitimately select different versions."""
     # Arrange
-    from gitlab_security_mcp.manifests import gradle_report_package
+    from gitlab_security_mcp.dependencies.manifests import gradle_report_package
 
     manifest = tmp_path / "build.gradle"
     manifest.write_text("dependencies { }\n", encoding="utf-8")
@@ -1289,7 +1289,7 @@ def test_gradle_report_keeps_configuration_versions_separate(tmp_path, hint):
 def test_gradle_report_accepts_resolved_netty_final_versions(tmp_path):
     """Keep the original Maven version after a BOM constraint selects a final release."""
     # Arrange
-    from gitlab_security_mcp.manifests import gradle_report_package
+    from gitlab_security_mcp.dependencies.manifests import gradle_report_package
 
     manifest = tmp_path / "build.gradle"
     report = (
@@ -1314,7 +1314,7 @@ def test_gradle_report_only_rejects_conflicts_within_one_project_configuration(
 ):
     """Keep distinct projects separate while retaining genuine conflict detection."""
     # Arrange
-    from gitlab_security_mcp.manifests import gradle_report_package
+    from gitlab_security_mcp.dependencies.manifests import gradle_report_package
 
     manifest = tmp_path / "build.gradle"
     report = (

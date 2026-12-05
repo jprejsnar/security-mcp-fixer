@@ -8,10 +8,10 @@ from typing import Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from gitlab_security_mcp.config_findings import config_kind
-from gitlab_security_mcp.gitlab_client import MAX_DISMISSAL_REASON_LENGTH
-from gitlab_security_mcp.manifests import SKIP_DIRS
-from gitlab_security_mcp.official_docs import REQUIRED_DOCS, cited_security_pages
+from gitlab_security_mcp.dependencies.manifests import SKIP_DIRS
+from gitlab_security_mcp.gitlab.client import MAX_DISMISSAL_REASON_LENGTH
+from gitlab_security_mcp.review.config_findings import config_kind
+from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS, cited_security_pages
 from gitlab_security_mcp.util import log_unexpected, read_bounded, resolve_inside
 
 _RAISE_IS_NOT_AN_EXISTING_FILE_INSIDE_THE_CHECKOUT = (
@@ -69,6 +69,15 @@ _MAX_CITED_TEXT = 2000
 _MAX_CONTEXT_LINE_TEXT = 1000
 _CONTEXT_LINES_BEFORE = 8
 _CONTEXT_LINES_AFTER = 7
+_CITED_WINDOW_BODY = (
+    f"the cited line and the {_CONTEXT_LINES_BEFORE} lines before it and "
+    f"{_CONTEXT_LINES_AFTER} lines after it, not the whole file. "
+    "Open the cited file when the caller, the rest of the enclosing function, "
+    "or the input is outside that window. "
+    "Open a caller the result does not include."
+)
+_CITED_WINDOW_INSTRUCTION = f"This result holds {_CITED_WINDOW_BODY}"
+_CITED_WINDOW_NOT_A_VERDICT = " A filename or a missing CVE is not a verdict."
 
 MAX_SOURCE_BYTES = 1_000_000
 MAX_REVIEW_BYTES = 256_000
@@ -286,9 +295,9 @@ def pending_source_reviews(findings: list[dict], decisions: dict[str, dict]) -> 
         "files": list(files.values()),
         "next_tool": "verify_security_finding" if count else None,
         "action": (
-            "Call verify_security_finding for every listed ID. The cited file is "
-            "in that result. Do not open it again. Open a caller only when the "
-            "result does not include it. source_review.reason "
+            "Call verify_security_finding for every listed ID. This list does "
+            "not include the cited lines. verify_security_finding returns "
+            f"{_CITED_WINDOW_BODY} source_review.reason "
             "is the text a non-developer sees: at most 2 sentences and 400 "
             "characters, saying what was flagged and what the review established. "
             "Put the trace in input_origin, finding_analysis, "
@@ -400,9 +409,7 @@ def assess_source(root: Path, finding: dict, review: dict | None = None) -> dict
         "location": location,
         "languages": source_languages(str(location.get("file") or "")),
         "steps": [
-            "Open a caller only when this result does not already include it. "
-            "Do not open the cited file again; its cited lines and context are in "
-            "this result. A filename or a missing CVE is not a verdict.",
+            _CITED_WINDOW_INSTRUCTION + _CITED_WINDOW_NOT_A_VERDICT,
             "For nginx, read includes and the active server. For Dockerfiles, read "
             "the stages and the final image. For a non-literal pattern, read the "
             "values that reach it and their bounds.",

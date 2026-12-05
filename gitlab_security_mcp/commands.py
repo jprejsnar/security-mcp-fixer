@@ -257,6 +257,11 @@ _ABORT_STASH_MESSAGE = re.compile(
 )
 ABORT_STASH_PATHSPEC = ["--", ".", ":(exclude).security-mcp"]
 _RESTORE_FROM_HEAD = ["restore", "--source=HEAD", "--staged", "--worktree", "--"]
+_HASH_OBJECT_STDIN = ["hash-object", "-w", "--stdin"]
+_CAT_FILE_BLOB = ["cat-file", "blob"]
+BLOB_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+_BLOB_STDERR_LIMIT = 200
+_RAISE_GIT_BLOB_OPERATION_FAILED = "Git blob operation failed: {}"
 _PATHSPEC_MAGIC = ":"
 _PATHSPEC_GLOB_CHARS = "*?["
 
@@ -287,9 +292,20 @@ def _recovery_git(args: list[str]) -> bool:
     return len(args) == 3 and args[:2] == ["branch", "-d"] and _security_branch(args[2])
 
 
+def _blob_git(args: list[str]) -> bool:
+    """Allow storing and reading one git blob without changing the index."""
+    if args == _HASH_OBJECT_STDIN:
+        return True
+    return (
+        len(args) == len(_CAT_FILE_BLOB) + 1
+        and args[: len(_CAT_FILE_BLOB)] == _CAT_FILE_BLOB
+        and BLOB_OBJECT_ID.fullmatch(args[-1]) is not None
+    )
+
+
 def _git_ok(args: list[str]) -> bool:
     """Allow exact Git operations without staging or publishing changes."""
-    if args and _recovery_git(args):
+    if args and (_recovery_git(args) or _blob_git(args)):
         return True
     if not args or args[0] in FORBIDDEN_GIT:
         return False
@@ -358,20 +374,87 @@ def _script_run(args: list[str]) -> bool:
     return len(args) == 2 and args[0] == "run" and args[1] in ALLOWED_SCRIPTS
 
 
+_VERSION_PROBE = frozenset({("-version",), ("--version",)})
+# Fixed argument lists. A command whose argument is a package name, a path,
+# or a git ref stays in its predicate below.
+_EXACT_ARGUMENTS: dict[str, frozenset[tuple[str, ...]]] = {
+    "npm": frozenset(
+        {
+            ("--version",),
+            ("ci", "--ignore-scripts"),
+            ("audit", "--json"),
+            (
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ),
+        }
+    ),
+    "pnpm": frozenset(
+        {
+            ("--version",),
+            ("install", "--frozen-lockfile", "--ignore-scripts"),
+            ("install", "--lockfile-only", "--ignore-scripts"),
+            ("audit", "--json"),
+        }
+    ),
+    "yarn": frozenset(
+        {
+            ("--version",),
+            ("install", "--frozen-lockfile", "--ignore-scripts"),
+            ("install", "--immutable", "--mode=skip-build"),
+            ("install", "--mode=update-lockfile"),
+            ("install", "--ignore-scripts"),
+            ("audit", "--json"),
+            ("npm", "audit", "--json"),
+        }
+    ),
+    "dotnet": frozenset(
+        {
+            ("--version",),
+            ("restore",),
+            ("restore", "--locked-mode"),
+            ("format", "--verify-no-changes", "--no-restore"),
+            ("build", "--configuration", "Release", "--nologo"),
+        }
+    ),
+    "mvn": frozenset(
+        {
+            ("--version",),
+            ("--batch-mode", "clean", "package", "-Dmaven.test.skip=true"),
+            ("--batch-mode", "dependency:tree"),
+            (
+                "--batch-mode",
+                "checkstyle:check",
+                "-Dcheckstyle.includeTestSourceDirectory=true",
+            ),
+        }
+    ),
+    "gradle": frozenset(
+        {
+            ("--version",),
+            ("--no-daemon", "dependencies"),
+            ("--no-daemon", "checkstyleMain", "checkstyleTest"),
+            ("--no-daemon", "assemble", "-x", "test"),
+            ("--no-daemon", "securitySmoke"),
+            ("--no-daemon", "securityLicenses"),
+        }
+    ),
+    "java": _VERSION_PROBE,
+    "node": _VERSION_PROBE,
+}
+
+
+def _exact(tool: str, args: list[str]) -> bool:
+    """Return whether args are one fixed allowlisted invocation of tool."""
+    return tuple(args) in _EXACT_ARGUMENTS[tool]
+
+
 def _npm_ok(args: list[str]) -> bool:
     """Allow npm checks and bounded dependency refresh operations."""
-    if args in (
-        ["--version"],
-        ["ci", "--ignore-scripts"],
-        ["audit", "--json"],
-        [
-            "install",
-            "--package-lock-only",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-    ):
+    if _exact("npm", args):
         return True
     if _script_run(args):
         return True
@@ -386,12 +469,7 @@ def _npm_ok(args: list[str]) -> bool:
 
 def _pnpm_ok(args: list[str]) -> bool:
     """Allow pnpm checks and script-free dependency refresh operations."""
-    if args in (
-        ["--version"],
-        ["install", "--frozen-lockfile", "--ignore-scripts"],
-        ["install", "--lockfile-only", "--ignore-scripts"],
-        ["audit", "--json"],
-    ):
+    if _exact("pnpm", args):
         return True
     if _script_run(args):
         return True
@@ -402,15 +480,7 @@ def _pnpm_ok(args: list[str]) -> bool:
 
 def _yarn_ok(args: list[str]) -> bool:
     """Allow supported Classic and Berry checks and dependency refreshes."""
-    if args in (
-        ["--version"],
-        ["install", "--frozen-lockfile", "--ignore-scripts"],
-        ["install", "--immutable", "--mode=skip-build"],
-        ["install", "--mode=update-lockfile"],
-        ["install", "--ignore-scripts"],
-        ["audit", "--json"],
-        ["npm", "audit", "--json"],
-    ):
+    if _exact("yarn", args):
         return True
     if _script_run(args):
         return True
@@ -421,27 +491,12 @@ def _yarn_ok(args: list[str]) -> bool:
 
 def _dotnet_ok(args: list[str]) -> bool:
     """Allow SDK probes, restores, and Release production builds."""
-    return args in (
-        ["--version"],
-        ["restore"],
-        ["restore", "--locked-mode"],
-        ["format", "--verify-no-changes", "--no-restore"],
-        ["build", "--configuration", "Release", "--nologo"],
-    )
+    return _exact("dotnet", args)
 
 
 def _maven_ok(args: list[str]) -> bool:
     """Allow noninteractive Maven verification and dependency inspection."""
-    return args in (
-        ["--version"],
-        ["--batch-mode", "clean", "package", "-Dmaven.test.skip=true"],
-        ["--batch-mode", "dependency:tree"],
-        [
-            "--batch-mode",
-            "checkstyle:check",
-            "-Dcheckstyle.includeTestSourceDirectory=true",
-        ],
-    )
+    return _exact("mvn", args)
 
 
 def _gradle_ok(args: list[str]) -> bool:
@@ -455,19 +510,12 @@ def _gradle_ok(args: list[str]) -> bool:
         "--configuration",
     ]:
         return re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,100}", args[3]) is not None
-    return args in (
-        ["--version"],
-        ["--no-daemon", "dependencies"],
-        ["--no-daemon", "checkstyleMain", "checkstyleTest"],
-        ["--no-daemon", "assemble", "-x", "test"],
-        ["--no-daemon", "securitySmoke"],
-        ["--no-daemon", "securityLicenses"],
-    )
+    return _exact("gradle", args)
 
 
 def _java_node_ok(args: list[str]) -> bool:
     """Permit runtime version probes, not arbitrary source execution."""
-    return args in (["-version"], ["--version"])
+    return _exact("java", args)
 
 
 def _nginx_ok(args: list[str], repo_root: Path) -> bool:
@@ -717,7 +765,7 @@ def assert_test_free_scripts(argv: list[str], workdir: Path) -> None:
     """Reject test runners in requested Node scripts, nested scripts and lifecycle hooks."""
     if tool_name(argv[0]) not in {"npm", "pnpm", "yarn"} or argv[1:2] != ["run"]:
         return
-    from gitlab_security_mcp.manifests import iter_files
+    from gitlab_security_mcp.dependencies.manifests import iter_files
 
     files, truncated = iter_files(workdir)
     if truncated:
@@ -843,6 +891,54 @@ class CommandRunner:
                 argv = [argv[0], "--no-daemon", "--init-script", str(script), *argv[2:]]
                 assert_allowed(argv, self.repo_root)
             return self._run_locked(argv, timeout=timeout, check=check, workdir=workdir)
+
+    def run_bytes(
+        self,
+        argv: list[str],
+        *,
+        stdin: bytes | None,
+        timeout: int,
+    ) -> bytes:
+        """Run one allowlisted command and return its full stdout bytes.
+
+        The text runner caps and decodes output. Blob bytes need neither.
+        """
+        assert_allowed(argv, self.repo_root)
+        if os.name == "nt":
+            platform = {"creationflags": lifetime_creationflags(0)}
+        else:
+            platform = {"start_new_session": True}
+        process = subprocess.Popen(
+            argv,
+            cwd=self.repo_root,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            env=_child_env(argv),
+            **platform,
+        )
+        with _lifetime_lock:
+            _lifetime_children.add(process)
+        try:
+            contain_for_lifetime(process)
+            try:
+                stdout, stderr = process.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+        finally:
+            with _lifetime_lock:
+                _lifetime_children.discard(process)
+        if process.returncode != 0 or stdout is None:
+            detail = (stderr or b"").decode("utf-8", errors="replace")
+            raise RuntimeError(
+                _RAISE_GIT_BLOB_OPERATION_FAILED.format(
+                    detail.strip()[:_BLOB_STDERR_LIMIT]
+                )
+            )
+        return stdout
 
     def _run_locked(
         self, argv: list[str], *, timeout: int, check: bool, workdir: Path

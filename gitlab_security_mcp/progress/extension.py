@@ -156,10 +156,11 @@ class _ProcessEntry(ctypes.Structure):
 
 def extension_directory() -> Path:
     """Return the progress extension source, preferring the checkout copy."""
-    checkout = Path(__file__).resolve().parents[1] / "editor-progress"
+    package = Path(__file__).resolve().parents[1]
+    checkout = package.parent / "editor-progress"
     if (checkout / "package.json").is_file():
         return checkout
-    return Path(__file__).resolve().parent / "editor_progress"
+    return package / "editor_progress"
 
 
 def write_vsix(path: Path) -> None:
@@ -209,22 +210,44 @@ def editor_command(
     return None
 
 
-def install_progress_extension() -> None:
-    """Install the progress extension into the editor that owns this process.
+def _owning_editor_command() -> list[str] | None:
+    """Return the editor CLI for this process's parent, if it is an editor."""
+    if sys.platform == "win32":
+        tree = _windows_process_tree()
+    else:
+        tree = _posix_process_tree()
+    return editor_command(os.getppid(), *tree)
 
-    The server also leaves the editor's installation folder if it was started
-    there, so an editor update can replace that folder. A unit test does
-    nothing, and the explicit off switch skips only the install. Failure is
-    logged and does not stop the MCP server.
+
+def leave_owning_editor_directory() -> None:
+    """Move off the editor install folder without installing an extension.
+
+    A unit test does nothing. Identification failure is logged and ignored.
     """
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
     try:
-        if sys.platform == "win32":
-            tree = _windows_process_tree()
-        else:
-            tree = _posix_process_tree()
-        command = editor_command(os.getppid(), *tree)
+        command = _owning_editor_command()
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        logger.warning(_LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS, exc_info=True)
+        return
+    if command is None:
+        return
+    leave_editor_directory(Path(command[0]))
+
+
+def install_progress_extension() -> None:
+    """Install the progress extension into the editor that owns this process.
+
+    The Windows installer calls this. The MCP server does not. The process
+    also leaves the editor's installation folder if it was started there, so
+    an editor update can replace that folder. A unit test does nothing, and
+    the explicit off switch skips only the install. Failure is logged.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        command = _owning_editor_command()
     except OSError, ValueError, subprocess.TimeoutExpired:
         logger.warning(_LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS, exc_info=True)
         return

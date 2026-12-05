@@ -16,6 +16,22 @@ from gitlab_security_mcp.git_ops import branch_name_for, meaningful_status
 DOCKER_BUILD_CHECK = ["docker", "build", "--check", "-f", "Dockerfile", "."]
 
 
+def test_git_blob_storage_is_allowlisted_without_a_path(tmp_path):
+    """A checkpoint may store and read one blob, and may not hash an arbitrary path."""
+    # Arrange
+    store = ["git", "hash-object", "-w", "--stdin"]
+    read = ["git", "cat-file", "blob", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"]
+    arbitrary = ["git", "hash-object", "-w", "--", "secret.txt"]
+
+    # Act
+    assert_allowed(store, tmp_path)
+    assert_allowed(read, tmp_path)
+
+    # Assert
+    with pytest.raises(PermissionError):
+        assert_allowed(arbitrary, tmp_path)
+
+
 def test_docker_build_check_is_not_allowlisted(tmp_path):
     """Do not permit the server's command runner to launch Docker builds."""
     # Arrange
@@ -1012,7 +1028,7 @@ def test_documentation_progress_counts_completed_requests():
     import httpx
 
     from gitlab_security_mcp.commands import progress_sink
-    from gitlab_security_mcp.official_docs import REQUIRED_DOCS, OfficialDocs
+    from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS, OfficialDocs
 
     updates = []
     body = " ".join(marker for _name, _url, marker in REQUIRED_DOCS)
@@ -1774,7 +1790,7 @@ def test_utc_now_iso_is_the_shared_timestamp():
 def test_converted_programming_errors_keep_a_traceback(error, logged, caplog):
     """Keep a traceback for every failure converted into a result."""
     # Arrange
-    from gitlab_security_mcp.advisory import AdvisoryClient
+    from gitlab_security_mcp.review.advisory import AdvisoryClient
 
     client = AdvisoryClient(http=Mock())
     client._get_json = Mock(side_effect=error)

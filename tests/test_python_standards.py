@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_FILES = sorted((ROOT / "gitlab_security_mcp").glob("*.py")) + [
+SOURCE_FILES = sorted((ROOT / "gitlab_security_mcp").rglob("*.py")) + [
     ROOT / "server.py"
 ]
 PYTHON_FILES = SOURCE_FILES + sorted((ROOT / "tests").glob("*.py"))
@@ -160,7 +160,11 @@ def test_unit_tests_follow_arrange_act_assert(source_path):
     assert not missing, "\n".join(missing)
 
 
-@pytest.mark.parametrize("source_path", SOURCE_FILES, ids=lambda path: path.name)
+@pytest.mark.parametrize(
+    "source_path",
+    SOURCE_FILES,
+    ids=lambda path: path.relative_to(ROOT).as_posix(),
+)
 def test_source_retains_python_315_syntax(source_path):
     """Parse production modules with the Python 3.15 grammar."""
     # Arrange

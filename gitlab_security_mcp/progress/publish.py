@@ -12,7 +12,12 @@ from pathlib import Path
 from time import monotonic
 
 from gitlab_security_mcp import __version__
-from gitlab_security_mcp.util import atomic_write_text, environment_secrets, redact
+from gitlab_security_mcp.util import (
+    atomic_write_text,
+    environment_secrets,
+    log_unexpected,
+    redact,
+)
 
 logger = logging.getLogger("gitlab_security_mcp")
 
@@ -33,6 +38,8 @@ _MIN_REWRITE_SECONDS = 0.25
 _RUNNING = "RUNNING"
 _TIMESTAMP_FIELDS = ("updated_at",)
 _LOG_DEFERRED_PROGRESS_WRITE_FAILED = "Deferred editor progress write failed for %s"
+_PROGRESS_MIRROR_LIST = "listing progress mirrors"
+_PROGRESS_MIRROR_DELETE = "deleting an expired progress mirror"
 
 _lock = threading.Lock()
 _tasks: dict[Path, dict[str, dict]] = {}
@@ -236,12 +243,13 @@ def _prune_expired_mirrors() -> None:
     directory = mirror_directory()
     try:
         paths = list(directory.glob("*.json"))
-    except OSError:
+    except OSError as exc:
+        log_unexpected(exc, _PROGRESS_MIRROR_LIST)
         return
     cutoff = datetime.now(UTC).timestamp() - _MIRROR_MAX_AGE_SECONDS
     for path in paths:
         try:
             if path.stat().st_mtime < cutoff:
                 path.unlink()
-        except OSError:
-            continue
+        except OSError as exc:
+            log_unexpected(exc, f"{_PROGRESS_MIRROR_DELETE} {path}")

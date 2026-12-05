@@ -6,9 +6,9 @@ import json
 import re
 from pathlib import Path
 
-from gitlab_security_mcp.gitlab_client import dismissal_is_confirmed
-from gitlab_security_mcp.software_audit import project_file_name
-from gitlab_security_mcp.source_findings import pending_source_reviews
+from gitlab_security_mcp.audit.software_audit import project_file_name
+from gitlab_security_mcp.gitlab.client import dismissal_is_confirmed
+from gitlab_security_mcp.review.source_findings import pending_source_reviews
 from gitlab_security_mcp.state import REPORT_GENERATED, RunState, summarize_trees
 from gitlab_security_mcp.util import atomic_write_text
 from gitlab_security_mcp.workflow import CONTAINER_APPLIED_UNVERIFIED, JOB_REPORT

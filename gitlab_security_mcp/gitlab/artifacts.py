@@ -12,7 +12,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from gitlab_security_mcp.progress import flush_pending
+from gitlab_security_mcp.progress.publish import flush_pending
 from gitlab_security_mcp.report import REMEDIATION_REPORT_STEM, UNRESOLVED_REPORT_NAME
 from gitlab_security_mcp.util import (
     checkout_file_id,

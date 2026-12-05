@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from gitlab_security_mcp.software_audit import (
+from gitlab_security_mcp.audit.software_audit import (
     audit_report_is_draft,
     persist_audit_draft,
 )
@@ -37,6 +37,7 @@ _ACTIVE = {
     "ITEMS_REQUIRED",
 }
 _PREFIX = "[gitlab-security-mcp audit continuation]"
+_HOOK_MODULE = "gitlab_security_mcp.audit.host"
 # Each continuation is a paid host turn; never scale the cap with repository size.
 _MAX_CONTINUATIONS = 24
 # A turn can end mid-file before a new receipt is written; allow a few retries
@@ -288,6 +289,7 @@ def handle_event(host: str, event: str, payload: dict) -> dict:
             _RAISE_AUDIT_CONTINUATION_STOPPED_NO_NEW_REVIEW_RECEIPTS_PHASES
         )
     if attempts >= profile.max_turns:
+        _save_binding(path, {**binding, "active": False})
         raise RuntimeError(_RAISE_AUDIT_CONTINUATION_REACHED_THE_EDITOR_S_SAFE_TURN)
     _save_binding(
         path,
@@ -315,7 +317,7 @@ def _hook_command(python: Path, host: str, event: str) -> str:
     executable = str(python)
     if _HOOK_PATH_UNSAFE.search(executable):
         raise ValueError(_RAISE_THE_HOOK_INTERPRETER_PATH_CONTAINS_A_CHARACTER_THE)
-    args = ["-m", "gitlab_security_mcp.audit_host", "--host", host, "--event", event]
+    args = ["-m", _HOOK_MODULE, "--host", host, "--event", event]
     if os.name == "nt":
         return "& '" + executable.replace("'", "''") + "' " + " ".join(args)
     return shlex.join([executable, *args])
@@ -343,9 +345,7 @@ def install_hooks(home: Path, python: Path) -> list[Path]:
             if not isinstance(previous, list):
                 raise ValueError(_RAISE_INVALID_HOOK_EVENT_LIST.format(name, path))
             hooks[name] = [
-                item
-                for item in previous
-                if "gitlab_security_mcp.audit_host" not in json.dumps(item)
+                item for item in previous if _HOOK_MODULE not in json.dumps(item)
             ] + [profile.entry(_hook_command(python, host, event), event)]
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps(config, indent=2) + "\n")

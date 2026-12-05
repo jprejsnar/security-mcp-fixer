@@ -19,13 +19,17 @@ from ruamel.yaml.comments import CommentedMap
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.tokens import CommentToken
 
+from gitlab_security_mcp.dependencies.versions import (
+    bump_npm_spec,
+    parse_version,
+    range_allows,
+)
 from gitlab_security_mcp.util import (
     atomic_write_text,
     json_object,
     parse_xml,
     resolve_inside,
 )
-from gitlab_security_mcp.versions import bump_npm_spec, parse_version, range_allows
 
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_TOML_PLUGIN_CATALOG = "Could not read Gradle plugin catalog %s: %s"

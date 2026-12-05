@@ -686,6 +686,8 @@ Start with [installation](#installing-the-local-mcp-server), choose your
 - [Changes delivered on December 1, 2026](#changes-delivered-on-december-1-2026)
 - [How it works: complete flow and state transitions](#how-it-works-complete-flow-and-state-transitions)
 - [Architecture](#architecture)
+  - [Class architecture](#class-architecture)
+  - [Design patterns](#design-patterns)
 - [Workflow](#workflow)
 - [Safety boundaries](#safety-boundaries)
 - [Reducing AI context overhead](#reducing-ai-context-overhead)
@@ -873,7 +875,9 @@ The picture is the job order. Empty selections advance in order; a blocking
 failure skips remaining work to the final report. Each job box lists its main
 steps; the outcomes are described under the chart and in the three state
 diagrams that follow. Completed jobs save resume checkpoints until job 7
-finishes and removes the checkpoint.
+finishes and removes the checkpoint. The call path through the command table,
+the checkout facade, the finding template, and the package resolvers is the
+[pattern flowchart](#design-patterns).
 
 ```mermaid
 flowchart TD
@@ -1123,8 +1127,10 @@ What each job still does:
 A tool called out of order returns `JOB_ORDER_REQUIRED` with
 `next_tool=complete_security_run`, except during pre-checks: there it names the
 missing step, `pull_main_twice` after `run_prechecks` passes or
-`create_security_branch` after the pulls succeed. It does not create edit or
-dismissal permission.
+`create_security_branch` after the pulls succeed. A call before the run exists
+names `run_prechecks`. A branch attempt after prechecks pass and before the
+pulls succeed names `pull_main_twice`. It does not create edit or dismissal
+permission.
 
 Running alongside every job:
 
@@ -1275,8 +1281,9 @@ delivery. The full prompt, inventory and receipts stay on disk and are returned
 only by `get_run_status(..., include_audit_details=True)` after context loss.
 
 The server hashes every reviewed file, so a progress receipt and a source review
-do not include `sha256`. It returns the cited source in the verification result,
-and the host does not open that file again. A package qualification stored by
+do not include `sha256`. It returns the cited line and a surrounding window in
+the verification result. The host opens the cited file when the caller, the
+rest of the enclosing function, or the input is outside that window. A package qualification stored by
 `qualify_package_update` is reused by the fix form; the host does not paste that
 review or re-read its pages. A GitLab source fix reported as `fixed` with an empty
 `validation` field is checked by the server's production build, and the host
@@ -1378,30 +1385,55 @@ All components below live in the same Python process. A registry keeps one
 `Engine` per checkout. The registry lock covers only that map. Each engine
 serializes mutations while allowing independent finding evidence reads to overlap,
 so two checkouts can also proceed together. Independent
-documentation and advisory reads share a short-lived pool of at most eight
-workers. GitLab report pages stay in cursor order. Each command runner still
-runs one allowlisted command at a time.
+documentation, advisory, and GitLab report reads share a short-lived pool of
+at most eight workers. A failed worker cancels work that has not started, the
+caller joins workers that already started, and any other worker exception is
+logged with its type, message, cause, and stack. GitLab report pages stay in
+cursor order. Maven and Gradle dependency trees share one lock per checkout.
+Each command runner still runs one allowlisted command at a time, and its
+stdout and stderr are read on separate threads so a full pipe cannot stall
+the child.
+
+The process, the checkout session, the seven jobs, the tool table, and the
+command allowlist stay at `gitlab_security_mcp/`: `server.py`, `engine.py`,
+`workflow.py`, `tool_commands.py`, and `commands.py`, with `state.py`,
+`util.py`, `fanout.py`, `git_ops.py`, `report.py`, `host_permissions.py`, and
+`editor_progress/`. The other modules sit in the job folder that names their
+work:
+
+| Folder | What a person looks up there |
+| --- | --- |
+| `session/` | Prechecks, finding download, fix selection, approved dismissal, and the package batch |
+| `review/` | The finding decision, package resolvers, qualification, cited source, config lines, advisories, and publisher pages |
+| `approval/` | Human forms (`forms.py`) and the owned Windows dialogs (`windows.py`) |
+| `progress/` | Editor publish (`publish.py`), request middleware (`host.py`), extension install (`extension.py`), and the interrupted-run notice |
+| `audit/` | Prompt delivery, continuation hooks, the software-audit prompt, and its two shipped markdown files |
+| `gitlab/` | GraphQL reads and dismissal (`client.py`), and local security-log cleanup (`artifacts.py`) |
+| `dependencies/` | Manifests, release catalogs, Alpine pins, the smallest fix, production validation, version checks, and the generated Arrange-Act-Assert test |
 
 ```mermaid
 flowchart TB
-  launcher["Root server.py: source launcher"] --> tools["Package server.py: eighteen MCP tools and error boundary"]
-  tools --> desktop["desktop_approval.py: owned Windows package, source, false-positive, and audit approval windows"]
-  tools --> progress["Request-scoped progress middleware"]
+  launcher["Root server.py: source launcher"] --> tools["Package server.py: eighteen MCP tools, error boundary, and progress decorator"]
+  tools --> desktop["Adapter target: approval/windows.py Windows approval windows"]
+  tools --> toolCommands["Command: tool_commands.py closed table, one row per synchronous tool"]
+  toolCommands --> engine["Facade: engine.py checkout session, lock, and delegates"]
+  tools --> progress["Decorator plus publisher: progress/host.py console, editor publish, and request progress"]
   progress --> hostDisplay["Severity positions, Windows console, notifications and bounded transcript"]
   progress --> progressCleanup["Bounded drain; cancel and await sender; reject late callbacks"]
+  tools --> runRecovery["progress/run_recovery.py: interrupted-run notice"]
   tools --> registry["Checkout registry: one engine per resolved path"]
-  registry --> engine["engine.py: phase gates and finding decisions"]
+  registry --> engine
 
   subgraph evidenceLayer["Evidence collection"]
-    gitlabClient["gitlab_client.py: GraphQL pages, 8 MiB cap, read retries, one-shot dismissal"]
-    advisoryClient["advisory.py: ordered sources, parallel identifiers, 256-record cache"]
-    officialDocs["official_docs.py: required publishers and optional security references"]
+    gitlabClient["gitlab/client.py: GraphQL pages, 8 MiB cap, read retries, one-shot dismissal"]
+    advisoryClient["review/advisory.py: ordered sources, parallel identifiers, 256-record cache"]
+    officialDocs["review/official_docs.py: required publishers and optional security references"]
     fanout["fanout.py: bounded submissions, at most 8 workers, copied request context"]
-    manifests["manifests.py: discovery, parsing and local package evidence"]
-    versions["versions.py: affected ranges and version comparison"]
-    configFindings["config_findings.py: cited nginx, GitLab CI and Dockerfile apk lines"]
-    alpinePackages["alpine_packages.py: image Alpine release, releases.json and APKINDEX current versions"]
-    sourceFindings["source_findings.py: source review, file hashes, and bounded citations"]
+    manifests["dependencies/manifests.py: discovery, parsing and local package evidence"]
+    versions["dependencies/versions.py: affected ranges and version comparison"]
+    configFindings["review/config_findings.py: cited nginx, GitLab CI and Dockerfile apk lines"]
+    alpinePackages["dependencies/alpine.py: image Alpine release, releases.json and APKINDEX current versions"]
+    sourceFindings["review/source_findings.py: source review, file hashes, and bounded citations"]
   end
 
   engine --> gitlabClient
@@ -1419,18 +1451,27 @@ flowchart TB
   tools --> sourceFindings
   sourceFindings --> hostReview["Calling host AI traces source; no MCP sampling"]
   hostReview -->|"Submit source_review for each finding"| tools
-  engine --> artifactsReview["security_artifacts.py: inspect logs before guarded cleanup; ZIP spool from this run's start"]
-  engine --> qualification["qualification.py: review, approvals, snapshots, check evidence; pnpm-workspace.yaml fingerprinted by parsed settings"]
+  engine --> artifactsReview["gitlab/artifacts.py: inspect logs before guarded cleanup; ZIP spool from this run's start"]
+  engine --> qualification["review/qualification.py: review, approvals, snapshots, check evidence; pnpm-workspace.yaml fingerprinted by parsed settings"]
   tools --> serverVerify["Server-side verification: non-source findings, at most 8 workers, no host call each"]
   serverVerify --> engine
   tools --> workflowGate["workflow.py: seven-job order, progress, Git-directory owner lock, and checkpoint recovery"]
+  tools --> approvalForms["Adapter: approval/forms.py one recorded choice from a desktop window or an MCP form"]
+  tools --> auditDelivery["audit/delivery.py: audit prompt delivery, coverage, and report handoff"]
+  engine --> packageSession["session/packages.py: package selection, qualification, edits, and batch validation"]
+  engine --> packageResolvers["Strategy: review/package_resolvers.py Maven, Gradle, pnpm override, and container review"]
+  engine --> findingsSession["session/findings.py: download and verification"]
+  engine --> findingAssessment["Template Method: review/finding_assessment.py shared gates, then one category hook"]
+  engine --> fixSelection["session/fix_selection.py: selection record and package batch"]
+  engine --> falsePositiveSession["session/false_positives.py: dismissal of approved rows"]
+  engine --> prechecks["session/prechecks.py: checkout prechecks, pull, and security branch"]
   workflowGate --> spool["util.py: process log spool; owner-lock claim marks this run's start"]
   artifactsReview --> spool
-  engine --> remediation["remediate.py: scored plans and supported edits"]
+  engine --> remediation["dependencies/remediate.py: scored plans and supported edits"]
   remediation --> configFindings
   remediation --> manifests
-  engine --> aaa["aaa.py: supported base-image regression tests"]
-  engine --> validation["validate.py: production builds and dependency checks after the batch"]
+  engine --> aaa["dependencies/aaa.py: supported base-image regression tests"]
+  engine --> validation["dependencies/validate.py: production builds and dependency checks after the batch"]
   validation --> manifests
   engine --> gitOps["git_ops.py: main, branch and diff operations"]
 
@@ -1457,13 +1498,316 @@ flowchart TB
   aaa --> atomic
 ```
 
-The inspection snapshot `.security-mcp/run-state.json` is not a resume database;
-it is never reloaded as permission. Resume uses only
-`.security-mcp/resume/checkpoint.json`, written when a job finishes and
-restored only after the user chooses **Continue** (see
+The inspection snapshot `.security-mcp/run-state.json` is not a resume database.
+Resume uses only `.security-mcp/resume/checkpoint.json`, written when a job
+finishes and restored only after the user chooses **Continue** (see
 [Interrupted runs](#interrupted-runs-ide-shutdown-or-crash)). The per-checkout run owner lock is in the Git directory. Separate OS locks
 coordinate the editor extension install and the per-user NVD request schedule.
 There is no job scheduler, general-purpose rollback, or multi-file transaction.
+`Engine` is the facade for one checkout. It keeps the lock and delegates.
+`server.py` keeps the MCP transport, the async human forms, and the progress
+decorator. The synchronous tool table is `tool_commands.py`: each tool is one
+command with its job gate, a before step, one engine call, and an after step.
+Finding decisions are the template in `review/finding_assessment.py`: shared gates
+first, then one category hook. Package resolvers are the closed map in
+`review/package_resolvers.py` for Maven, Gradle, pnpm overrides, and container package
+review. Download and verification are `session/findings.py`. The fix-selection
+record and the package batch are `session/fix_selection.py`. Approved dismissal is
+`session/false_positives.py`. The progress console and request middleware are
+`progress/host.py`. The interrupted-run notice is `progress/run_recovery.py`. Human
+forms live in `approval/forms.py`. Audit delivery lives in `audit/delivery.py`.
+Package qualification and the batch live in `session/packages.py`. Checkout
+prechecks live in `session/prechecks.py`. The seven-job order stays in `workflow.py`.
+A new job is an edit there. A new synchronous tool is one row in the command
+table. A new package ecosystem is one resolver. A new finding category is one
+hook. There is no plugin registry and no second transport.
+
+### Class architecture
+
+```mermaid
+classDiagram
+  class MCPServer {
+    <<transport>>
+    +stdio
+    +async human forms
+    +progress decorator
+  }
+  class ToolCommand {
+    <<Command>>
+    +name
+    +jobs
+    +before
+    +call
+    +after
+  }
+  class Engine {
+    <<Facade>>
+    +repo_root Path
+    +lock
+    +run_prechecks()
+    +list_security_findings()
+    +verify_security_finding()
+    +qualify_package_update()
+    +execute_selected_package_updates()
+    +close()
+  }
+  class Workflow {
+    <<job list>>
+    +seven jobs
+    +require()
+    +advance()
+    +checkpoint
+  }
+  class FindingAssessment {
+    <<Template Method>>
+    +assess_finding()
+    +resolved on main
+    +category hook
+    +accept decision
+  }
+  class PackageResolvers {
+    <<Strategy>>
+    +resolve_package()
+    +check_resolved_target()
+    +review_container_package()
+  }
+  class Approval {
+    <<Adapter>>
+    +MCP form
+    +desktop window
+  }
+  class Serialized {
+    <<Decorator>>
+    +checkout lock
+    +verification reservation
+  }
+  MCPServer --> ToolCommand : dispatch one row
+  MCPServer --> Approval : human form
+  MCPServer --> Serialized : wrap a form finisher
+  ToolCommand --> Engine : one session call
+  Serialized --> Engine : one public method
+  Engine --> Workflow : job gate and advance
+  Engine --> FindingAssessment : one decision
+  Engine --> PackageResolvers : one ecosystem
+  Approval --> Engine : recorded choice
+```
+
+`ToolCommand` is a frozen row, and each tool is one row in a table written in
+this repository. `FindingAssessment` and `PackageResolvers` are functions in a
+closed map. `Approval` turns a desktop window or an MCP form into the same
+recorded choice. `Serialized` is `@_serialized` on the facade method: it holds
+the checkout lock and lets finding reads overlap. `Workflow` stays the ordered
+job list. The job, run-status, audit, system-context, and package-update
+diagrams still describe the same behavior.
+
+### Design patterns
+
+Six patterns are in the code. Each one is a function, a frozen row, or a
+decorator. A new feature edits the table or map that already owns that
+decision.
+
+```mermaid
+flowchart LR
+  host["MCP host tool call"] --> server["server.py"]
+  server --> progressDecorator["Decorator: request progress"]
+  progressDecorator --> command["Command: one ToolCommand row"]
+  command --> facade["Facade: Engine"]
+  facade --> lockDecorator["Decorator: serialized checkout lock"]
+  lockDecorator --> template["Template Method: one finding decision"]
+  lockDecorator --> strategy["Strategy: one package resolver"]
+  server --> adapter["Adapter: approval window or form"]
+  adapter --> facade
+```
+
+#### Facade
+
+`Engine` is the only session object for a checkout. Public methods keep the
+lock and delegate. Callers do not open a second session or assemble clients
+themselves.
+
+```mermaid
+classDiagram
+  class Engine {
+    <<Facade>>
+    +repo_root Path
+    +lock
+    +run_prechecks()
+    +list_security_findings()
+    +verify_security_finding()
+    +qualify_package_update()
+    +close()
+  }
+  class Prechecks
+  class FindingsSession
+  class PackageSession
+  class FixSelection
+  class FalsePositiveSession
+  Engine --> Prechecks : checkout, pull, branch
+  Engine --> FindingsSession : download and verify
+  Engine --> PackageSession : qualify and batch
+  Engine --> FixSelection : selection record
+  Engine --> FalsePositiveSession : approved dismissal
+```
+
+#### Command
+
+A synchronous tool is one `ToolCommand`. The row names the jobs it may run, the
+before step, the engine call, and the after step that belongs only to that
+tool. `dispatch_tool` runs that row. A new synchronous tool is a new row plus
+the `@mcp.tool` wrapper. Tools that wait for a person stay functions in
+`server.py`.
+
+```mermaid
+classDiagram
+  class ToolCommand {
+    <<Command>>
+    +name
+    +jobs
+    +before
+    +call
+    +after
+  }
+  class CommandTable {
+    +run_prechecks
+    +pull_main_twice
+    +create_security_branch
+    +list_security_findings
+    +verify_security_finding
+    +select_package_version
+    +qualify_package_update
+    +apply_minimal_fix
+    +generate_aaa_test
+    +run_validation_matrix
+    +get_run_status
+    +generate_local_report
+  }
+  class Dispatch {
+    +dispatch_tool()
+  }
+  Dispatch --> CommandTable : look up the tool name
+  CommandTable --> ToolCommand : one frozen row
+```
+
+Every name in `CommandTable` is one `ToolCommand` row in the written table.
+
+#### Strategy
+
+Package resolution is one function chosen from a closed map. Maven and Gradle
+resolve an installed package. Gradle and a pnpm override check that the build
+resolved the selected target. Container review returns a package change when
+the CNA record leaves that package open. A new ecosystem is one function added
+to the map. The plan dict keeps its existing `strategy` string.
+
+```mermaid
+classDiagram
+  class ResolverMap {
+    <<Strategy>>
+    +resolve_package()
+    +check_resolved_target()
+    +review_container_package()
+  }
+  class MavenResolve {
+    <<function>>
+  }
+  class GradleResolve {
+    <<function>>
+  }
+  class GradleTargetCheck {
+    <<function>>
+  }
+  class PnpmOverrideCheck {
+    <<function>>
+  }
+  class ContainerPackageReview {
+    <<function>>
+  }
+  ResolverMap --> MavenResolve : maven
+  ResolverMap --> GradleResolve : gradle
+  ResolverMap --> GradleTargetCheck : gradle with a colon
+  ResolverMap --> PnpmOverrideCheck : pnpm override
+  ResolverMap --> ContainerPackageReview : container_package_review
+```
+
+#### Template Method
+
+`assess_finding` runs the same gates for every finding, then one category
+hook. The gates are resolved-on-main evidence and unknown reachability. A hook
+cannot turn unknown reachability alone into a false positive. A new scanner
+category is one hook in `_CATEGORY_HOOKS`.
+
+```mermaid
+classDiagram
+  class AssessFinding {
+    <<Template Method>>
+    +resolved on main
+    +dispatch category
+    +accept decision
+  }
+  class SourceHook {
+    <<function>>
+  }
+  class FuzzingHook {
+    <<function>>
+  }
+  class SecretOrDastHook {
+    <<function>>
+  }
+  class ManifestHook {
+    <<function>>
+  }
+  AssessFinding --> SourceHook : sast, iac_scanning
+  AssessFinding --> FuzzingHook : api_fuzzing, coverage_fuzzing
+  AssessFinding --> SecretOrDastHook : secret_detection, dast
+  AssessFinding --> ManifestHook : dependency_scanning, container_scanning
+```
+
+#### Adapter
+
+A desktop window and an MCP form are two ways to collect the same unchecked
+boxes. `approval/forms.py` records the checked ids. The engine accepts that record
+and does not accept a choice supplied by the host on the tool call.
+
+```mermaid
+classDiagram
+  class Approval {
+    <<Adapter>>
+    +recorded choice
+    +unchecked boxes
+  }
+  class DesktopWindow
+  class McpForm
+  class Engine
+  DesktopWindow --> Approval : checked ids
+  McpForm --> Approval : checked ids
+  Approval --> Engine : same record
+```
+
+#### Decorator
+
+`@_serialized` wraps each public engine method. It takes the checkout lock,
+reserves a finding during verification, and releases that reservation when the
+read finishes. `_with_background_progress` and `_with_audit_activity` wrap the
+form finishers in `server.py` so a long wait still publishes progress. The
+decorator stays on the facade method. The moved function does not take the
+lock again.
+
+```mermaid
+classDiagram
+  class Serialized {
+    <<Decorator>>
+    +checkout lock
+    +verification reservation
+  }
+  class BackgroundProgress {
+    <<Decorator>>
+    +heartbeat
+    +editor progress
+  }
+  class EngineMethod
+  class FormFinisher
+  Serialized --> EngineMethod : wraps the public method
+  BackgroundProgress --> FormFinisher : wraps the human-form wait
+```
 Failed fix candidates have guarded restoration of unchanged updater-owned files;
 later user edits are preserved rather than overwritten.
 Raw dependency rollback text and original AI version-alignment documents stay in
@@ -1471,8 +1815,8 @@ memory. Inspection snapshots instead expose
 `dependency_backup_manifest` with UTF-8 byte counts and SHA-256 hashes, or `null`
 for a previously absent file, and `version_alignment_backup_manifest` for the
 original AI documents. They do not repeatedly serialize document contents and
-cannot restore files after a restart; the resume checkpoint keeps changed file
-content separately.
+cannot restore files after a restart; the resume checkpoint keeps a git blob
+id for each changed file and reads those blobs back on continue.
 
 ## Workflow
 
@@ -1499,7 +1843,7 @@ checkout is active.
 | `pull_main_twice(repo_root=None)` | Perform two fast-forward-only pulls on `main`. Dependency preparation is deferred until an approved update/build needs it. |
 | `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, and safely clean generated untracked outputs. pnpm preparation is deferred until approved work needs it. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
 | `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result contains source-review index rows, `package_finding_ids` for release selection, and `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
-| `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host does not open that file again and does not send `sha256`. Open a caller only when the result does not include it. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
+| `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host opens the cited file when the caller, the rest of the enclosing function, or the input is outside that window, and does not send `sha256`. Open a caller the result does not include. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
 | `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
 | `select_package_version(finding_id, review=None, repo_root=None)` | Verify an unassessed dependency finding, then read the public npm/NuGet/Maven stable-release catalog and submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
 | `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection and exact-target API/license review. Enforce corporate approval evidence now; if no lint baseline exists, record an empty one and defer product commands until final validation. |
@@ -1686,7 +2030,7 @@ primary review targets. The audit inventory does not inherit dependency discover
 To prevent a host from ending a partial audit with "say continue", install the
 editor hooks once using `Install-GitLabSecurityMcp.ps1 -WheelPath <wheel>
 -EnableAuditContinuation`, or run the installed Python with
-`-m gitlab_security_mcp.audit_host --install`. This is opt-in because it enables
+`-m gitlab_security_mcp.audit.host --install`. This is opt-in because it enables
 automatic additional AI turns and can consume credits. Existing hooks are
 preserved. Cursor's `afterMCPExecution`/`stop` hooks and the VS Code **Copilot
 harness** `PostToolUse`/`Stop` hooks bind continuation to the session that actually
@@ -1708,9 +2052,10 @@ The legacy VS Code Local hook response is available with `--host vscode-local`;
 configure it in that harness's supported hook locations rather than assuming
 that Copilot user-hook discovery applies to Local.
 
-Approval windows run in the background. When the false-positive window opens,
-the response names `choose_software_audit_action(repo_root=...)` as the single
-`next_tool`: the AI makes that one call and waits. It stays open with heartbeats
+Approval windows run in the background. When the false-positive window, a
+selection window, or a server-owned package batch is open, the response names
+`choose_software_audit_action(repo_root=...)` as the single `next_tool`: the AI
+makes that one call and waits. It stays open with heartbeats
 while you answer that window and any that follow (source-fix selection, audit
 consent), then returns the next job's work, including the audit prompt, so no
 chat message is needed. If the AI ends its turn anyway, the server prepares the
@@ -1765,7 +2110,9 @@ saves the blockers, and proceeds to false-positive review instead of asking for
 the same review again. Source selection follows false-positive review; audit
 consent follows source outcomes. Repeated completion does not repeat completed jobs.
 
-Follow each completion response's `status` and `next_tool`. Only after the human
+Follow each completion response's `status` and `next_tool`. When `next_tool` is
+present it is one registered tool. When it is absent, do the work named by
+`status` and `message`. Only after the human
 accepts auditing on the Windows dialog or the MCP form does `GENERATE_AUDIT_REPORT`
 provide `audit_prompt` and `output_path`. Passing `choice` or `selected_ids` does
 not consent and does not select findings. A host that cannot display a form
@@ -2083,15 +2430,18 @@ These responses make no new GitLab changes; they do not recheck remote status.
 For source/configuration SAST and IaC, reading the cited excerpt is only evidence collection, not a verdict.
 `SOURCE_REVIEW_REQUIRED` returns a `source_review_queue`, grouped by file, through
 the approval tool, run status, and reports. The host uses the cited window
-already in the verification result, opens a caller only when that result does
-not include it, assesses each finding separately, and calls
+already in the verification result and opens the cited file when the caller,
+the rest of the enclosing function, or the input is outside that window. It
+opens a caller the result does not include, assesses each finding separately, and calls
 `verify_security_finding` with `source_review` before asking for dismissal approval.
 Reports explicitly mark unfinished source review rather than implying all findings
 were fully assessed.
 
 `verify_security_finding` uses `ai_source_review.status=HOST_REVIEW_REQUIRED`:
 the calling Copilot/Cursor AI receives the cited path, the server's full-file
-SHA-256, line, cited text, and a short window. It does not open that file again.
+SHA-256, line, cited text, and a short window. It opens the cited file when
+the caller, the rest of the enclosing function, or the input is outside that
+window.
 The deprecated MCP sampling API is never called, even if a host advertises it.
 No separate AI account, API key, provider endpoint, or autonomous GitLab dismissal
 is added. Host permission and model selection remain controlled by VS Code/Cursor.
@@ -2426,9 +2776,10 @@ the operation, checkout, lock path when known, server PID, and OS error codes.
 Git warnings are logged even when Git exits zero, with a bounded, redacted
 stderr excerpt. Routine `core.autocrlf` line-ending notices are logged at INFO;
 any other Git warning stays at WARNING. Each time a job finishes, the server saves
-`.security-mcp/resume/checkpoint.json`: the complete run state and the content
-of every changed checkout file. A finished run, an aborted run, or a new run
-removes it. A checkpoint whose changed files exceed 64 MiB keeps no content; that
+`.security-mcp/resume/checkpoint.json`: the complete run state and a git blob
+id for every changed checkout file. The file bytes stay in the git object
+database, not in the JSON. A finished run, an aborted run, or a new run
+removes the checkpoint. If a changed file cannot be stored as a blob, that
 run can be aborted but not resumed. A changed file the server cannot read, such
 as an Office `~$` owner file held open by Excel, is logged and listed under
 `preserved`; the rest of the checkpoint is still saved, and resume leaves that
@@ -2525,9 +2876,10 @@ When installed normally with `pip`, the wheel supplies or requests:
   `ruamel.yaml>=0.19.1,<0.20`, plus their resolved dependencies. pip obtains
   missing dependencies from the configured package index; the wheel does not
   contain them. `--no-deps` skips their installation.
-- **Progress extension files:** bundled in the package. Server startup attempts
-  to install the extension into a detected supported editor; editor reload or
-  manual VSIX installation may still be necessary.
+- **Progress extension files:** bundled in the package. The Windows installer
+  installs the extension into the editor that launched it. The MCP server
+  writes `progress.json` and does not install the extension. A VSIX install
+  is the fallback when the installer is not launched from the editor.
 
 The wheel does not install Git, Python, an editor, application toolchains, or
 developer-only tools such as pytest and Ruff. Development dependencies are
@@ -3713,7 +4065,7 @@ requirements into the configured virtual environment before restarting.
 | `VALIDATION_TIMEOUT_SEC` | no | Per validation command. Defaults to 600. |
 | `PACKAGE_UPDATE_POLICY` | optional | Enforce corporate exact-version approvals and checks at this absolute path. Existing default `.security-mcp/package-update-policy.json` also enables enforcement. If neither exists, use documented license review, production-build and dependency checks. Test-requiring policy blocks remediation. |
 | `PROGRESS_CONSOLE` | no | Windows live progress: `auto` by default, `on` to force a console, or `off` for CI/headless runs. Ignored on macOS and Linux. Restart the connection after changes. |
-| `PROGRESS_EXTENSION_INSTALL` | no | Set to `0`, `off`, or `false` to skip installing the progress extension when the server starts. Otherwise startup attempts installation when it detects a supported editor CLI. |
+| `PROGRESS_EXTENSION_INSTALL` | no | Set to `0`, `off`, or `false` to skip installing the progress extension from the Windows installer. The MCP server does not install the extension. |
 | `GITLAB_SECURITY_PROGRESS_DIR` | no | Override for the progress mirror directory. The default is `~/.cache/gitlab-security-mcp/progress/`. |
 
 For a self-hosted GitLab instance, set `GITLAB_API_URL` to `https://gitlab.example.com/api/v4`.
@@ -4014,16 +4366,17 @@ than relying only on a short natural-language success message.
 
 ### Live progress and HTTP timings
 
-For progress **inside** Cursor or VS Code on Windows, macOS, or Linux, reloading
-this MCP server installs the progress extension into that editor. Startup first
-asks the editor CLI for its installed extension versions and skips the install
-when the bundled version is already there. After an upgrade, an open window keeps
-running the previous extension, so the progress view shows a one-time
-**Progress extension updated** row naming the new version and asking for
-**Developer: Reload Window**. A manual
-`gitlab-security-progress-<version>.vsix` install is only needed when the server
-is not launched by the editor; the Windows installer writes that file into the
-install directory and prints its path. The progress panel header and the status-bar
+For progress **inside** Cursor or VS Code on Windows, macOS, or Linux, the
+Windows installer installs the progress extension into the editor that launched
+it. It asks the editor CLI for its installed extension versions and skips the
+install when the bundled version is already there. The MCP server writes
+`progress.json` and does not install the extension. After an upgrade, an open
+window keeps running the previous extension, so the progress view shows a
+one-time **Progress extension updated** row naming the new version and asking
+for **Developer: Reload Window**. A manual
+`gitlab-security-progress-<version>.vsix` install is the fallback when the
+installer is not launched by the editor; the installer writes that file into
+the install directory and prints its path. The progress panel header and the status-bar
 tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
 one). The extension reads the checkout progress file
@@ -4441,9 +4794,10 @@ Those cited lines are sent once there, not repeated in `source_workflow.source`.
 After an accepted review, the result's `source_workflow` keeps only status,
 location, languages, and documentation receipts; the host already holds the
 steps and cited source from its first call.
-The file body is not returned. The host uses that cited window and does not
-open the cited file again. It opens a caller only when the result does not
-include that caller, and traces configuration and inputs. The
+The file body is not returned. The host uses that cited window and opens the
+cited file when the caller, the rest of the enclosing function, or the input
+is outside that window. It opens a caller the result does not include, and
+traces configuration and inputs. The
 false-positive `reason` is what a non-developer reads: at most 2 sentences and
 400 characters, with no path or line number. The trace stays in the other
 `source_review` fields. Neither a test filename, missing source, nor missing
@@ -4600,9 +4954,21 @@ security table at the end of the final response, not only file paths.
 
 ## Development and tests
 
-Keep transport and forms in [the MCP server](gitlab_security_mcp/server.py),
-live workflow/authorization in [the engine](gitlab_security_mcp/engine.py), and
-discovery, evidence validation and product checks in their existing helper modules.
+Keep the MCP transport, async human forms, and the progress decorator in
+[the MCP server](gitlab_security_mcp/server.py). Keep the synchronous tool
+table in [tool_commands.py](gitlab_security_mcp/tool_commands.py), the checkout
+facade in [the engine](gitlab_security_mcp/engine.py), finding decisions in
+[review/finding_assessment.py](gitlab_security_mcp/review/finding_assessment.py), and package
+resolvers in [review/package_resolvers.py](gitlab_security_mcp/review/package_resolvers.py).
+Keep the seven jobs in [workflow.py](gitlab_security_mcp/workflow.py) and the
+argument allowlist in [commands.py](gitlab_security_mcp/commands.py). Checkout
+work lives in `session/`, finding and package decisions in `review/`, human
+consent in `approval/`, editor progress in `progress/`, the software audit in
+`audit/`, GitLab reads in `gitlab/`, and manifest and release work in
+`dependencies/`. A new tool is one command row. A new package ecosystem is one
+resolver. A new finding category is one hook. There is no plugin registry.
+Discovery, evidence validation, and product checks stay in those helper
+modules.
 Helpers take only the inputs they use; package review validates evidence without
 returning a source-edit plan. Python 3.15.2 supplies `tomllib` directly.
 Retain tests for active safety contracts; remove obsolete scaffolding and tests
@@ -4749,11 +5115,11 @@ for deployment and restart differences.
 | `Ctrl+Shift+P` does not open MCP settings | It opens the Command Palette only. In VS Code use **Chat: Open Customizations > MCP Servers** or **MCP: List Servers** when available; in Cursor use Customize/MCP settings. Verify the IDE features and organization policy. |
 | `APPROVAL_UNAVAILABLE` | The host did not advertise form support or could not open the form. No new findings are dismissed by that call. Use a form-capable host or the GitLab UI; do not generate AI approval values or repeatedly reopen a declined form. |
 | No eligible false-positive assessments | Inspect `SOURCE_REVIEW_REQUIRED`, `ASSESSMENT_REQUIRED` or `ALREADY_DISMISSED` and the excluded-finding blockers. The host AI must finish source review and submit valid current evidence first; a scanner flag alone is insufficient. Do not relist or rescan merely to open approvals. |
-| `HOST_REVIEW_REQUIRED` | The calling Copilot/Cursor AI uses the cited window already in the result and submits `source_review`. It does not open that file again. It opens a caller only when the result does not include it. The visible reason is at most 2 everyday sentences and 400 characters. This is not a request for the user to analyze code. The file body is not returned. Deprecated sampling is intentionally disabled. |
+| `HOST_REVIEW_REQUIRED` | The calling Copilot/Cursor AI uses the cited window already in the result and submits `source_review`. It opens the cited file when the caller, the rest of the enclosing function, or the input is outside that window. It opens a caller the result does not include. The visible reason is at most 2 everyday sentences and 400 characters. This is not a request for the user to analyze code. The file body is not returned. Deprecated sampling is intentionally disabled. |
 | Assessment says false positive but GitLab is unchanged | Compare local `review_status` with `false_positive_approval`, `gitlab_dismissal_counts` and saved `gitlab_dismissals` verification. Only an independent read of persisted `DISMISSED` / `FALSE_POSITIVE` establishes confirmation; mutation acknowledgements alone remain unverified. Check the Vulnerability report's Dismissed/False positive filters and tracked ref, not historical scanner artifacts. Inspect unknown outcomes; never automatically retry writes. |
 | NVD returns 429/503 or times out | Review recorded errors and pacing/retry progress. Bounded retries honor shared cooldowns and `Retry-After`; long cooldowns fail explicitly. Do not bypass rate limits or treat an outage as proof of safety. |
 | Approval window opens on an unexpected monitor | Search server stderr, or `server.log` inside the run zip, for `Approval window pid=... reported diagnostics`. It names why the MCP host window could not be identified; the dialog then uses the active monitor. |
 | `Desktop task failed` or `Approval window pid=... returned unreadable output` | The background approval owner or native dialog failed. The saved form/selection status records the failure and nothing was authorized. Use the logged traceback, process ID and exit code, then reopen the form. |
 | Windows command containment cannot be established | The command fails explicitly before its suspended child resumes; owned resources are cleaned up. Inspect the error and host/job/security-policy restrictions with your administrator rather than disabling containment or launching an uncontained fallback. |
 | Cursor says a background task finished but chat could not resume | Inspect Cursor's Agent Host log, not just command logs. `AgentLoopError` / `Agent Looping Detected` means the model repeated its response. Switch models or start a new conversation and request status/report only; do not rerun pulls or clean/install blindly. Reports identify each finding by ID/location and should be displayed once without repeated rows. This MCP cannot repair Cursor's internal chat state. |
-| `SOURCE_REVIEW_REQUIRED` | Call `verify_security_finding`. Use the cited window in that result and do not open the cited file again. Open a caller only when the result does not include it. Supply the review, or reproduce, fix, and validate the source defect. The visible false-positive reason is at most 2 everyday sentences. Missing advisories are not a SAST disposition. |
+| `SOURCE_REVIEW_REQUIRED` | Call `verify_security_finding`. Use the cited window in that result. Open the cited file when the caller, the rest of the enclosing function, or the input is outside that window. Open a caller the result does not include. Supply the review, or reproduce, fix, and validate the source defect. The visible false-positive reason is at most 2 everyday sentences. Missing advisories are not a SAST disposition. |

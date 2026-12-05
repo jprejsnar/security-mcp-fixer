@@ -17,7 +17,7 @@ from gitlab_security_mcp.commands import (
     resolve_tool,
     tool_name,
 )
-from gitlab_security_mcp.manifests import (
+from gitlab_security_mcp.dependencies.manifests import (
     StackInfo,
     _read_json,
     detect_stack,

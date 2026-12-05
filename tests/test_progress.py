@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gitlab_security_mcp import progress
+from gitlab_security_mcp.progress import publish as progress
 from gitlab_security_mcp.util import atomic_write_text
 
 

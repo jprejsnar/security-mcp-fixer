@@ -17,7 +17,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from gitlab_security_mcp.commands import resolve_tool
-from gitlab_security_mcp.manifests import SKIP_DIRS, iter_files
+from gitlab_security_mcp.dependencies.manifests import SKIP_DIRS, iter_files
 from gitlab_security_mcp.util import atomic_write_text, checkout_file_id, resolve_inside
 
 logger = logging.getLogger("gitlab_security_mcp")
@@ -1154,7 +1154,7 @@ def audit_fix_rules() -> str:
     global _AUDIT_FIX_RULES_TEXT
     if _AUDIT_FIX_RULES_TEXT is None:
         _AUDIT_FIX_RULES_TEXT = (
-            files("gitlab_security_mcp")
+            files("gitlab_security_mcp.audit")
             .joinpath("software_audit_fix_rules.md")
             .read_text(encoding="utf-8")
         )
@@ -1170,7 +1170,7 @@ def audit_prompt() -> str:
     global _AUDIT_PROMPT_TEXT
     if _AUDIT_PROMPT_TEXT is None:
         _AUDIT_PROMPT_TEXT = (
-            files("gitlab_security_mcp")
+            files("gitlab_security_mcp.audit")
             .joinpath("software_audit_prompt.md")
             .read_text(encoding="utf-8")
         )

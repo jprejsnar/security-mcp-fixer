@@ -11,13 +11,13 @@ import pytest
 @pytest.fixture(autouse=True)
 def no_interactive_approval_windows(monkeypatch):
     """Keep default regressions on MCP forms; native UI integration tests opt in."""
-    monkeypatch.setattr("gitlab_security_mcp.desktop_approval.available", lambda: False)
+    monkeypatch.setattr("gitlab_security_mcp.approval.windows.available", lambda: False)
 
 
 @pytest.fixture(autouse=True)
 def isolated_progress_mirror(tmp_path_factory, monkeypatch):
     """Keep editor progress mirrors out of the developer's real home directory."""
-    from gitlab_security_mcp import progress
+    from gitlab_security_mcp.progress import publish as progress
 
     directory = tmp_path_factory.mktemp("progress-mirror")
     monkeypatch.setenv("GITLAB_SECURITY_PROGRESS_DIR", str(directory))
@@ -32,7 +32,7 @@ def isolated_log_archives(tmp_path_factory, monkeypatch):
     """Never put regression-test archives in the developer's audit reports folder."""
     directory = tmp_path_factory.mktemp("log-archives")
     monkeypatch.setattr(
-        "gitlab_security_mcp.security_artifacts.LOG_ARCHIVE_DIRECTORY", str(directory)
+        "gitlab_security_mcp.gitlab.artifacts.LOG_ARCHIVE_DIRECTORY", str(directory)
     )
     return directory
 
@@ -50,7 +50,7 @@ def corporate_dns(monkeypatch):
 @pytest.fixture(autouse=True)
 def nvd_clock(monkeypatch, tmp_path_factory):
     """Virtualize offline NVD timing and isolate the machine-wide NVD schedule."""
-    from gitlab_security_mcp import advisory
+    from gitlab_security_mcp.review import advisory
 
     now = [0.0]
     waits = []
@@ -107,7 +107,10 @@ def _close_http_clients(monkeypatch):
 
 def manager_doc_sources() -> list[str]:
     """Provide explicit manager citations for offline reviewed-package fixtures."""
-    from gitlab_security_mcp.official_docs import MANAGER_PUBLISHERS, REQUIRED_DOCS
+    from gitlab_security_mcp.review.official_docs import (
+        MANAGER_PUBLISHERS,
+        REQUIRED_DOCS,
+    )
 
     names = {name for publishers in MANAGER_PUBLISHERS.values() for name in publishers}
     return [url for name, url, _marker in REQUIRED_DOCS if name in names]
@@ -117,7 +120,7 @@ def documentation_client(pages: dict[str, str] | None = None):
     """Serve publisher markers locally so tests can authorize an edit offline."""
     import httpx
 
-    from gitlab_security_mcp.official_docs import REQUIRED_DOCS, OfficialDocs
+    from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS, OfficialDocs
 
     known = {url: marker for _name, url, marker in REQUIRED_DOCS}
     known.update(pages or {})
@@ -136,7 +139,7 @@ def approve_package_for_test(root: Path, plan: dict) -> dict:
     """Write synthetic approval and review evidence only in fixture roots."""
     import json
 
-    from gitlab_security_mcp.qualification import _check_args
+    from gitlab_security_mcp.review.qualification import _check_args
 
     manager = plan["manager"]
     if manager in {"npm", "pnpm", "yarn"}:
@@ -209,7 +212,7 @@ def approve_package_for_test(root: Path, plan: dict) -> dict:
 
 def select_release_for_test(engine, finding_id: str) -> None:
     """Provide explicit offline release evidence to tests of later workflow phases."""
-    from gitlab_security_mcp.package_releases import reviewed_selection
+    from gitlab_security_mcp.dependencies.releases import reviewed_selection
 
     plan = engine._finding(finding_id)["proposedFix"]
     plan["release_selection"] = reviewed_selection(

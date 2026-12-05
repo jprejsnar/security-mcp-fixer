@@ -59,9 +59,11 @@ REPORT_GENERATED = "REPORT_GENERATED"
 class RunState:
     """Everything one remediation run has decided so far.
 
-    The snapshot on disk is for the user to inspect. It is never reloaded,
-    so a restarted server must pass the prechecks again. Whole-checkout hash
-    maps are written as a file count and digest, not every file hash.
+    ``save`` writes an inspection snapshot. Resume does not load it. The
+    checkpoint beside it stores git blob ids for changed files, and
+    ``resolve_interrupted_run`` is the only way back into that run.
+    Whole-checkout hash maps are written as a file count and digest, not
+    every file hash.
     """
 
     status: str = "NOT_STARTED"
@@ -93,7 +95,7 @@ class RunState:
     server_version: str = __version__
 
     def save(self, repo_root: Path) -> None:
-        """Publish an inspection snapshot, not raw in-memory rollback file contents."""
+        """Publish an inspection snapshot. The resume checkpoint is separate."""
         path = repo_root / ".security-mcp" / "run-state.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         snapshot = {item.name: getattr(self, item.name) for item in fields(self)}

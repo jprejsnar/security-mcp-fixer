@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gitlab_security_mcp.commands import CommandRunner, resolve_tool
-from gitlab_security_mcp.manifests import (
+from gitlab_security_mcp.dependencies.manifests import (
     DEPENDENCY_SECTIONS,
     PackageHit,
     add_java_override,
@@ -30,9 +30,9 @@ from gitlab_security_mcp.manifests import (
     update_pom_version,
     verify_pnpm_lock_overrides,
 )
-from gitlab_security_mcp.official_docs import manager_documentation
+from gitlab_security_mcp.dependencies.versions import parse_version
+from gitlab_security_mcp.review.official_docs import manager_documentation
 from gitlab_security_mcp.util import json_object, log_unexpected, resolve_inside
-from gitlab_security_mcp.versions import parse_version
 
 _GRADLE_SHARED_VERSION_BUMP = (
     "Update shared Gradle property {key} from {installed} to {target} to align "
@@ -478,7 +478,7 @@ def apply_plan(
         )
     try:
         if plan.strategy == "config_line":
-            from gitlab_security_mcp.config_findings import apply_config_line
+            from gitlab_security_mcp.review.config_findings import apply_config_line
 
             return _applied(plan, apply_config_line(root, plan), commands)
         if plan.strategy == "image_tag":

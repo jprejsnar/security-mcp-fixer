@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from gitlab_security_mcp.manifests import (
+from gitlab_security_mcp.dependencies.manifests import (
     _pnpm_versions,
     _yarn_versions,
     add_npm_override,
@@ -80,7 +80,7 @@ def test_invalid_validation_metadata_fails_closed(tmp_path, contents):
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / "package.json").write_text(contents, encoding="utf-8")
     runner = Mock()
@@ -107,7 +107,7 @@ def test_container_validation_checks_recipe_without_running_docker(
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / DOCKERFILE_NAME).write_text(contents, encoding="utf-8")
     runner = Mock()
@@ -155,7 +155,7 @@ def test_remediation_requires_production_builds_without_unit_tests(
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult, assert_allowed
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / name).write_text(contents, encoding="utf-8")
     runner = Mock()
@@ -211,7 +211,7 @@ def test_node_build_blocks_test_hooks_and_installs_ignore_them(tmp_path, scripts
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult, assert_test_free_scripts
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     scripts = {**scripts, "test": "vitest run"}
     (tmp_path / "package.json").write_text(
@@ -271,7 +271,7 @@ def test_report_discloses_unverified_tests_even_without_validation(tmp_path):
 def test_invalid_test_metadata_returns_not_generated(tmp_path, contents):
     """Invalid test metadata returns not generated."""
     # Arrange
-    from gitlab_security_mcp.aaa import generate_aaa_test
+    from gitlab_security_mcp.dependencies.aaa import generate_aaa_test
 
     (tmp_path / "package.json").write_text(contents, encoding="utf-8")
 
@@ -294,7 +294,7 @@ def test_generated_test_publication_failure_leaves_no_partial_file(
     # Arrange
     import os
 
-    from gitlab_security_mcp.aaa import generate_aaa_test
+    from gitlab_security_mcp.dependencies.aaa import generate_aaa_test
 
     (tmp_path / "package.json").write_text(
         '{"scripts":{"test":"node --test"}}', encoding="utf-8"
@@ -362,7 +362,7 @@ def test_malformed_manifest_application_returns_failure(tmp_path, contents, stra
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.remediate import Plan, apply_plan
+    from gitlab_security_mcp.dependencies.remediate import Plan, apply_plan
 
     (tmp_path / "package.json").write_text(contents, encoding="utf-8")
     plan = Plan(
@@ -521,7 +521,7 @@ def test_pnpm_updates_existing_scoped_pins_without_bypassing_release_age(tmp_pat
     )
     (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
     workspace.write_text(original, encoding="utf-8")
-    from gitlab_security_mcp.manifests import pnpm_override_selectors
+    from gitlab_security_mcp.dependencies.manifests import pnpm_override_selectors
 
     selectors = pnpm_override_selectors(
         tmp_path, "minimatch", "11.0.4", "pnpm-workspace.yaml"
@@ -608,7 +608,7 @@ def test_pnpm_updates_existing_range_or_adds_disjoint_scope(
 ):
     """Keep the original scope or add a new selector only for the affected major."""
     # Arrange
-    from gitlab_security_mcp.manifests import pnpm_override_selectors
+    from gitlab_security_mcp.dependencies.manifests import pnpm_override_selectors
 
     manifest = "pnpm-workspace.yaml"
     workspace = tmp_path / manifest
@@ -638,7 +638,7 @@ def test_pnpm_bounded_override_covers_direct_requests_for_the_old_version(
 ):
     """Include the exact-version selector in approval only when not already covered."""
     # Arrange
-    from gitlab_security_mcp.manifests import pnpm_override_selectors
+    from gitlab_security_mcp.dependencies.manifests import pnpm_override_selectors
 
     manifest = "pnpm-workspace.yaml"
     workspace = tmp_path / manifest
@@ -661,7 +661,7 @@ def test_pnpm_bounded_override_covers_direct_requests_for_the_old_version(
 def test_pnpm_rejects_changed_scope_after_approval(tmp_path):
     """A newly added selector invalidates the previously reviewed scope."""
     # Arrange
-    from gitlab_security_mcp.manifests import pnpm_override_selectors
+    from gitlab_security_mcp.dependencies.manifests import pnpm_override_selectors
 
     workspace = tmp_path / "pnpm-workspace.yaml"
     (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
@@ -775,7 +775,7 @@ def test_pnpm_lock_override_verification_accepts_registry_port_in_flow_mapping(
 ):
     """Parse pnpm's lockfile syntax when a registry URL contains a port."""
     # Arrange
-    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+    from gitlab_security_mcp.dependencies.manifests import verify_pnpm_lock_overrides
 
     (tmp_path / "pnpm-lock.yaml").write_text(
         "overrides:\n"
@@ -813,7 +813,7 @@ def test_pnpm_lock_override_checks_workspace_and_boot_documents(
 ):
     """Use the workspace for override proof without ignoring a vulnerable boot copy."""
     # Arrange
-    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+    from gitlab_security_mcp.dependencies.manifests import verify_pnpm_lock_overrides
 
     lockfile = "pnpm-lock.yaml"
     (tmp_path / lockfile).write_text(
@@ -841,7 +841,7 @@ def test_pnpm_lock_override_checks_workspace_and_boot_documents(
 def test_pnpm_lock_override_must_resolve_the_approved_target(tmp_path):
     """A lockfile entry for an unused selector does not prove a package update."""
     # Arrange
-    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+    from gitlab_security_mcp.dependencies.manifests import verify_pnpm_lock_overrides
 
     (tmp_path / "pnpm-lock.yaml").write_text(
         "overrides:\n  cross-spawn@7.1.2: 7.1.2\npackages:\n  cross-spawn@6.0.0: {}\n",
@@ -866,7 +866,7 @@ def test_pnpm_lock_override_must_resolve_the_approved_target(tmp_path):
 def test_pnpm_lock_override_rejects_reported_version_even_when_target_exists(tmp_path):
     """A target used elsewhere does not prove that the finding was fixed."""
     # Arrange
-    from gitlab_security_mcp.manifests import verify_pnpm_lock_overrides
+    from gitlab_security_mcp.dependencies.manifests import verify_pnpm_lock_overrides
 
     (tmp_path / "pnpm-lock.yaml").write_text(
         "overrides:\n  cross-spawn@7: 7.1.2\n"
@@ -999,7 +999,7 @@ def test_maven_and_gradle_builds_are_both_validated(tmp_path):
     """Run Maven and Gradle checks when the checkout contains both."""
     # Arrange
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / "pom.xml").write_text("<project></project>", encoding="utf-8")
     (tmp_path / "build.gradle").write_text("plugins { id 'java' }\n", encoding="utf-8")
@@ -1043,7 +1043,7 @@ def test_nested_java_validation_uses_component_and_available_wrapper(
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult, assert_allowed
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     component = tmp_path / "services" / "backend"
     component.mkdir(parents=True)
@@ -1102,7 +1102,7 @@ def test_java_reactors_build_once_without_hiding_independent_projects(
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     component = tmp_path / "backend"
     child = component / "api"
@@ -1159,7 +1159,7 @@ def test_gradle_catalog_policy_checks_use_build_root_and_nested_wrapper(tmp_path
     from unittest.mock import Mock
 
     from gitlab_security_mcp.commands import CommandResult
-    from gitlab_security_mcp.qualification import run_checks
+    from gitlab_security_mcp.review.qualification import run_checks
 
     component = tmp_path / "backend"
     catalog_dir = component / "gradle"
@@ -1200,7 +1200,7 @@ def test_java_discovery_does_not_hide_cyclic_maven_reactors(tmp_path):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     for name, module in (("a", "../b"), ("b", "../a"), ("independent", None)):
         directory = tmp_path / name
@@ -1223,7 +1223,10 @@ def test_java_discovery_does_not_hide_cyclic_maven_reactors(tmp_path):
 def test_gradle_plugin_version_updates_one_declaration(tmp_path):
     """Bump one Gradle plugin and leave a neighboring plugin unchanged."""
     # Arrange
-    from gitlab_security_mcp.manifests import locate_package, update_gradle_version
+    from gitlab_security_mcp.dependencies.manifests import (
+        locate_package,
+        update_gradle_version,
+    )
 
     settings = tmp_path / "settings.gradle.kts"
     settings.write_text(

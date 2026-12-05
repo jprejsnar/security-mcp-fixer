@@ -11,9 +11,9 @@ import pytest
 from mcp.types import ClientCapabilities
 
 from gitlab_security_mcp import server, workflow
+from gitlab_security_mcp.audit.software_audit import project_file_name
 from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.report import render
-from gitlab_security_mcp.software_audit import project_file_name
 from gitlab_security_mcp.state import RunState
 
 DOCKERFILE_NAME = "Dockerfile"
@@ -950,6 +950,67 @@ def test_mcp_remediation_requires_human_permission(tmp_path, monkeypatch, operat
     work.assert_not_called()
 
 
+def test_approved_package_selection_names_qualify_package_update(tmp_path, monkeypatch):
+    """An approved package id names the qualification tool."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=workflow.JOB_PACKAGES)
+    candidates = engine.fix_selection_candidates()["candidates"]
+
+    # Act
+    result = engine.record_fix_selection(candidates, ["one"], "APPROVED")
+
+    # Assert
+    assert result["status"] == "APPROVED"
+    assert result["next_tool"] == server._TOOL_QUALIFY_PACKAGE_UPDATE
+
+
+def test_approved_source_selection_has_no_next_tool(tmp_path, monkeypatch):
+    """An approved source id leaves the host to edit and names no tool."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=workflow.JOB_SOURCE)
+    candidates = engine.fix_selection_candidates()["candidates"]
+
+    # Act
+    result = engine.record_fix_selection(candidates, ["source"], "APPROVED")
+
+    # Assert
+    assert result["status"] == "APPROVED"
+    assert "next_tool" not in result
+    assert result["message"] == server._SOURCE_FIX_HANDOFF_MESSAGE
+
+
+def test_list_before_the_run_names_run_prechecks(tmp_path):
+    """A listing before prechecks names run_prechecks."""
+    # Arrange
+    engine = Engine(tmp_path, gitlab=Mock(), advisory=Mock())
+
+    # Act
+    result = engine.list_security_findings()
+
+    # Assert
+    assert result["status"] == "ERROR"
+    assert result["reason"] == workflow._REASON_BRANCH_NOT_CREATED
+    assert result["next_tool"] == server._TOOL_RUN_PRECHECKS
+
+
+def test_branch_after_precheck_names_pull_main_twice(tmp_path):
+    """A branch attempt after prechecks and before pulls names the pull tool."""
+    # Arrange
+    engine = Engine(tmp_path, gitlab=Mock(), advisory=Mock())
+    engine.state.status = workflow._STATUS_PRECHECK_PASSED
+
+    # Act
+    result = engine.create_security_branch()
+
+    # Assert
+    assert result["status"] == "BRANCH_CREATION_FAILED"
+    assert result["reason"] == workflow._REASON_PULLS_NOT_SUCCEEDED
+    assert (
+        result["next_tool"]
+        == workflow._PRECHECK_NEXT_TOOL[workflow._STATUS_PRECHECK_PASSED]
+    )
+
+
 def test_selection_allows_only_selected_findings_and_rejects_identity_changes(
     tmp_path, monkeypatch
 ):
@@ -1346,7 +1407,7 @@ def test_native_selection_releases_host_request_and_records_only_human_choices(
         )
         task = server._desktop_fix_selection_tasks[result["request_id"]]
         assert result["status"] == "AWAITING_HUMAN"
-        assert result["next_tool"] == "wait_for_human"
+        assert result["next_tool"] == server._NATIVE_SELECTION_HANDOFF_TOOL
         assert not task.done()
         assert (
             server.apply_minimal_fix("one", str(tmp_path))["status"] == "AWAITING_HUMAN"
@@ -1760,7 +1821,7 @@ def test_native_mcp_selection_edits_only_the_chosen_image(repo, monkeypatch):
     from mcp.shared.memory import create_client_server_memory_streams
     from mcp.types import ElicitRequestFormParams, ElicitResult
 
-    from gitlab_security_mcp.advisory import AdvisoryLookup
+    from gitlab_security_mcp.review.advisory import AdvisoryLookup
     from tests.conftest import documentation_client
     from tests.test_engine import HybridRunner
 

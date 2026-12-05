@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from gitlab_security_mcp.security_artifacts import review_security_artifacts
+from gitlab_security_mcp.gitlab.artifacts import review_security_artifacts
 
 
 @pytest.fixture
@@ -13,7 +13,7 @@ def server_spool(tmp_path, monkeypatch):
     path = tmp_path / "server-spool.log"
     path.write_bytes(b"")
     monkeypatch.setattr(
-        "gitlab_security_mcp.security_artifacts.server_log_snapshot",
+        "gitlab_security_mcp.gitlab.artifacts.server_log_snapshot",
         lambda: (path, path.stat().st_size),
     )
     return path
@@ -154,13 +154,13 @@ def test_run_logs_are_archived_then_removed_from_the_checkout(
     from datetime import UTC, datetime
     from pathlib import Path
 
-    from gitlab_security_mcp.security_artifacts import archive_run_logs
+    from gitlab_security_mcp.gitlab.artifacts import archive_run_logs
     from gitlab_security_mcp.util import checkout_file_id
 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(
-        "gitlab_security_mcp.security_artifacts.LOG_ARCHIVE_DIRECTORY",
+        "gitlab_security_mcp.gitlab.artifacts.LOG_ARCHIVE_DIRECTORY",
         str(home / "softwareSecurityAuditReports"),
     )
     root = tmp_path / "checkout"
@@ -239,12 +239,12 @@ def test_archive_includes_the_server_diagnostic_log(
     import zipfile
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp.security_artifacts import archive_run_logs
+    from gitlab_security_mcp.gitlab.artifacts import archive_run_logs
 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(
-        "gitlab_security_mcp.security_artifacts.LOG_ARCHIVE_DIRECTORY",
+        "gitlab_security_mcp.gitlab.artifacts.LOG_ARCHIVE_DIRECTORY",
         str(home / "softwareSecurityAuditReports"),
     )
     server_log = (
@@ -271,7 +271,7 @@ def test_archive_skips_reports_left_by_an_earlier_run(tmp_path, server_spool):
     import zipfile
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp.security_artifacts import archive_run_logs
+    from gitlab_security_mcp.gitlab.artifacts import archive_run_logs
 
     reports = tmp_path / ".security-mcp" / "reports"
     reports.mkdir(parents=True)
@@ -310,7 +310,7 @@ def test_archive_retries_merge_all_nested_logs_into_one_zip(tmp_path, server_spo
     from datetime import UTC, datetime
     from pathlib import Path
 
-    from gitlab_security_mcp.security_artifacts import archive_run_logs
+    from gitlab_security_mcp.gitlab.artifacts import archive_run_logs
 
     metadata = tmp_path / ".security-mcp"
     nested = metadata / "tools" / "build"
@@ -353,7 +353,8 @@ def test_archive_streams_a_fixed_server_log_prefix_in_bounded_chunks(
     from pathlib import Path
     from unittest.mock import Mock
 
-    from gitlab_security_mcp import security_artifacts, util
+    from gitlab_security_mcp import util
+    from gitlab_security_mcp.gitlab import artifacts as security_artifacts
 
     payload = ("trace-\u00e9\n" * 30000).encode("utf-8")
     server_spool.write_bytes(payload)
@@ -416,7 +417,7 @@ def test_server_spool_failure_preserves_all_checkout_logs(
     # Arrange
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp import security_artifacts
+    from gitlab_security_mcp.gitlab import artifacts as security_artifacts
 
     metadata = tmp_path / ".security-mcp"
     metadata.mkdir()
@@ -449,7 +450,7 @@ def test_archive_failure_preserves_checkout_logs(tmp_path, monkeypatch, failure)
     # Arrange
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp import security_artifacts
+    from gitlab_security_mcp.gitlab import artifacts as security_artifacts
 
     metadata = tmp_path / ".security-mcp"
     metadata.mkdir()
@@ -479,7 +480,7 @@ def test_archive_tolerates_live_progress_updates_while_zipping(tmp_path, monkeyp
     # Arrange
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp import security_artifacts
+    from gitlab_security_mcp.gitlab import artifacts as security_artifacts
 
     monkeypatch.setattr(security_artifacts.Path, "home", lambda: tmp_path)
     metadata = tmp_path / ".security-mcp"
@@ -514,7 +515,8 @@ def test_archive_copies_only_this_checkouts_run_from_the_shared_spool(
     import zipfile
     from datetime import UTC, datetime
 
-    from gitlab_security_mcp import security_artifacts, util
+    from gitlab_security_mcp import util
+    from gitlab_security_mcp.gitlab import artifacts as security_artifacts
 
     other, checkout = tmp_path / "other", tmp_path / "checkout"
     other.mkdir()

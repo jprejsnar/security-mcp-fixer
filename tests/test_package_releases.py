@@ -9,15 +9,15 @@ import httpx
 import pytest
 
 from gitlab_security_mcp import server
-from gitlab_security_mcp.advisory import AdvisoryLookup
-from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.package_releases import (
+from gitlab_security_mcp.dependencies.releases import (
     release_catalog,
     reviewed_selection,
     stable_versions,
 )
-from gitlab_security_mcp.qualification import reviewed_license_policy
+from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.report import render
+from gitlab_security_mcp.review.advisory import AdvisoryLookup
+from gitlab_security_mcp.review.qualification import reviewed_license_policy
 from tests.conftest import documentation_client, manager_doc_sources
 
 _TEST_WAIT_SECONDS = 5
@@ -81,7 +81,7 @@ def test_catalogs_select_latest_stable_across_major_versions(
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(
-        "gitlab_security_mcp.package_releases.httpx.Client", lambda **_: client
+        "gitlab_security_mcp.dependencies.releases.httpx.Client", lambda **_: client
     )
 
     # Act
@@ -108,10 +108,12 @@ def test_registry_failure_never_falls_back_to_an_advisory_floor(monkeypatch, fai
         )
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.package_releases.httpx.Client", lambda **_: client
+        "gitlab_security_mcp.dependencies.releases.httpx.Client", lambda **_: client
     )
     if failure == "oversize":
-        monkeypatch.setattr("gitlab_security_mcp.package_releases.MAX_RELEASE_BYTES", 1)
+        monkeypatch.setattr(
+            "gitlab_security_mcp.dependencies.releases.MAX_RELEASE_BYTES", 1
+        )
 
     # Act
     with pytest.raises((ValueError, httpx.HTTPStatusError)):
@@ -138,10 +140,10 @@ def test_large_npm_history_uses_compact_catalog_without_dropping_stable_versions
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(
-        "gitlab_security_mcp.package_releases.httpx.Client", lambda **_: client
+        "gitlab_security_mcp.dependencies.releases.httpx.Client", lambda **_: client
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.package_releases.MAX_RELEASE_BYTES",
+        "gitlab_security_mcp.dependencies.releases.MAX_RELEASE_BYTES",
         _CATALOG_TEST_LIMIT_BYTES,
     )
 

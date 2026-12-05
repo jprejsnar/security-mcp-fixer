@@ -5,9 +5,13 @@ import hashlib
 import httpx
 import pytest
 
-from gitlab_security_mcp.config_findings import config_kind
 from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.official_docs import _MAX_BODY, REQUIRED_DOCS, OfficialDocs
+from gitlab_security_mcp.review.config_findings import config_kind
+from gitlab_security_mcp.review.official_docs import (
+    _MAX_BODY,
+    REQUIRED_DOCS,
+    OfficialDocs,
+)
 from tests.conftest import documentation_client
 
 _NGINX_CORE = "https://nginx.org/en/docs/http/ngx_http_core_module.html"
@@ -439,7 +443,7 @@ def test_apply_reads_documentation_again_before_writing(tmp_path):
 def test_image_edit_waits_for_documentation_and_does_not_write_on_failure(repo):
     """Keep a vulnerable image tag when publisher pages are unavailable."""
     # Arrange
-    from gitlab_security_mcp.advisory import AdvisoryLookup
+    from gitlab_security_mcp.review.advisory import AdvisoryLookup
 
     (repo / "Dockerfile").write_text("FROM nginx:1.25.1\n", encoding="utf-8")
     finding = {
@@ -623,7 +627,7 @@ def _apk_finding(line, **extra):
 
 def _resolver(calls, versions=None, error=None):
     """Record each Alpine lookup request and return fixed current versions."""
-    from gitlab_security_mcp.alpine_packages import AlpineLookupError, ApkPins
+    from gitlab_security_mcp.dependencies.alpine import AlpineLookupError, ApkPins
 
     def resolve(image, pinned, names):
         """Answer like AlpinePackages.latest without network access."""
@@ -700,7 +704,10 @@ def test_kics_unpinned_apk_is_pinned_to_the_current_alpine_version(tmp_path):
 def test_apk_options_chains_and_existing_constraints_are_respected(tmp_path, quote):
     """Pin every bare package across lines without touching option values or pins."""
     # Arrange
-    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+    from gitlab_security_mcp.review.config_findings import (
+        apply_config_line,
+        assess_config,
+    )
 
     text = (
         "ARG CURL_VERSION=8.0.0-r0\r\n"
@@ -740,7 +747,7 @@ def test_apk_options_chains_and_existing_constraints_are_respected(tmp_path, quo
 def test_stage_chain_supplies_root_image_and_inherited_pins(tmp_path):
     """Resolve FROM <stage> to its root image and carry that stage's exact pins."""
     # Arrange
-    from gitlab_security_mcp.config_findings import assess_config
+    from gitlab_security_mcp.review.config_findings import assess_config
 
     (tmp_path / "Dockerfile").write_text(
         "FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS base\n"
@@ -779,7 +786,10 @@ def test_stage_chain_supplies_root_image_and_inherited_pins(tmp_path):
 def test_apk_version_arguments_are_stage_local_and_avoid_collisions(tmp_path):
     """Keep pre-existing arguments and distinguish normalized package names."""
     # Arrange
-    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+    from gitlab_security_mcp.review.config_findings import (
+        apply_config_line,
+        assess_config,
+    )
 
     text = (
         "ARG FOO_BAR_VERSION=old\n"
@@ -817,7 +827,10 @@ def test_apk_version_arguments_are_stage_local_and_avoid_collisions(tmp_path):
 def test_apk_argument_collision_after_review_rejects_the_whole_edit(tmp_path):
     """Reject a new variable introduced after the planned edit was reviewed."""
     # Arrange
-    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+    from gitlab_security_mcp.review.config_findings import (
+        apply_config_line,
+        assess_config,
+    )
 
     path = tmp_path / "Dockerfile"
     path.write_text("FROM alpine:3.24\nRUN apk add wget\n", encoding="utf-8")
@@ -840,7 +853,7 @@ def test_apk_argument_collision_after_review_rejects_the_whole_edit(tmp_path):
 def test_apk_finding_inside_heredoc_is_not_rewritten(tmp_path):
     """A shell heredoc body is not a sequence of Dockerfile instructions."""
     # Arrange
-    from gitlab_security_mcp.config_findings import assess_config
+    from gitlab_security_mcp.review.config_findings import assess_config
 
     text = "FROM alpine:3.24\nRUN <<EOF\nRUN apk add wget\nEOF\n"
     (tmp_path / "Dockerfile").write_text(text, encoding="utf-8")
@@ -884,7 +897,7 @@ def test_apk_finding_inside_heredoc_is_not_rewritten(tmp_path):
 def test_ambiguous_apk_instructions_are_never_rewritten(tmp_path, run, reason):
     """Keep manual review whenever the packages cannot be identified exactly."""
     # Arrange
-    from gitlab_security_mcp.config_findings import assess_config
+    from gitlab_security_mcp.review.config_findings import assess_config
 
     (tmp_path / "Dockerfile").write_text(f"FROM alpine:3.24\n{run}\n", encoding="utf-8")
     calls = []
@@ -908,7 +921,7 @@ def test_apk_pinning_requires_the_kics_rule_and_exact_alpine_evidence(
 ):
     """Ignore other Dockerfile rules, odd escapes and unproven Alpine branches."""
     # Arrange
-    from gitlab_security_mcp.config_findings import assess_config
+    from gitlab_security_mcp.review.config_findings import assess_config
 
     prefix = "# escape=`\n" if variant == "escape" else ""
     (tmp_path / "Dockerfile").write_text(
@@ -954,7 +967,10 @@ def test_apk_pinning_requires_the_kics_rule_and_exact_alpine_evidence(
 def test_multi_line_config_plan_is_all_or_nothing(tmp_path):
     """A stale second line blocks the whole edit instead of half-applying it."""
     # Arrange
-    from gitlab_security_mcp.config_findings import apply_config_line, assess_config
+    from gitlab_security_mcp.review.config_findings import (
+        apply_config_line,
+        assess_config,
+    )
 
     path = tmp_path / "Dockerfile"
     path.write_text(

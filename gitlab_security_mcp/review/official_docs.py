@@ -575,7 +575,7 @@ def publisher_names_for(finding: dict) -> tuple[str, ...]:
     Import the language map here so documentation loading does not cycle
     through the source-review module that already imports this one.
     """
-    from gitlab_security_mcp.source_findings import config_kind, source_languages
+    from gitlab_security_mcp.review.source_findings import config_kind, source_languages
 
     selected: set[str] = set()
     for relative in _cited_paths(finding):

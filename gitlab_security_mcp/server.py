@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -21,33 +20,37 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from time import gmtime, monotonic
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from mcp.server import MCPServer
-from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
-from mcp.server.elicitation import (
-    AcceptedElicitation,
-    CancelledElicitation,
-    DeclinedElicitation,
-    ElicitationResult,
-    render_elicitation_schema,
-)
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
-    ElicitRequest,
-    ElicitRequestFormParams,
-    ElicitResult,
     InputRequiredResult,
     TextContent,
     ToolAnnotations,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import BaseModel, Field, WithJsonSchema, create_model
+from pydantic import BaseModel, Field
 
-from gitlab_security_mcp import __version__, desktop_approval, workflow
+import gitlab_security_mcp.approval.forms as approval_forms
+import gitlab_security_mcp.audit.delivery as audit_delivery
+import gitlab_security_mcp.progress.host as progress_host
+import gitlab_security_mcp.progress.run_recovery as run_recovery
+from gitlab_security_mcp import __version__, workflow
+from gitlab_security_mcp.approval import windows as desktop_approval
+from gitlab_security_mcp.audit.software_audit import (
+    append_coverage_appendix,
+    audit_candidate_notes,
+    audit_coverage_gaps,
+    audit_inventory,
+    choice_labels,
+    normalize_choice,
+    project_file_name,
+    record_audit_coverage,
+)
 from gitlab_security_mcp.commands import (
     contain_for_lifetime,
     lifetime_creationflags,
@@ -60,45 +63,25 @@ from gitlab_security_mcp.engine import (
     _workspace_checkout,
 )
 from gitlab_security_mcp.fanout import map_ordered
-from gitlab_security_mcp.progress import publish as publish_editor_progress
-from gitlab_security_mcp.progress_extension import (
-    install_progress_extension,
+from gitlab_security_mcp.gitlab.artifacts import archive_run_logs, run_log_files
+from gitlab_security_mcp.progress.extension import (
+    leave_owning_editor_directory,
     reload_required_version,
 )
+from gitlab_security_mcp.progress.publish import publish as publish_editor_progress
 from gitlab_security_mcp.report import (
     current_report_names,
     has_unresolved_package_updates,
     write_unresolved_report,
 )
-from gitlab_security_mcp.security_artifacts import archive_run_logs, run_log_files
-from gitlab_security_mcp.software_audit import (
-    CHECKLIST_CATEGORIES,
-    REVIEW_PHASES,
-    append_coverage_appendix,
-    audit_candidate_notes,
-    audit_coverage_gaps,
-    audit_fix_rules,
-    audit_format_issues,
-    audit_has_no_findings,
-    audit_inventory,
-    audit_items,
-    audit_report_is_draft,
-    audit_report_path,
-    choice_labels,
-    forced_high_risk,
-    generated_paths,
-    normalize_choice,
-    persist_audit_draft,
-    project_file_name,
-    record_audit_coverage,
-    render_audit_prompt,
-)
-from gitlab_security_mcp.source_findings import (
+from gitlab_security_mcp.review.source_findings import (
+    _CITED_WINDOW_BODY,
+    _CITED_WINDOW_INSTRUCTION,
     SourceEvidence,
     SourceReview,
     cited_lines,
 )
-from gitlab_security_mcp.state import REPORT_GENERATED, RunState
+from gitlab_security_mcp.state import REPORT_GENERATED
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     attach_server_log,
@@ -110,7 +93,6 @@ from gitlab_security_mcp.util import (
     logged_lock,
     redact,
 )
-from gitlab_security_mcp.versions import is_major_upgrade
 from gitlab_security_mcp.workflow import (
     JOB_AUDIT,
     JOB_COUNT,
@@ -121,6 +103,112 @@ from gitlab_security_mcp.workflow import (
     JOB_REPORT,
     JOB_SOURCE,
 )
+
+# progress/host.py, progress/run_recovery.py, and the other moved modules read these
+# bindings from this module. The tuple keeps an import a test patches here.
+_SERVER_BRIDGE = (
+    CONTAINER_PACKAGE_IDENTITY,
+    CallToolResult,
+    Field,
+    InputRequiredResult,
+    JOB_COUNT,
+    JOB_PACKAGES,
+    JOB_PRECHECKS,
+    JOB_SOURCE,
+    MCPError,
+    PROGRESS_PUBLISH_FAILURES,
+    Path,
+    REPORT_GENERATED,
+    TextContent,
+    UTC,
+    _workspace_checkout,
+    asyncio,
+    audit_candidate_notes,
+    audit_inventory,
+    choice_labels,
+    contain_for_lifetime,
+    contextlib,
+    datetime,
+    deepcopy,
+    deque,
+    desktop_approval,
+    json,
+    lifetime_creationflags,
+    log_ai_tokens,
+    log_tool_catalog,
+    log_unexpected,
+    normalize_choice,
+    os,
+    progress_sink,
+    project_file_name,
+    publish_editor_progress,
+    reload_required_version,
+    subprocess,
+    sys,
+    threading,
+    uuid4,
+    workflow,
+)
+
+_MODERN_ELICITATION_PROTOCOL = approval_forms._MODERN_ELICITATION_PROTOCOL
+_FORM_FIX_SELECTION = approval_forms._FORM_FIX_SELECTION
+_FORM_FALSE_POSITIVE = approval_forms._FORM_FALSE_POSITIVE
+_FORM_AUDIT_CONSENT = approval_forms._FORM_AUDIT_CONSENT
+_FORM_AUDIT_CHOICE = approval_forms._FORM_AUDIT_CHOICE
+_FORM_AUDIT_ITEMS = approval_forms._FORM_AUDIT_ITEMS
+_LEGACY_FORM_REQUEST = approval_forms._LEGACY_FORM_REQUEST
+_checkbox_model = approval_forms._checkbox_model
+_checked = approval_forms._checked
+_form_supported = approval_forms._form_supported
+_modern_protocol = approval_forms._modern_protocol
+_bound_form_request = approval_forms._bound_form_request
+_minted_form = approval_forms._minted_form
+_fix_form_response = approval_forms._fix_form_response
+_fix_choice_text = approval_forms._fix_choice_text
+_resume_desktop_workflow = approval_forms._resume_desktop_workflow
+_finish_desktop_fix_selection = approval_forms._finish_desktop_fix_selection
+_native_selection_handoff = approval_forms._native_selection_handoff
+_open_fix_selection = approval_forms._open_fix_selection
+_approval_result = approval_forms._approval_result
+_interrupt_desktop_startup = approval_forms._interrupt_desktop_startup
+_finish_desktop_approval = approval_forms._finish_desktop_approval
+_finish_audit_approval = approval_forms._finish_audit_approval
+_open_audit_approval = approval_forms._open_audit_approval
+_ask_software_audit_choice = approval_forms._ask_software_audit_choice
+_ask_audit_items = approval_forms._ask_audit_items
+_audit_request_is_current = approval_forms._audit_request_is_current
+SoftwareAuditChoice = approval_forms.SoftwareAuditChoice
+SoftwareAuditConsent = approval_forms.SoftwareAuditConsent
+AuditReviewedFile = audit_delivery.AuditReviewedFile
+AuditCandidateLine = audit_delivery.AuditCandidateLine
+AuditFileReceipt = audit_delivery.AuditFileReceipt
+AuditGeneratedExclusion = audit_delivery.AuditGeneratedExclusion
+SoftwareAuditProgress = audit_delivery.SoftwareAuditProgress
+_audit_revision = audit_delivery._audit_revision
+_audit_project_name = audit_delivery._audit_project_name
+_compact_audit = audit_delivery._compact_audit
+_prompt_pending = audit_delivery._prompt_pending
+_mark_prompt_delivered = audit_delivery._mark_prompt_delivered
+_include_saved_prompt = audit_delivery._include_saved_prompt
+_first_prompt_delivery = audit_delivery._first_prompt_delivery
+_deliver_report_notes_once = audit_delivery._deliver_report_notes_once
+_deliver_compact_audit = audit_delivery._deliver_compact_audit
+_deliver_fix_rules = audit_delivery._deliver_fix_rules
+_software_audit_blocked = audit_delivery._software_audit_blocked
+_audit_folder = audit_delivery._audit_folder
+_audit_module = audit_delivery._audit_module
+_audit_batch = audit_delivery._audit_batch
+_audit_sources = audit_delivery._audit_sources
+_audit_batch_handoff = audit_delivery._audit_batch_handoff
+_audit_report_guide = audit_delivery._audit_report_guide
+_audit_review_handoff = audit_delivery._audit_review_handoff
+_show_audit_prompt = audit_delivery._show_audit_prompt
+_software_audit_result = audit_delivery._software_audit_result
+_audit_fix_from_report = audit_delivery._audit_fix_from_report
+_software_audit_fix = audit_delivery._software_audit_fix
+_report_format_issues = audit_delivery._report_format_issues
+_record_audit_result = audit_delivery._record_audit_result
+
 
 _RAISE_UNEXPECTED_WORKFLOW_JOB = "Unexpected workflow job"
 _RAISE_THE_HUMAN_FIX_SELECTION_RESPONSE_DOES_NOT_MATCH = (
@@ -133,12 +221,6 @@ _REASON_AUDIT_ARGUMENTS_ARE_NOT_HUMAN_CONSENT = (
     "Audit consent and finding selection come only from the human form. "
     "A tool argument cannot start a scan or authorize a fix."
 )
-_MODERN_ELICITATION_PROTOCOL = "2026-07-28"
-_FORM_FIX_SELECTION = "fix_selection"
-_FORM_FALSE_POSITIVE = "false_positive_approval"
-_FORM_AUDIT_CONSENT = "audit_consent"
-_FORM_AUDIT_CHOICE = "audit_choice"
-_FORM_AUDIT_ITEMS = "audit_items"
 _LOG_MODERN_FORM_HAS_NO_BACKGROUND_CHANNEL = (
     "A modern human form cannot be delivered from a finished desktop handoff"
 )
@@ -223,45 +305,33 @@ If any tool returns PRIOR_RUN_INTERRUPTED, a run was cut off when the IDE
 closed or crashed: ask the user once whether to continue or abort it, then call
 resolve_interrupted_run with that answer. After RUN_RESUMED call its next_tool;
 after PRIOR_RUN_ABORTED the user can start a new run.
-A request to run gitlab-security on this repo uses seven sequential jobs:
-1. Pre-checks: run_prechecks, pull_main_twice, create_security_branch.
-2. Download: call list_security_findings only after create_security_branch
-   returns BRANCH_CREATED.
-3. Package updates: call select_package_version for each package_finding_ids
-   entry; send the initial calls in parallel when the host supports it. The
-   server bounds verification concurrency and assesses unverified dependency
-   findings, then
-   select_security_fixes shows only frontend/backend package updates. Execute
-   only human selections and validate before complete_security_run.
-4. False positives: finish source/finding verification, then offer separate
-   unchecked dismissal boxes with the evidence-backed reasons uploaded to GitLab.
-5. GitLab source fixes: a NEW unchecked select_security_fixes form shows only
-   source/config findings. Fix only selected IDs, then complete_security_run with
-   code_results=[{id,status:fixed|failed,reason}]. Leave validation empty. The
-   server runs the production build and records it. Do not run that build or
-   paste its log. For a container-package recipe update use status=applied_unverified
-   and describe recipe validation instead. Never build container images locally.
-   Failed attempts need the real blocker. Empty validation is only for this job.
-6. Ask the human YES/NO before a deep-dive software audit. No means skip the
-   audit, not the final report. Yes generates the complete coverage-checked report,
-   THEN opens unchecked audit-fix boxes. Follow audit_prompt for the review.
-   A fixed audit item needs code_results validation: the check that failed before
-   the change and passed after it. Do not leave that validation empty, and do not
-   substitute the job 5 production build. Send current item/stage via progress.message.
-7. Generate and display the final unresolved-remediation Markdown, including
-   package current/target versions and blockers, plus unsuccessful code attempts.
-   For SQE diagnostics, share the generated log_archive.path if archived, not
-   a ZIP of the checkout's .security-mcp folder.
-Use complete_security_run to advance one job at a time; it returns the next
-handoff. Never combine package and source selections or overlap jobs.
+Follow each tool result's next_tool. When next_tool is present it is one
+registered tool. When it is absent, do the work named by that result's status
+and message.
+Do not start a later job before it, combine package and source selections, or
+overlap jobs. Source-fix code_results leave validation empty. The server runs
+the production build and records it. Do not run that build or paste its log.
+A container-package recipe update uses status=applied_unverified and describes
+recipe validation. Never build container images locally. Failed attempts need
+the real blocker. Empty validation is only for that source job.
+A fixed audit item's code_results include validation: the check that failed
+before the change and passed after it. Do not leave that validation empty, and
+do not substitute the source-job production build. Send the current item or
+stage via progress.message.
+The final handoff displays the unresolved-remediation Markdown, including
+package current/target versions, blockers, and unsuccessful code attempts.
+For SQE diagnostics, share the generated log_archive.path if archived, not
+a ZIP of the checkout's .security-mcp folder.
 A precheck, branch,
 or execution blocker stops edits, not reporting. A package with no safe release
 stays unresolved; continue other findings, save reports, and offer the audit.
 Each tool description is the procedure for that step.
 Call verify_security_finding only for ids a FINDING_REVIEW_REQUIRED result
-   lists; the server verifies package findings itself. The cited file is in that
-   result. Do not open it again. Open a caller only when the result does not
-   include it. A false-positive reason is at most
+   lists; the server verifies package findings itself. That list does not include
+   the cited lines. verify_security_finding returns the cited line and a
+   surrounding window, not the whole file. Open the cited file when the caller,
+   the rest of the enclosing function, or the input is outside that window.
+   A false-positive reason is at most
    2 everyday sentences about why the warning does not apply.
 For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    select_package_version to read the public stable-release catalog, then again
@@ -304,7 +374,8 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    caller_breakages_found:false,migration_sources:[official HTTPS URLs],
    api_comparison,caller_assessment,dependency_assessment,
    reviewed_files:[{path,assessment}]}. Do not send sha256; the server hashes
-   each path.
+   each path. Omit ecosystem, package, and target on a qualification review.
+   The server copies them from the selected plan. A different value is rejected.
 After the human selects, call qualify_package_update for each selected package
 update, apply_minimal_fix for each selected eligible fix with no build between
 package edits, and run_validation_matrix once for that package batch, only
@@ -312,7 +383,7 @@ when the server has handed off manual package editing. The Windows form runs
 all three steps itself; never call them for that batch. generate_aaa_test applies
 only to a selected supported base-image change in the source/config job.
 Call complete_security_run after each approved batch, even when every finding
-    is blocked or no fix is selected. Follow the seven jobs above; source
+    is blocked or no fix is selected. Follow the returned next_tool. Source
     selection follows false-positive review. Audit generation needs human consent.
 If you cannot complete package review and no selection exists, call
     complete_security_run with defer_package_updates=true. Report the package
@@ -485,7 +556,10 @@ _AUDIT_BATCH_MAX_FILES = 25
 _AUDIT_BATCH_MAX_BYTES = 60_000
 # A folder with fewer files may share a batch with the next folder of the same module.
 _AUDIT_BATCH_MIN_FILES = 4
-_LOG_AUDIT_BATCH_UNSIZED = "Audit batch sizing could not stat %d inventory file(s) under %s; counted them as empty"
+_LOG_AUDIT_BATCH_UNSIZED = (
+    "Audit batch sizing could not stat %d inventory file(s) under %s; "
+    "counted them as empty: %s"
+)
 _MAX_DETAIL_MESSAGE = 500
 _PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS = 2
 _UNKNOWN_EXCEPTION_TYPE = "unknown"
@@ -541,9 +615,10 @@ _LOG_SHUTDOWN_FINISHED = "MCP shutdown finished"
 _LOG_SHUTDOWN_TASK_FAILED = "Owned background task failed during MCP shutdown"
 _TOOL_RUN_PRECHECKS = "run_prechecks"
 _TOOL_PULL_MAIN_TWICE = "pull_main_twice"
-_PRECHECK_STEP_TOOLS = frozenset({_TOOL_RUN_PRECHECKS, _TOOL_PULL_MAIN_TWICE})
 _TOOL_LIST_SECURITY_FINDINGS = "list_security_findings"
 _TOOL_VERIFY_SECURITY_FINDING = "verify_security_finding"
+_TOOL_QUALIFY_PACKAGE_UPDATE = "qualify_package_update"
+_TOOL_COMPLETE_SECURITY_RUN = "complete_security_run"
 _STATUS_ERROR = "ERROR"
 _STATUS_OK = "OK"
 _STATUS_REMEDIATION_RUNNING = "REMEDIATION_RUNNING"
@@ -717,80 +792,13 @@ with open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1) as co
 """
 
 
-class _ProgressConsole:
-    """Own an isolated Windows console without inheriting MCP's stdio handles."""
-
-    def __init__(self, process: subprocess.Popen[str]):
-        """Serialize short writes and retain only the child owned by this server."""
-        self.process = process
-        self._lock = threading.Lock()
-        self._closed = False
-
-    def write(self, text: str) -> None:
-        """Flush a live message; a closed console must not interrupt a tool."""
-        with self._lock:
-            if self._closed:
-                return
-            try:
-                self.process.stdin.write(text + "\n")
-                self.process.stdin.flush()
-            except (OSError, ValueError) as exc:
-                logger.warning(_LOG_PROGRESS_CONSOLE_CLOSED, exc, exc_info=True)
-                self._closed = True
-
-    def close(self) -> None:
-        """Close stdin to end the reader and reap the owned child on shutdown."""
-        with self._lock:
-            self._closed = True
-            process = self.process
-        if process.stdin is not None:
-            with contextlib.suppress(OSError, ValueError):
-                process.stdin.close()
-        try:
-            process.wait(timeout=_PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                process.kill()
-            try:
-                process.wait(timeout=_PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                logger.warning(
-                    _LOG_PROGRESS_CONSOLE_NOT_REAPED, process.pid, exc_info=True
-                )
-        for pipe in (process.stdout, process.stderr):
-            if pipe is not None and not pipe.closed:
-                with contextlib.suppress(OSError):
-                    pipe.close()
-
-
-def _open_progress_console() -> _ProgressConsole | None:
-    """Open visible output for a Windows stdio host unless explicitly disabled."""
-    mode = os.environ.get("PROGRESS_CONSOLE", "auto").lower()
-    if sys.platform != "win32" or mode in {"0", "off", "false"}:
-        return None
-    if mode == "auto" and sys.stderr.isatty():
-        return None
-    try:
-        process = subprocess.Popen(
-            [sys.executable, "-u", "-c", _CONSOLE_READER],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-            creationflags=lifetime_creationflags(
-                getattr(subprocess, "CREATE_NEW_CONSOLE", _CREATE_NEW_CONSOLE)
-            ),
-        )
-    except OSError as exc:
-        logger.warning(_LOG_PROGRESS_CONSOLE_OPEN_FAILED, exc, exc_info=True)
-        return None
-    contain_for_lifetime(process)
-    console = _ProgressConsole(process)
-    console.write("GitLab Security Progress: waiting for tool calls.")
-    return console
+_ProgressConsole = progress_host._ProgressConsole
+_open_progress_console = progress_host._open_progress_console
+_console_for_progress = progress_host._console_for_progress
+_finish_progress_call = progress_host._finish_progress_call
+_editor_progress = progress_host._editor_progress
+_publish_extension_reload_notice = progress_host._publish_extension_reload_notice
+_progress_middleware = progress_host._progress_middleware
 
 
 _progress_console: _ProgressConsole | None = None
@@ -800,36 +808,6 @@ _progress_console_enabled = False
 _progress_calls = 0
 _progress_close_pending = False
 _audit_progress_roots: set[Path] = set()
-
-
-def _console_for_progress() -> _ProgressConsole | None:
-    """Lazily open one owned console per run, including after an earlier run ended."""
-    global _progress_console, _progress_console_attempted
-    with _progress_console_lock:
-        if not _progress_console_enabled:
-            return _progress_console
-        if _progress_console is None and not _progress_console_attempted:
-            _progress_console_attempted = True
-            _progress_console = _open_progress_console()
-        return _progress_console
-
-
-def _finish_progress_call(terminal: bool) -> _ProgressConsole | None:
-    """Detach the owned console when a run ends and active writers have drained."""
-    global _progress_console, _progress_console_attempted
-    global _progress_console_enabled
-    global _progress_calls, _progress_close_pending
-    with _progress_console_lock:
-        _progress_calls -= 1
-        _progress_close_pending |= terminal
-        if _progress_calls or _audit_progress_roots or not _progress_close_pending:
-            return None
-        console = _progress_console
-        _progress_console = None
-        _progress_console_attempted = False
-        _progress_console_enabled = False
-        _progress_close_pending = False
-        return console
 
 
 _background_status: dict[tuple[Path, str], dict[str, Any]] = {}
@@ -884,17 +862,6 @@ _AUDIT_FORMAT_REQUIRED = (
 )
 
 
-def _editor_progress(
-    root: Path, task_id: str, label: str, message: str, **details
-) -> None:
-    """Make editor-delivery failures explicit without cancelling approved remediation."""
-    try:
-        publish_editor_progress(root, task_id, label, message, **details)
-        _publish_extension_reload_notice(root)
-    except OSError, ValueError:
-        logger.warning(_LOG_EDITOR_PROGRESS_FAILED, root, exc_info=True)
-
-
 _EXTENSION_RELOAD_TASK_ID = "progress-extension"
 _EXTENSION_RELOAD_LABEL = "Progress extension updated"
 _EXTENSION_RELOAD_MESSAGE = (
@@ -902,21 +869,6 @@ _EXTENSION_RELOAD_MESSAGE = (
     "to load it; this window still runs the previous extension."
 )
 _extension_reload_notified: set[Path] = set()
-
-
-def _publish_extension_reload_notice(root: Path) -> None:
-    """Tell each checkout once that a newly installed progress extension needs a reload."""
-    version = reload_required_version()
-    if version is None or root in _extension_reload_notified:
-        return
-    _extension_reload_notified.add(root)
-    publish_editor_progress(
-        root,
-        _EXTENSION_RELOAD_TASK_ID,
-        _EXTENSION_RELOAD_LABEL,
-        _EXTENSION_RELOAD_MESSAGE.format(version=version),
-        status="FINISHED",
-    )
 
 
 _audit_activity_tasks: dict[Path, tuple[object, asyncio.Task]] = {}
@@ -1197,7 +1149,7 @@ def _with_background_progress(label: str):
                 approval = selected.state.false_positive_approval_form
                 detail = (
                     selected.state.software_audit.get("status")
-                    if label == "Software audit approval"
+                    if label == _BACKGROUND_AUDIT_APPROVAL
                     else (
                         execution.get("status") or selection.get("status")
                         if selection.get("request_id") == request_id
@@ -1253,6 +1205,24 @@ def _with_background_progress(label: str):
     return decorate
 
 
+_BACKGROUND_FIX_SELECTION = "Security fix selection and execution"
+_BACKGROUND_FALSE_POSITIVE_APPROVAL = "False-positive approval"
+_BACKGROUND_AUDIT_APPROVAL = "Software audit approval"
+
+approval_forms._finish_desktop_fix_selection = _with_background_progress(
+    _BACKGROUND_FIX_SELECTION
+)(approval_forms._finish_desktop_fix_selection)
+_finish_desktop_fix_selection = approval_forms._finish_desktop_fix_selection
+approval_forms._finish_desktop_approval = _with_background_progress(
+    _BACKGROUND_FALSE_POSITIVE_APPROVAL
+)(approval_forms._finish_desktop_approval)
+_finish_desktop_approval = approval_forms._finish_desktop_approval
+approval_forms._finish_audit_approval = _with_background_progress(
+    _BACKGROUND_AUDIT_APPROVAL
+)(approval_forms._finish_audit_approval)
+_finish_audit_approval = approval_forms._finish_audit_approval
+
+
 def _background_for(selected: Engine) -> list[dict[str, Any]]:
     """Read worker activity without waiting behind a long-running engine mutation."""
     with _background_status_lock:
@@ -1277,268 +1247,6 @@ def _compact_tool_text(result: CallToolResult) -> None:
         # Round-trip equality protects custom JSON number spellings and precision.
         if json.dumps(payload, ensure_ascii=False, indent=2) == item.text:
             item.text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
-
-async def _progress_middleware(
-    context: ServerRequestContext[Any, Any], call_next: CallNext
-) -> HandlerResult:
-    """Deliver live text bars to the active MCP request without crossing checkouts."""
-    if context.method == "tools/list":
-        listed = await call_next(context)
-        log_tool_catalog(listed)
-        return listed
-    if context.method != "tools/call":
-        return await call_next(context)
-    params = getattr(context, "params", None) or {}
-    notice = await asyncio.to_thread(
-        _recovery_notice, params.get("name"), params.get("arguments")
-    )
-    if notice is not None:
-        # An interrupted run needs the human's decision before any other tool runs.
-        recovery = CallToolResult(
-            content=[TextContent(text=json.dumps(notice, ensure_ascii=False))],
-            structured_content=notice,
-        )
-        log_ai_tokens(
-            str(params.get("name") or "tools/call"),
-            recovery,
-            arguments=params.get("arguments"),
-        )
-        return recovery
-    global _progress_calls, _progress_console_enabled
-    with _progress_console_lock:
-        _progress_calls += 1
-        name = (getattr(context, "params", None) or {}).get("name")
-        if name is not None and name not in {
-            "get_run_status",
-            "review_false_positives",
-            "complete_security_run",
-            "generate_local_report",
-            "submit_false_positive_approvals",
-        }:
-            _progress_console_enabled = True
-    loop = asyncio.get_running_loop()
-    messages: asyncio.Queue[str] = asyncio.Queue(maxsize=_MAX_QUEUED_PROGRESS_MESSAGES)
-    transcript: deque[str] = deque(maxlen=_TRANSCRIPT_LINES)
-    finished = threading.Event()
-    editor_task = uuid4().hex
-    latest = "Starting " + str(name or "MCP task")
-
-    def editor_update(text: str, status: str = "RUNNING") -> None:
-        """Resolve registered checkouts without constructing an engine for UI output."""
-        arguments = (getattr(context, "params", None) or {}).get("arguments") or {}
-        root = arguments.get("repo_root")
-        with _registry_lock:
-            selected = (
-                _engines.get(Path(root).expanduser().resolve())
-                if root
-                else next(iter(_engines.values()))
-                if len(_engines) == 1
-                else None
-            )
-        if selected is not None and name != "get_run_status":
-            _editor_progress(
-                selected.repo_root, editor_task, str(name), text, status=status
-            )
-            if status == "RUNNING":
-                if not _publish_audit_activity(selected):
-                    workflow.activity(selected, text)
-        elif root and name == _TOOL_RUN_PRECHECKS:
-            _editor_progress(
-                Path(root).expanduser().resolve(),
-                editor_task,
-                f"Job {JOB_PRECHECKS}/{JOB_COUNT}: Pre-checks",
-                text,
-                status=status,
-            )
-
-    def enqueue(text: str) -> None:
-        """Keep the most recent updates if a client consumes notifications slowly."""
-        if finished.is_set():
-            return
-        line = text[:_TRANSCRIPT_CHARS]
-        if not transcript or transcript[-1] != line:
-            transcript.append(line)
-        if messages.full():
-            messages.get_nowait()
-            messages.task_done()
-        messages.put_nowait(text)
-
-    def publish(text: str) -> None:
-        """Schedule updates from either command reader thread onto the MCP loop."""
-        nonlocal latest
-        if finished.is_set():
-            return
-        text = str(text)[:_MAX_PROGRESS_TEXT]
-        latest = text
-        editor_update(text)
-        console = _console_for_progress()
-        if console is not None:
-            console.write(text)
-        try:
-            loop.call_soon_threadsafe(enqueue, text)
-        except RuntimeError as exc:
-            logger.warning(
-                _LOG_PROGRESS_LOOP_CLOSED,
-                exc,
-                exc_info=True,
-            )
-
-    async def deliver() -> None:
-        """Send monotonic notification sequence numbers with count-based text bars."""
-        sequence = 0
-        while True:
-            text = await messages.get()
-            try:
-                sequence += 1
-                await context.session.report_progress(sequence, None, text)
-            except (*PROGRESS_PUBLISH_FAILURES, MCPError):
-                logger.warning(_LOG_PROGRESS_SEND_FAILED, exc_info=True)
-            finally:
-                messages.task_done()
-
-    token = progress_sink.set(publish)
-    sender = asyncio.create_task(deliver())
-
-    async def pulse() -> None:
-        """Keep silent tool calls visible without elapsed-time completion estimates."""
-        while True:
-            await asyncio.sleep(_BACKGROUND_HEARTBEAT_SECONDS)
-            editor_update(latest)
-
-    ticker = asyncio.create_task(pulse())
-    terminal = True
-    tool_outcome = "FAILED"
-    result = None
-    try:
-        result = await call_next(context)
-        if (
-            isinstance(result, dict)
-            and "content" in result
-            and result.get("resultType", "complete") == "complete"
-        ):
-            result = CallToolResult.model_validate(result)
-        if isinstance(result, CallToolResult):
-            _compact_tool_text(result)
-        payload = (
-            result.structured_content if isinstance(result, CallToolResult) else result
-        )
-        status = payload.get("status", "") if isinstance(payload, dict) else ""
-        if (
-            isinstance(result, CallToolResult)
-            and status == _STATUS_ERROR
-            and not result.is_error
-        ):
-            # The model reads is_error. A structured ERROR without that flag
-            # looks like a successful tool call. Keep the structured fields.
-            result.is_error = True
-        ownership_blocked = status in (
-            workflow.RUN_ACTIVE_ELSEWHERE,
-            workflow.RUN_OWNER_LOCK_ERROR,
-        )
-        tool_outcome = (
-            "FAILED"
-            if status == _STATUS_ERROR
-            or ownership_blocked
-            or (isinstance(result, CallToolResult) and result.is_error)
-            else _PROGRESS_FINISHED
-        )
-        terminal = (
-            ownership_blocked
-            or (isinstance(result, CallToolResult) and result.is_error)
-            or (
-                isinstance(status, str)
-                and (
-                    status in {REPORT_GENERATED, _STATUS_ERROR}
-                    or status.endswith(_TERMINAL_STATUS_SUFFIXES)
-                )
-            )
-        )
-        if isinstance(payload, dict):
-            audit = payload.get("software_audit") or {}
-            review = payload.get("false_positive_review") or {}
-            if (
-                audit.get("status") in _AUDIT_PENDING
-                or review.get("status") == "AWAITING_HUMAN"
-            ):
-                terminal = False
-            if name == "choose_software_audit_action" and status in {
-                "DONE",
-                "NONE_SELECTED",
-                "NO_FINDINGS",
-                "AUDIT_REPORT_GENERATED",
-            }:
-                terminal = True
-    except asyncio.CancelledError:
-        tool_outcome = "CANCELLED"
-        raise
-    finally:
-        ticker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await ticker
-        editor_update(latest, tool_outcome)
-        progress_sink.reset(token)
-        try:
-            async with asyncio.timeout(_PROGRESS_DELIVERY_TIMEOUT_SECONDS):
-                await asyncio.sleep(0)
-                await messages.join()
-        except TimeoutError:
-            logger.warning(
-                _LOG_PROGRESS_DELIVERY_TIMEOUT,
-                exc_info=True,
-            )
-        finally:
-            finished.set()
-            sender.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sender
-            console = _finish_progress_call(terminal)
-            if console is not None:
-                await asyncio.to_thread(console.close)
-    if transcript:
-        completed_package_selection = (
-            name == _TOOL_SELECT_PACKAGE_VERSION
-            and isinstance(payload, dict)
-            and (
-                payload.get("decision")
-                or (
-                    isinstance(status, str)
-                    and status in _PACKAGE_SELECTION_COMPLETED_STATUSES
-                )
-                or (
-                    status == _STATUS_RELEASE_REVIEW_REQUIRED
-                    and isinstance(payload.get("catalog"), dict)
-                )
-            )
-        )
-        if (
-            (
-                name == _TOOL_VERIFY_SECURITY_FINDING
-                and isinstance(payload, dict)
-                and payload.get("decision")
-            )
-            or completed_package_selection
-        ) and tool_outcome == _PROGRESS_FINISHED:
-            output = [transcript[-1]]
-        else:
-            output = list(transcript)
-        if isinstance(result, dict):
-            result["progress_output"] = output
-        elif isinstance(result, CallToolResult):
-            if isinstance(result.structured_content, dict):
-                result.structured_content["progress_output"] = output
-            result.content.insert(
-                0,
-                TextContent(
-                    text="## Execution Progress\n```text\n"
-                    + "\n".join(output)
-                    + "\n```"
-                ),
-            )
-    if result is not None:
-        arguments = (getattr(context, "params", None) or {}).get("arguments")
-        log_ai_tokens(str(name or "tools/call"), result, arguments=arguments)
-    return result
 
 
 @contextlib.asynccontextmanager
@@ -1694,101 +1402,10 @@ _resume_notices: dict[Path, dict[str, Any]] = {}
 _resume_notices_lock = threading.Lock()
 
 
-def _resolve_recovery(
-    repo_root: str | None, action: str, source: str = _SOURCE_TOOL
-) -> dict[str, Any]:
-    """Apply the human's continue or abort decision to one checkout."""
-    if action not in _RECOVERY_ACTIONS:
-        raise ValueError(_RAISE_UNKNOWN_RECOVERY_ACTION)
-    selected = _engine_for(repo_root)
-    with _resume_notices_lock:
-        _resume_notices.pop(selected.repo_root, None)
-    notice = workflow.interrupted_run(selected.repo_root)
-    if notice is None:
-        result = {**_NO_INTERRUPTED_RUN, "repo_root": str(selected.repo_root)}
-    elif notice["status"] != workflow.PRIOR_RUN_INTERRUPTED:
-        result = notice
-    elif action == "continue":
-        result = workflow.resume_run(selected)
-    else:
-        result = workflow.abort_run(selected)
-    logger.info(
-        _LOG_RECOVERY_DECISION, selected.repo_root, source, action, result["status"]
-    )
-    return result
-
-
-def _recovery_root(arguments: object) -> Path | None:
-    """Name the checkout a tool call targets, without creating an engine."""
-    root = arguments.get("repo_root") if isinstance(arguments, dict) else None
-    if isinstance(root, str) and root and "${" not in root:
-        return Path(root).expanduser().resolve()
-    with _registry_lock:
-        if len(_engines) == 1:
-            return next(iter(_engines))
-    return _workspace_checkout()
-
-
-def _recovery_notice(name: object, arguments: object) -> dict[str, Any] | None:
-    """Return a decision the AI must act on before this tool runs, if any.
-
-    A failure of this check is logged and lets the tool run, so recovery can
-    never block normal work.
-    """
-    if name in _RECOVERY_EXEMPT_TOOLS:
-        return None
-    try:
-        root = _recovery_root(arguments)
-        if root is None:
-            return None
-        with _resume_notices_lock:
-            notice = _resume_notices.pop(root, None)
-        if notice is not None and notice["status"] == workflow.PRIOR_RUN_INTERRUPTED:
-            logger.info(_LOG_RECOVERY_NOTICE_DELIVERED, root, name)
-            return notice
-        notice = workflow.interrupted_run(root)
-    except (OSError, ValueError, RuntimeError) as exc:
-        log_unexpected(exc, _RECOVERY_CHECK.format(name))
-        return None
-    if notice is not None:
-        logger.info(_LOG_RECOVERY_HELD_TOOL, name, root)
-    return notice
-
-
-def _offer_recovery_window() -> None:
-    """Ask in a native window, at server start, about an interrupted run here.
-
-    Runs on a daemon thread so the MCP handshake is never blocked. Without a
-    Windows desktop the AI asks on the next request instead.
-    """
-    root = _workspace_checkout()
-    try:
-        if root is None or not desktop_approval.available():
-            return
-        info = workflow.interrupted_run(root)
-        if info is None or info["status"] != workflow.PRIOR_RUN_INTERRUPTED:
-            return
-        choices = [
-            choice
-            for choice in _RECOVERY_CHOICES
-            if info["resumable"] or choice["id"] != "continue"
-        ]
-        action = desktop_approval.ask_choice(
-            _RECOVERY_WINDOW_TITLE,
-            _RECOVERY_WINDOW_MESSAGE.format(
-                root=root, job=info["interrupted_job"], label=info["job"]
-            ),
-            choices,
-        )
-        if action not in _RECOVERY_ACTIONS:
-            logger.info(_LOG_RECOVERY_WINDOW_DEFERRED, root, action)
-            return
-        result = _resolve_recovery(str(root), action, _SOURCE_WINDOW)
-        if result["status"] == "RUN_RESUMED":
-            with _resume_notices_lock:
-                _resume_notices[root] = result
-    except Exception:
-        logger.exception(_LOG_RECOVERY_WINDOW_FAILED, root)
+_resolve_recovery = run_recovery._resolve_recovery
+_recovery_root = run_recovery._recovery_root
+_recovery_notice = run_recovery._recovery_notice
+_offer_recovery_window = run_recovery._offer_recovery_window
 
 
 _FINDING_INDEX_NOTE = (
@@ -1806,6 +1423,7 @@ _UNKNOWN_FINDING_CATEGORY = "unknown"
 _CATEGORY_DEPENDENCY_SCANNING = "dependency_scanning"
 _TOOL_SELECT_PACKAGE_VERSION = "select_package_version"
 _TOOL_SELECT_SECURITY_FIXES = "select_security_fixes"
+_TOOL_GENERATE_LOCAL_REPORT = "generate_local_report"
 _DECISION_CHANGE_REQUIRED = "CHANGE_REQUIRED"
 
 
@@ -1854,127 +1472,13 @@ def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_TOOL_JOBS = {
-    "pull_main_twice": (JOB_PRECHECKS,),
-    "create_security_branch": (JOB_PRECHECKS,),
-    _TOOL_LIST_SECURITY_FINDINGS: (JOB_DOWNLOAD,),
-    _TOOL_VERIFY_SECURITY_FINDING: (JOB_PACKAGES, JOB_FALSE_POSITIVES),
-    _TOOL_SELECT_PACKAGE_VERSION: (JOB_PACKAGES,),
-    "qualify_package_update": (JOB_PACKAGES,),
-    "apply_minimal_fix": (JOB_PACKAGES, JOB_SOURCE),
-    "generate_aaa_test": (JOB_SOURCE,),
-    "run_validation_matrix": (JOB_PACKAGES, JOB_SOURCE),
-}
-
-
 def _run(
     tool_name: str, *args, repo_root: str | None = None, **kwargs
 ) -> dict[str, Any]:
     """Log tool exceptions and return errors without crashing MCP stdio."""
-    selected: Engine | None = None
-    try:
-        selected = _engine_for(repo_root)
-        if tool_name == "get_run_status":
-            return _live_run_status(selected, **kwargs)
-        if (jobs := _TOOL_JOBS.get(tool_name)) and (
-            blocked := workflow.require(selected, *jobs)
-        ):
-            return blocked
-        if tool_name == _TOOL_SELECT_PACKAGE_VERSION:
-            finding_id = args[0]
-            with selected._lock:
-                finding = selected._finding(finding_id)
-                needs_verification = (
-                    finding is not None
-                    and finding.get("category") == _CATEGORY_DEPENDENCY_SCANNING
-                    and finding_id not in selected.state.decisions
-                )
-            if needs_verification:
-                assessment = selected.verify_security_finding(
-                    finding_id, _only_if_unassessed=True
-                )
-                if assessment.get("status") == _STATUS_ERROR:
-                    return assessment
-                if assessment.get("decision") != _DECISION_CHANGE_REQUIRED:
-                    return {
-                        **assessment,
-                        "status": assessment["decision"],
-                        "next_tool": _TOOL_SELECT_SECURITY_FIXES,
-                    }
-        if (
-            tool_name == _TOOL_RUN_PRECHECKS
-            and selected.state.workflow
-            and selected.state.workflow["current"] not in {JOB_PRECHECKS, JOB_REPORT}
-        ):
-            return workflow.require(selected, JOB_PRECHECKS, JOB_REPORT)
-        if tool_name in {
-            "qualify_package_update",
-            "apply_minimal_fix",
-            "generate_aaa_test",
-            "run_validation_matrix",
-        }:
-            return selected.run_approved_fix(tool_name, *args, **kwargs)
-        if tool_name == _TOOL_RUN_PRECHECKS:
-            owner_blocker = workflow.claim_run(selected.repo_root, selected.git)
-            if owner_blocker:
-                _log_run_receipt(owner_blocker["status"], selected.state.workflow)
-                return {**owner_blocker, "no_changes_attempted": True}
-        result = getattr(selected, tool_name)(*args, **kwargs)
-        next_step = workflow.precheck_next_tool(result.get("status", ""))
-        if next_step is not None and tool_name in _PRECHECK_STEP_TOOLS:
-            result["next_tool"] = next_step
-        if (
-            tool_name == _TOOL_RUN_PRECHECKS
-            and result["status"] != _STATUS_REMEDIATION_RUNNING
-        ):
-            workflow.start(selected)
-            if result["status"] != "PRECHECK_PASSED":
-                selected.state.workflow["blocked"] = (
-                    result.get("reason") or result.get("error") or result["status"]
-                )
-                selected._remember()
-                workflow.activity(
-                    selected, selected.state.workflow["blocked"], status="FAILED"
-                )
-                _log_run_receipt(result["status"], selected.state.workflow)
-        elif selected.state.workflow:
-            if (
-                tool_name == "create_security_branch"
-                and result["status"] == _STATUS_BRANCH_CREATED
-            ):
-                workflow.advance(selected)
-                result["next_tool"] = _TOOL_LIST_SECURITY_FINDINGS
-            elif (
-                tool_name == _TOOL_LIST_SECURITY_FINDINGS
-                and result["status"] == _STATUS_OK
-            ):
-                workflow.advance(selected)
-                result = _index_listed_findings(result)
-            elif tool_name in {
-                "pull_main_twice",
-                "create_security_branch",
-                _TOOL_LIST_SECURITY_FINDINGS,
-            } and (result["status"] == "ERROR" or result["status"].endswith("_FAILED")):
-                selected.state.workflow["blocked"] = (
-                    result.get("reason") or result.get("error") or result["status"]
-                )
-                selected._remember()
-                _log_run_receipt(result["status"], selected.state.workflow)
-        return result
-    except Exception as exc:
-        logger.exception(_LOG_TOOL_FAILED, tool_name)
-        _log_run_receipt(
-            "ERROR", selected.state.workflow if selected is not None else None
-        )
-        return {
-            "status": "ERROR",
-            "stage": "configuration" if selected is None else tool_name,
-            "error": str(exc),
-            "repo_root": str(selected.repo_root) if selected is not None else None,
-            "server_cwd": os.getcwd(),
-            "action": "Call the tool with repo_root=<absolute application checkout path>. "
-            "Each checkout keeps its own run. Check server stderr for diagnostic details.",
-        }
+    from gitlab_security_mcp.tool_commands import dispatch_tool
+
+    return dispatch_tool(tool_name, args, kwargs, repo_root=repo_root)
 
 
 @mcp.tool(
@@ -2096,14 +1600,7 @@ async def verify_security_finding(
     try:
         request = result["source_review_request"]
         cited = await asyncio.to_thread(evidence.read, request["location"]["file"])
-        reason = (
-            "The cited file is already in cited_source. Do not open that file again. "
-            "Open a caller only when this result does not include it. "
-            "Call verify_security_finding with source_review. Do not send sha256; "
-            "the server hashes each reviewed path. Write reason in everyday words, "
-            "at most 2 sentences and 400 characters: what was flagged and what the "
-            "review established. No false-positive conclusion has been recorded."
-        )
+        reason = _HOST_SOURCE_REVIEW_REASON
         result.update(
             await asyncio.to_thread(
                 selected.record_source_review_blocker, finding_id, reason
@@ -2194,161 +1691,6 @@ def run_validation_matrix(repo_root: str | None = None) -> dict[str, Any]:
     return _run("run_validation_matrix", repo_root=repo_root)
 
 
-def _checkbox_model(name: str, candidates: list[dict], text) -> type[BaseModel]:
-    """Build one unchecked box per finding. ``text`` returns its title and description."""
-    fields = {}
-    for index, item in enumerate(candidates):
-        title, description = text(item)
-        fields[f"finding_{index}"] = (
-            bool,
-            Field(default=False, strict=True, title=title, description=description),
-        )
-    return create_model(name, **fields)
-
-
-def _checked(candidates: list[dict], values: dict) -> list[dict]:
-    """Return the findings whose boxes were explicitly checked."""
-    return [
-        item
-        for index, item in enumerate(candidates)
-        if values.get(f"finding_{index}") is True
-    ]
-
-
-def _form_supported(ctx: Context) -> bool:
-    """Return whether this host can display an MCP checkbox form."""
-    capabilities = ctx.session.client_capabilities
-    if capabilities is None or capabilities.elicitation is None:
-        return False
-    elicitation = capabilities.elicitation
-    return elicitation.form is not None or not elicitation.model_dump(exclude_none=True)
-
-
-def _modern_protocol(ctx: Context) -> bool:
-    """Return whether this connection refuses the server-request back-channel."""
-    try:
-        protocol = ctx.protocol_version
-    except AttributeError:
-        return False
-    return isinstance(protocol, str) and protocol >= _MODERN_ELICITATION_PROTOCOL
-
-
-def _bound_form_request(ctx: Context, stored: dict, slot: str) -> str | None:
-    """Return the live modern request id, or None when a new form must open."""
-    if not _modern_protocol(ctx):
-        return None
-    state = ctx.request_state
-    if not isinstance(state, str):
-        return None
-    if stored.get("form_request_id") != state or stored.get("form_slot") != slot:
-        raise ValueError(_RAISE_THE_HUMAN_FORM_RESPONSE_DOES_NOT_MATCH)
-    return state
-
-
-async def _fix_form_response(
-    ctx: Context,
-    message: str,
-    schema: type[BaseModel],
-    request_id: str,
-    slot: str = _FORM_FIX_SELECTION,
-) -> ElicitationResult[BaseModel] | InputRequiredResult:
-    """Use modern input rounds or the legacy back-channel without AI consent inputs."""
-    if not _modern_protocol(ctx):
-        return await ctx.elicit(message, schema)
-    if ctx.input_responses is None:
-        return InputRequiredResult(
-            input_requests={
-                slot: ElicitRequest(
-                    params=ElicitRequestFormParams(
-                        message=message,
-                        requested_schema=render_elicitation_schema(schema),
-                    )
-                )
-            },
-            request_state=request_id,
-        )
-    if (
-        ctx.request_state != request_id
-        or set(ctx.input_responses) != {slot}
-        or not isinstance(response := ctx.input_responses[slot], ElicitResult)
-    ):
-        raise ValueError(
-            _RAISE_THE_HUMAN_FIX_SELECTION_RESPONSE_DOES_NOT_MATCH
-            if slot == _FORM_FIX_SELECTION
-            else _RAISE_THE_HUMAN_FORM_RESPONSE_DOES_NOT_MATCH
-        )
-    if response.action == "accept":
-        return AcceptedElicitation(data=schema.model_validate(response.content))
-    if response.action == "decline":
-        return DeclinedElicitation()
-    return CancelledElicitation()
-
-
-def _fix_choice_text(item: dict) -> tuple[str, str]:
-    """Present decision facts without exposing Python dictionaries as form text."""
-    plan = item["proposed_fix"]
-    location = item["location"]
-    path = (
-        location.get("file")
-        or location.get("path")
-        or location.get("image")
-        or "Not provided"
-    )
-    line = location.get("start_line") or location.get("line")
-    where = f"{path}:{line}" if line else str(path)
-    scope = ", ".join(str(path) for path in plan.get("files") or []) or where
-    title = f"{str(item.get('severity') or 'unknown').upper()} | {item.get('title') or item['id']}"
-    facts = [f"Finding: {item['id']}", f"Location: {where}"]
-    if CONTAINER_PACKAGE_IDENTITY in item.get("identity", {}):
-        current = item.get("current_version") or "Not established"
-        target = plan.get("target") or _CONTAINER_TARGET_UNCONFIRMED
-        title += (
-            f" | {plan['package']}: {current} -> {target} | "
-            f"{_CONTAINER_CNA_CHOICE_WARNING}"
-        )
-        facts.extend(
-            [
-                f"Distribution: {location.get('operatingSystem')}",
-                f"Change: {plan.get('description')}",
-                _CONTAINER_CHOICE_GUIDANCE,
-            ]
-        )
-    elif plan.get("package") and plan.get("target"):
-        current = item.get("current_version") or "Not established"
-        title += f" | {plan['package']}: {current} -> {plan['target']}"
-        facts.extend(
-            [
-                f"Package: {plan['package']} ({plan.get('ecosystem') or 'unknown ecosystem'})",
-                f"Current version: {current} ({item['current_version_source']})",
-                f"Proposed version: {plan['target']}",
-                f"Change: {plan.get('description') or plan.get('strategy') or 'Version update'}",
-                f"Scope: {scope}",
-                "Risk: Major-version change; requires API/caller compatibility review."
-                if plan.get("major_upgrade")
-                or is_major_upgrade(item.get("current_version"), plan["target"])
-                else "Risk: Compatibility and license review still required; a version number alone does not prove safety.",
-                "Keep only if production builds, resolution and test-free policy checks pass; unit/integration tests are disabled. "
-                "Isolate and revert offending updates; retain passing updates. Do not adapt source or tests to force acceptance.",
-            ]
-        )
-        warning = (plan.get("release_selection") or {}).get("advisory_warning")
-        if warning:
-            facts.append(warning)
-    else:
-        facts.extend(
-            [
-                f"Proposed code change: {plan.get('description') or 'No verified edit plan yet; source review or local reproduction is still required.'}",
-                f"Scope: {scope}",
-                "Approve a scoped, evidence-backed security fix for this issue only. "
-                "An annotation must enforce security, not suppress a warning. No invented fixes, major rewrites or API adaptations.",
-            ]
-        )
-    facts.append(
-        f"Why address this: {item.get('reason') or 'Assessment details are not established.'}"
-    )
-    return title, "\n".join(facts)
-
-
 _desktop_fix_selection_tasks: dict[str, asyncio.Task] = {}
 _NATIVE_SELECTION_HANDOFF_TOOL = "choose_software_audit_action"
 _DEFER_PACKAGE_UPDATES_GUIDANCE = (
@@ -2365,306 +1707,23 @@ _NATIVE_SELECTION_HANDOFF_MESSAGE = (
 )
 
 
-async def _resume_desktop_workflow(
-    ctx: Context, selected: Engine, owner_state: RunState
-) -> None:
-    """Consume native completion handoffs without waiting for another host request."""
-    if selected.state is not owner_state:
-        raise RuntimeError(_RAISE_THE_AUDIT_HANDOFF_BELONGED_TO_A_REPLACED_RUN)
-    completion = await complete_security_run(ctx, str(selected.repo_root))
-    if isinstance(completion, InputRequiredResult):
-        logger.warning(_LOG_MODERN_FORM_HAS_NO_BACKGROUND_CHANNEL)
-        return
-    if selected.state is not owner_state:
-        raise RuntimeError(_RAISE_THE_AUDIT_HANDOFF_BELONGED_TO_A_REPLACED_RUN)
-    if (
-        completion.structured_content
-        and completion.structured_content.get("status") == "SOURCE_SELECTION_REQUIRED"
-    ):
-        selection = await select_security_fixes(ctx, str(selected.repo_root))
-        if selected.state is not owner_state:
-            raise RuntimeError(_RAISE_THE_AUDIT_HANDOFF_BELONGED_TO_A_REPLACED_RUN)
-        if (
-            isinstance(selection, dict)
-            and selection.get("status") == "SKIPPED"
-            and owner_state.workflow.get("current") == JOB_SOURCE
-        ):
-            await complete_security_run(ctx, str(selected.repo_root))
-
-
-@_with_background_progress("Security fix selection and execution")
-async def _finish_desktop_fix_selection(
-    ctx: Context,
-    selected: Engine,
-    request_id: str,
-    candidates: list[dict],
-    schema: type[BaseModel],
-    dialog: desktop_approval.DesktopApproval,
-    started: asyncio.Event,
-    prepared: dict,
-) -> None:
-    """Execute reviewed package and configuration choices after physical approval."""
-    closed = False
-    work = None
-    owner_state = selected.state
-    cancelled = threading.Event()
-    try:
-        started.set()
-        response = await dialog.wait()
-        await dialog.close()
-        closed = True
-        values = (
-            schema.model_validate(response.get("content")).model_dump()
-            if response["action"] == "accept"
-            else {}
-        )
-        chosen = _checked(candidates, values)
-        if any(
-            prepared["reviews"].get(item["id"], {}).get("blocked_reason")
-            for item in chosen
-        ):
-            raise ValueError(_RAISE_A_BLOCKED_UPDATE_CANNOT_BE_SELECTED_OBTAIN_A)
-        ids = [item["id"] for item in chosen]
-        result = await asyncio.to_thread(
-            selected.record_fix_selection,
-            candidates,
-            ids,
-            "APPROVED" if ids else "SKIPPED",
-            "" if ids else "The human did not approve any code fixes.",
-            request_id=request_id,
-            presentation="WINDOWS_DIALOG",
-        )
-        logger.info(
-            _LOG_FIX_SELECTION_FINISHED,
-            result["status"],
-            len(result.get("selected_ids", [])),
-        )
-        if result["status"] == "SKIPPED":
-            await _resume_desktop_workflow(ctx, selected, owner_state)
-        if result["status"] == "APPROVED" and result.get("server_execution_queued"):
-            work = asyncio.create_task(
-                asyncio.to_thread(
-                    selected.execute_selected_package_updates,
-                    request_id,
-                    prepared["reviews"],
-                    prepared["tree"],
-                    cancelled,
-                ),
-            )
-            execution = await asyncio.shield(work)
-            logger.info(_LOG_PACKAGE_EXECUTION_FINISHED, execution["status"])
-            if (
-                selected.state is owner_state
-                and selected.state.fix_selection.get("request_id") == request_id
-                and (execution.get("finish_run") is True or owner_state.workflow)
-            ):
-                await _resume_desktop_workflow(ctx, selected, owner_state)
-        elif result["status"] == "APPROVED" and owner_state.workflow:
-            await _resume_desktop_workflow(ctx, selected, owner_state)
-    except asyncio.CancelledError:
-        if work is not None:
-            cancelled.set()
-            await work
-        await asyncio.shield(
-            asyncio.to_thread(
-                selected.record_fix_selection,
-                candidates,
-                [],
-                "UNAVAILABLE",
-                "The server stopped before a human response. No edits were authorized.",
-                request_id=request_id,
-                presentation="WINDOWS_DIALOG",
-            )
-        )
-        raise
-    except Exception as exc:
-        logger.exception(
-            _LOG_FIX_SELECTION_FAILED,
-            selected.repo_root,
-            request_id,
-        )
-        await asyncio.to_thread(
-            selected.record_fix_selection,
-            candidates,
-            [],
-            "INVALID",
-            str(exc),
-            request_id=request_id,
-            presentation="WINDOWS_DIALOG",
-        )
-    finally:
-        if not closed:
-            await dialog.close()
-
-
-def _native_selection_handoff(
-    result: dict[str, Any], selected: Engine
-) -> dict[str, Any]:
-    """Keep ordered native selection attached to its eventual host-owned work."""
-    if result.get("status") != "AWAITING_HUMAN" or not selected.state.workflow:
-        return result
-    return {
-        **result,
-        "repo_root": str(selected.repo_root),
-        "next_tool": _NATIVE_SELECTION_HANDOFF_TOOL,
-        "message": f"{result.get('message') or ''} {_NATIVE_SELECTION_HANDOFF_MESSAGE}".strip(),
-    }
-
-
-async def _open_fix_selection(
-    ctx: Context,
-    selected: Engine,
-    candidates: list[dict],
-    schema: type[BaseModel],
-    prepared: dict,
-) -> dict:
-    """Reserve one owned Windows window and return before the human finishes reading."""
-    pending = await asyncio.to_thread(
-        selected.record_fix_selection,
-        candidates,
-        [],
-        "REQUESTED",
-        presentation="WINDOWS_DIALOG",
-    )
-    if pending.get("created") is not True:
-        return pending
-    request_id = pending["request_id"]
-    dialog = None
-    task = None
-    started = asyncio.Event()
-    try:
-        properties = schema.model_json_schema()["properties"]
-        for index, item in enumerate(candidates):
-            field = properties[f"finding_{index}"]
-            warnings = prepared.get("warnings", {}).get(item["id"], [])
-            if warnings:
-                field["description"] = (
-                    "\n".join(warnings) + "\n\n" + field["description"]
-                )
-            blocked = prepared["reviews"].get(item["id"], {}).get("blocked_reason")
-            if blocked:
-                field["enabled"] = False
-                field["title"] = "BLOCKED | " + field["title"]
-                field["description"] = (
-                    f"No automatic update: {blocked}\n\n" + field["description"]
-                )
-            elif (
-                prepared["reviews"].get(item["id"], {}).get("validation_mode")
-                == "build_only"
-            ):
-                review = prepared["reviews"][item["id"]]
-                field["title"] = "BUILD-ONLY TRIAL | " + field["title"]
-                field["description"] = (
-                    "Compatibility is not proven. Retain only after production build and exact-version resolution pass; runtime/test compatibility remains unverified.\n"
-                    + review["compatibility_limitations"]
-                    + "\n\n"
-                    + field["description"]
-                )
-            field["summary"] = field["description"]
-        dialog = await desktop_approval.open_dialog(
-            f"Repository: {selected.repo_root}\r\n"
-            + (
-                f"Job {JOB_PACKAGES}/{JOB_COUNT} - PACKAGE UPDATES ONLY (frontend and backend). Source fixes have a separate later selection.\r\n"
-                if selected.state.workflow.get("current") == JOB_PACKAGES
-                else f"Job {JOB_SOURCE}/{JOB_COUNT} - SOURCE/CONFIG FIXES ONLY. Package selection and false-positive review are finished.\r\n"
-                if selected.state.workflow.get("current") == JOB_SOURCE
-                else ""
-            )
-            + "Select only the package updates or scoped code fixes you authorize. All boxes start unchecked. "
-            "Review current/proposed versions, file scope, risk and acceptance requirements. "
-            "There is no selection deadline. Cancel or close authorizes nothing. "
-            "After submission, the server applies checked package updates and documented Dockerfile, nginx or GitLab CI line fixes, "
-            "            then runs production builds/dependency checks, never unit/integration tests. "
-            "Keep the server running; no second continue request is needed for these. Other source-code fixes still require your IDE agent.",
-            properties,
-            title=(
-                "GitLab security: choose package updates"
-                if selected.state.workflow.get("current") == JOB_PACKAGES
-                else "GitLab security: choose source fixes"
-                if selected.state.workflow.get("current") == JOB_SOURCE
-                else "GitLab security: choose updates and code fixes"
-            ),
-            detail_header="Proposed change and decision details",
-            submit_label="Approve checked fixes",
-        )
-        result = await asyncio.to_thread(
-            selected.record_fix_selection,
-            candidates,
-            [],
-            "AWAITING_HUMAN",
-            request_id=request_id,
-            presentation="WINDOWS_DIALOG",
-        )
-        if result["status"] != "AWAITING_HUMAN":
-            return result
-        desktop_approval.start_owned_task(
-            _desktop_fix_selection_tasks,
-            selected.repo_root,
-            request_id,
-            _finish_desktop_fix_selection(
-                ctx, selected, request_id, candidates, schema, dialog, started, prepared
-            ),
-        )
-        await started.wait()
-        return {
-            **result,
-            "blocked_updates": [
-                {
-                    "finding_id": item["id"],
-                    "reason": prepared["reviews"][item["id"]]["blocked_reason"],
-                }
-                for item in candidates
-                if prepared["reviews"].get(item["id"], {}).get("blocked_reason")
-            ],
-            "message": "The Windows selection window is open with no review timeout. "
-            "This tool call is complete. Do not poll, reopen selection, start fixes or complete the run. "
-            "After submission the server automatically qualifies, edits and validates selected package updates, applies and validates "
-            "selected documented Dockerfile, nginx or GitLab CI line fixes, then saves reports and offers separate false-positive approvals. "
-            "Keep the server running. Other selected source-code fixes require the IDE agent to continue.",
-        }
-    except asyncio.CancelledError:
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        await asyncio.shield(
-            asyncio.to_thread(
-                selected.record_fix_selection,
-                candidates,
-                [],
-                "UNAVAILABLE",
-                "The host interrupted window startup. No edits were authorized.",
-                request_id=request_id,
-                presentation="WINDOWS_DIALOG",
-            )
-        )
-        raise
-    except (OSError, RuntimeError, ValueError) as exc:
-        logger.warning(_LOG_FIX_WINDOW_UNAVAILABLE, exc, exc_info=True)
-        return await asyncio.to_thread(
-            selected.record_fix_selection,
-            candidates,
-            [],
-            "UNAVAILABLE",
-            str(exc),
-            request_id=request_id,
-            presentation="WINDOWS_DIALOG",
-        )
-    finally:
-        if dialog is not None and not started.is_set():
-            await dialog.close()
-
-
 # These categories need the host AI's source review; others are decided on the server.
 _HOST_REVIEW_CATEGORIES = frozenset(
     {"sast", "secret_detection", "dast", "coverage_fuzzing", "api_fuzzing"}
 )
 _STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
+_HOST_SOURCE_REVIEW_REASON = (
+    f"{_CITED_WINDOW_INSTRUCTION} "
+    "Call verify_security_finding with source_review. Do not send sha256; "
+    "the server hashes each reviewed path. Write reason in everyday words, "
+    "at most 2 sentences and 400 characters: what was flagged and what the "
+    "review established. No false-positive conclusion has been recorded."
+)
 _FINDING_REVIEW_MESSAGE = (
     "Call verify_security_finding for each id, all in this turn; do not end the "
-    "turn between ids. The cited file is in that result. Do not open it again. "
-    "Open a caller only when the result does not include it. Unknown "
-    "reachability is not a false positive."
+    "turn between ids. This list does not include the cited lines. "
+    f"verify_security_finding returns {_CITED_WINDOW_BODY} "
+    "Unknown reachability is not a false positive."
 )
 _LOG_SERVER_VERIFICATION = (
     "Server verified %s finding(s) on %s without host calls; %s still need the "
@@ -2864,95 +1923,7 @@ async def select_security_fixes(
     )
 
 
-async def _approval_result(selected: Engine, receipt: dict, result: dict) -> dict:
-    """Keep observable form outcomes without treating diagnostics as consent."""
-    recorded = await asyncio.to_thread(
-        selected.record_false_positive_approval_form,
-        {
-            **receipt,
-            "status": result["status"],
-            **({"reason": result["reason"]} if result.get("reason") else {}),
-        },
-    )
-    return result if recorded["status"] == "OK" else recorded
-
-
 _desktop_approval_tasks: dict[str, asyncio.Task] = {}
-
-
-async def _interrupt_desktop_startup(selected: Engine, receipt: dict) -> None:
-    """Persist interrupted startup only if it still belongs to this live run."""
-    await asyncio.to_thread(
-        selected.resolve_desktop_approval,
-        receipt["request_id"],
-        None,
-        status="APPROVAL_INTERRUPTED",
-        reason="The host cancelled during approval-window startup. No dismissal was authorized.",
-    )
-
-
-@_with_background_progress("False-positive approval")
-async def _finish_desktop_approval(
-    ctx: Context,
-    selected: Engine,
-    request_id: str,
-    candidates: list[dict],
-    schema: type,
-    dialog: desktop_approval.DesktopApproval,
-) -> None:
-    """Wait outside the tool request; only physical checkbox selections authorize writes."""
-    owner_state = selected.state
-    try:
-        response = await dialog.wait()
-        approved = None
-        if response["action"] == "accept":
-            values = schema.model_validate(response.get("content")).model_dump()
-            approved = _checked(candidates, values)
-        result = await asyncio.to_thread(
-            selected.resolve_desktop_approval, request_id, approved
-        )
-        logger.info(
-            _LOG_FALSE_POSITIVE_FINISHED,
-            result["status"],
-            result.get("confirmed_dismissals", 0),
-            result.get("selected_count", 0),
-        )
-    except asyncio.CancelledError:
-        await asyncio.shield(
-            asyncio.to_thread(
-                selected.resolve_desktop_approval,
-                request_id,
-                None,
-                status="APPROVAL_INTERRUPTED",
-                reason="The server stopped before a human response. No new dismissal was authorized.",
-            )
-        )
-        raise
-    except Exception as exc:
-        logger.exception(
-            _LOG_FALSE_POSITIVE_FAILED,
-            selected.repo_root,
-            request_id,
-        )
-        await asyncio.to_thread(
-            selected.resolve_desktop_approval,
-            request_id,
-            None,
-            status="APPROVAL_INVALID",
-            reason=str(exc),
-        )
-    finally:
-        await dialog.close()
-    if selected.state is not owner_state:
-        return
-    if selected.state.workflow:
-        if selected.state.false_positive_approval_form.get("request_id") == request_id:
-            await _resume_desktop_workflow(ctx, selected, owner_state)
-    elif (
-        selected.state.false_positive_approval_form.get("request_id") == request_id
-        and _software_audit_blocked(selected) is None
-    ):
-        await _offer_software_audit(ctx, selected)
 
 
 @mcp.tool(
@@ -3198,12 +2169,8 @@ async def submit_false_positive_approvals(
             ctx, selected.state.false_positive_approval_form, _FORM_FALSE_POSITIVE
         )
         if request_id is None:
-            details = {**receipt, "status": "REQUESTED"}
-            request_id = "legacy"
-            if _modern_protocol(ctx):
-                request_id = uuid4().hex
-                details["form_request_id"] = request_id
-                details["form_slot"] = _FORM_FALSE_POSITIVE
+            request_id, minted = _minted_form(ctx, _FORM_FALSE_POSITIVE)
+            details = {**receipt, "status": "REQUESTED", **minted}
             await asyncio.to_thread(
                 selected.record_false_positive_approval_form, details
             )
@@ -3276,7 +2243,7 @@ async def submit_false_positive_approvals(
 
 def _generate_local_report(repo_root: str | None = None) -> CallToolResult:
     """Write and format the report without recursively invoking human approval."""
-    result = _run("generate_local_report", repo_root=repo_root)
+    result = _run(_TOOL_GENERATE_LOCAL_REPORT, repo_root=repo_root)
     return CallToolResult(
         content=[
             TextContent(
@@ -3374,7 +2341,7 @@ def _server_source_validation(engine: Engine) -> tuple[str, bool]:
     """Run the production build. The host does not paste the command log."""
     import shutil
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     outcome = run_validation(
         engine.repo_root,
@@ -3914,272 +2881,6 @@ async def _complete_legacy(
     )
 
 
-class AuditReviewedFile(BaseModel):
-    """Bind a host review assessment to a named file and its actual content."""
-
-    path: str = Field(min_length=1)
-    sha256: str = Field(default="", pattern=r"^$|^[a-f0-9]{64}$")
-    assessment: str = Field(min_length=1)
-
-
-class AuditCandidateLine(BaseModel):
-    """One candidate defect line the host found for a checklist category."""
-
-    line: int = Field(ge=1, strict=True)
-    note: str = Field(min_length=1)
-
-
-class AuditFileReceipt(AuditReviewedFile):
-    """A per-file review: every checklist category, rejected leads, and phases."""
-
-    # The advertised schema is strict, but a malformed category value is checked
-    # per receipt by record_audit_coverage, so one bad receipt does not discard
-    # every other receipt in the same call.
-    checklist: dict[
-        str,
-        Annotated[
-            Any,
-            WithJsonSchema(
-                {
-                    "anyOf": [
-                        {"const": "none"},
-                        {
-                            "type": "array",
-                            "items": AuditCandidateLine.model_json_schema(),
-                        },
-                    ]
-                }
-            ),
-        ],
-    ] = Field(
-        description=(
-            "Every category in "
-            + ", ".join(CHECKLIST_CATEGORIES)
-            + ': "none" or the exact candidate lines.'
-        )
-    )
-    rejected_leads: str = Field(
-        min_length=1,
-        description="Checklist categories whose leads were checked and rejected, and why.",
-    )
-    risk: Literal["high", "standard"] = Field(
-        description='Review depth from "Risk triage" in the audit prompt.',
-    )
-    phases: list[str] = Field(
-        default_factory=list,
-        description="Review phases this file was examined under.",
-    )
-
-
-class AuditGeneratedExclusion(BaseModel):
-    """Bind a generated output path to the project's current generator evidence."""
-
-    path: str = Field(min_length=1)
-    evidence: AuditReviewedFile
-
-
-class SoftwareAuditProgress(BaseModel):
-    """Validate host file counts without coercing booleans or negative counts."""
-
-    message: str = Field(min_length=1, strict=True)
-    reviewed_files: int | None = Field(default=None, ge=0, strict=True)
-    total_files: int | None = Field(default=None, ge=0, strict=True)
-    files: list[AuditFileReceipt] = Field(default_factory=list)
-    generated_exclusions: list[AuditGeneratedExclusion] = Field(default_factory=list)
-    generation_preflight_done: bool = Field(
-        default=False,
-        strict=True,
-        description="True once every project's generator configuration was read and its outputs registered.",
-    )
-    completed_phases: list[str] = Field(default_factory=list)
-    not_applicable_phases: dict[str, str] = Field(
-        default_factory=dict,
-        description="Phase name to the reason it does not apply to this checkout.",
-    )
-
-
-class SoftwareAuditChoice(BaseModel):
-    """One closing action chosen by the human."""
-
-    action: Literal["fix_from_report", "done"] = Field(
-        description=(
-            "fix_from_report selects issues from the completed report. "
-            "done stops without code changes."
-        )
-    )
-
-
-class SoftwareAuditConsent(BaseModel):
-    """Ask before performing the optional read-only deep dive."""
-
-    run_audit: bool = Field(
-        default=False,
-        strict=True,
-        description="Run the deep-dive software audit? No skips to the final unresolved report.",
-    )
-
-
-def _audit_request_is_current(
-    selected: Engine, state: RunState, request_id: str
-) -> bool:
-    """Report whether this approval still belongs to the run that opened it."""
-    return (
-        selected.state is state and state.software_audit.get("request_id") == request_id
-    )
-
-
-@_with_background_progress("Software audit approval")
-async def _finish_audit_approval(
-    ctx: Context,
-    selected: Engine,
-    request_id: str,
-    stage: str,
-    dialog: desktop_approval.DesktopApproval,
-    prepared: dict,
-    schema: type[BaseModel] | None,
-) -> None:
-    """Keep human approval alive when the initiating host request ends or times out."""
-    state = selected.state
-    try:
-        response = await dialog.wait()
-        if not _audit_request_is_current(selected, state, request_id):
-            raise ValueError(_RAISE_THIS_AUDIT_APPROVAL_BELONGS_TO_A_REPLACED_RUN)
-        if stage == "CONSENT":
-            await asyncio.to_thread(
-                _software_audit_result,
-                selected,
-                response["choice"],
-                deliver=False,
-            )
-            if response["choice"] == "done":
-                await complete_security_run(ctx, str(selected.repo_root))
-        else:
-            if schema is None:
-                raise ValueError(_RAISE_THE_AUDIT_FIX_APPROVAL_SCHEMA_IS_MISSING)
-            values = (
-                schema.model_validate(response.get("content")).model_dump()
-                if response["action"] == "accept"
-                else {}
-            )
-            checked = [item["id"] for item in _checked(prepared["items"], values)]
-            result = await asyncio.to_thread(
-                _software_audit_fix,
-                selected,
-                checked,
-                expected_report_hash=prepared["report_hash"],
-            )
-            # This background result never reaches the host; its next poll gets the rules.
-            await _finish_empty_audit(ctx, selected, result, deliver=False)
-    except asyncio.CancelledError:
-        if _audit_request_is_current(selected, state, request_id):
-            _record_audit_result(
-                selected,
-                {
-                    "status": "CONSENT_UNAVAILABLE"
-                    if stage == "CONSENT"
-                    else "SELECTION_REQUIRED",
-                    "message": "The server interrupted the audit approval. No new permission was recorded.",
-                },
-            )
-        raise
-    except (OSError, RuntimeError, ValueError) as exc:
-        logger.exception(_LOG_AUDIT_APPROVAL_FAILED)
-        if _audit_request_is_current(selected, state, request_id):
-            _record_audit_result(
-                selected,
-                {
-                    "status": "CONSENT_UNAVAILABLE"
-                    if stage == "CONSENT"
-                    else "SELECTION_REQUIRED",
-                    "reason": str(exc),
-                    "message": "No new audit permission was recorded; review the error and retry approval.",
-                },
-            )
-    finally:
-        await dialog.close()
-        _keep_audit_visible(selected)
-
-
-async def _open_audit_approval(
-    ctx: Context,
-    selected: Engine,
-    stage: str,
-    prepared: dict | None = None,
-) -> dict:
-    """Reserve and show one owned native window, returning before the human decides."""
-    if stage not in {"CONSENT", "FIX_SELECTION"} or (
-        stage == "FIX_SELECTION" and prepared is None
-    ):
-        raise ValueError(_RAISE_AUDIT_APPROVAL_NEEDS_A_KNOWN_STAGE_AND_THE)
-    state = selected.state
-    request_id = uuid4().hex
-    pending = {
-        "status": "AWAITING_HUMAN",
-        "request_id": request_id,
-        "approval_stage": stage,
-        "message": "The audit approval window is open with no selection deadline. No AI scan or fix starts without human approval. Call choose_software_audit_action once with repo_root only to collect its handoff; do not reopen the window.",
-    }
-    _record_audit_result(selected, pending)
-    dialog = None
-    try:
-        schema = None
-        if stage == "CONSENT":
-            dialog = await desktop_approval.open_choice(
-                "Run software audit?",
-                "Run a deep-dive software audit now? Yes generates the complete report before unchecked fix choices. No skips to the final unresolved report.",
-                [
-                    {"id": "generate_report", "label": "Yes - run software audit"},
-                    {"id": "done", "label": "No - final report"},
-                ],
-            )
-        else:
-            if prepared is None:
-                raise ValueError(_RAISE_AUDIT_FINDINGS_ARE_REQUIRED_FOR_FIX_SELECTION)
-            schema = _checkbox_model(
-                "SoftwareAuditFixes",
-                prepared["items"],
-                lambda item: (
-                    f"{item['id']}: {item['problem']}",
-                    f"{item['severity']} at {item['location']}",
-                ),
-            )
-            properties = schema.model_json_schema()["properties"]
-            for value in properties.values():
-                value["summary"] = value["description"]
-            dialog = await desktop_approval.open_dialog(
-                "Check only the audit items to fix. Every box starts unchecked. Cancel fixes nothing.",
-                properties,
-                title="Software audit fixes",
-                detail_header="Finding",
-                submit_label="Fix checked items",
-            )
-        if not _audit_request_is_current(selected, state, request_id):
-            raise ValueError(_RAISE_THE_AUDIT_APPROVAL_BELONGS_TO_A_REPLACED_RUN)
-        desktop_approval.start_owned_task(
-            _desktop_audit_tasks,
-            selected.repo_root,
-            request_id,
-            _finish_audit_approval(
-                ctx, selected, request_id, stage, dialog, prepared or {}, schema
-            ),
-        )
-        return pending
-    except BaseException:
-        if dialog is not None:
-            await dialog.close()
-        if _audit_request_is_current(selected, state, request_id):
-            _record_audit_result(
-                selected,
-                {
-                    "status": "CONSENT_UNAVAILABLE"
-                    if stage == "CONSENT"
-                    else "SELECTION_REQUIRED",
-                    "message": "Audit approval startup was interrupted. No new scan or fix was authorized.",
-                },
-            )
-        raise
-
-
 async def _offer_software_audit(
     ctx: Context, selected: Engine
 ) -> dict[str, Any] | InputRequiredResult:
@@ -4209,16 +2910,15 @@ async def _offer_software_audit(
                 message = "Run the deep-dive software audit? No or Cancel skips to the final unresolved report."
                 request_id = _bound_form_request(ctx, previous, _FORM_AUDIT_CONSENT)
                 if request_id is None:
-                    details = {
-                        "status": "REQUESTED",
-                        "message": "Waiting for human audit consent. No scan has started.",
-                    }
-                    request_id = "legacy"
-                    if _modern_protocol(ctx):
-                        request_id = uuid4().hex
-                        details["form_request_id"] = request_id
-                        details["form_slot"] = _FORM_AUDIT_CONSENT
-                    _record_audit_result(selected, details)
+                    request_id, minted = _minted_form(ctx, _FORM_AUDIT_CONSENT)
+                    _record_audit_result(
+                        selected,
+                        {
+                            "status": "REQUESTED",
+                            "message": "Waiting for human audit consent. No scan has started.",
+                            **minted,
+                        },
+                    )
                 response = await _fix_form_response(
                     ctx, message, SoftwareAuditConsent, request_id, _FORM_AUDIT_CONSENT
                 )
@@ -4335,24 +3035,6 @@ async def _offer_audit_choices(
     return await asyncio.to_thread(_record_audit_result, selected, result)
 
 
-def _audit_revision(engine: Engine) -> str:
-    """Return the current branch and commit, or an explicit unverified marker."""
-    try:
-        return f"{engine.git.current_branch()} {engine.git.head()}"
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        logger.warning(
-            _LOG_GIT_REVISION_UNREADABLE,
-            exc,
-            exc_info=True,
-        )
-        return "unverified"
-
-
-def _audit_project_name(engine: Engine) -> str:
-    """Return the file-safe GitLab project name for the active checkout."""
-    return project_file_name(engine.state.gitlab_project_path, engine.repo_root.name)
-
-
 _AUDIT_PROMPT_ALREADY_DELIVERED = (
     "The audit prompt and file inventory were already delivered. "
     "Do not request or reread them. Continue with next_files from the audit handoff. "
@@ -4386,7 +3068,10 @@ _AUDIT_PREFLIGHT_REQUIRED = (
     "every generated output in progress.generated_exclusions. The next handoff "
     "returns next_sources without generated files."
 )
-_LOG_AUDIT_SOURCES_UNREADABLE = "Audit batch could not read %d inventory file(s) under %s as UTF-8; the host reads them"
+_LOG_AUDIT_SOURCES_UNREADABLE = (
+    "Audit batch could not read %d inventory file(s) under %s as UTF-8; "
+    "the host reads them: %s"
+)
 _AUDIT_HANDOFF_ACTION = (
     "Continue the read-only audit now; do not end the turn or ask the developer to "
     "type continue. Review next_files from next_sources (<line>|<code>) and do not "
@@ -4423,797 +3108,11 @@ _AUDIT_REPORT_GUIDE_START = "## Severity"
 _AUDIT_REPORT_GUIDE_END = "## Guidelines for the auditor"
 
 
-def _compact_audit(audit: dict[str, Any]) -> dict[str, Any]:
-    """Summarize saved audit state; resending its prompt and receipts multiplies AI tokens."""
-    compact = {
-        key: deepcopy(value)
-        for key, value in audit.items()
-        if key
-        not in {
-            "audit_prompt",
-            "coverage",
-            "coverage_gaps",
-            "prompt_delivered",
-            _FIX_RULES_DELIVERED,
-            _REPORT_GUIDE_DELIVERED,
-            _CANDIDATE_NOTES_SHA256,
-        }
-    }
-    coverage = audit.get("coverage") or {}
-    if coverage:
-        compact["coverage_summary"] = {
-            "reviewed_files": len(coverage.get("reviews", {})),
-            "total_files": len(coverage.get("files", [])),
-            "completed_phases": list(coverage.get("completed_phases", [])),
-            "truncated": bool(coverage.get("truncated")),
-        }
-    gaps = audit.get("coverage_gaps") or {}
-    if gaps:
-        remaining = gaps.get("remaining_files") or []
-        compact["coverage_gaps"] = {
-            **deepcopy(gaps),
-            "remaining_files": remaining[:_AUDIT_FILES_PAGE_SIZE],
-            "remaining_file_count": len(remaining),
-            "remaining_files_truncated": len(remaining) > _AUDIT_FILES_PAGE_SIZE,
-        }
-    if coverage or "audit_prompt" in audit:
-        pending = _prompt_pending(audit)
-        compact["full_details"] = (
-            _AUDIT_PROMPT_PENDING if pending else _AUDIT_DETAILS_AFTER_LOSS
-        )
-        message = str(compact.get("message") or "")
-        if pending:
-            compact["message"] = _AUDIT_PROMPT_PENDING
-        elif audit.get("prompt_delivered") and (
-            "audit_prompt" in message or "coverage.files" in message
-        ):
-            compact["message"] = _AUDIT_PROMPT_ALREADY_DELIVERED
-    return compact
-
-
-def _prompt_pending(audit: dict[str, Any]) -> bool:
-    """Return whether the host has not yet received this scan's prompt and inventory."""
-    return (
-        not audit.get("prompt_delivered")
-        and audit.get("status")
-        in {"GENERATE_AUDIT_REPORT", "AUDIT_IN_PROGRESS", "AUDIT_INCOMPLETE"}
-        and "audit_prompt" in audit
-    )
-
-
-def _mark_prompt_delivered(engine: Engine) -> None:
-    """Remember that the host received the prompt. A failed save can retry."""
-    saved = engine.state.software_audit
-    saved["prompt_delivered"] = True
-    try:
-        engine._remember()
-    except OSError:
-        saved["prompt_delivered"] = False
-        raise
-
-
-def _include_saved_prompt(
-    response: dict[str, Any], source: dict[str, Any], coverage: dict | None = None
-) -> dict[str, Any]:
-    """Attach the prompt and inventory that this response is delivering."""
-    delivered = {
-        **response,
-        "audit_prompt": source["audit_prompt"],
-        "coverage": deepcopy(
-            coverage if coverage is not None else source.get("coverage") or {}
-        ),
-        "message": source.get("message") or response.get("message"),
-    }
-    # Those fields describe an omitted prompt. This response includes it.
-    delivered.pop("full_details", None)
-    delivered.pop("coverage_summary", None)
-    delivered.pop("report_guide", None)
-    action = delivered.get("next_action")
-    if isinstance(action, str):
-        delivered["next_action"] = action.replace(
-            _REREAD_SAVED_PROMPT, _FOLLOW_INCLUDED_PROMPT, 1
-        )
-    return delivered
-
-
-def _first_prompt_delivery(engine: Engine, response: dict[str, Any]) -> dict[str, Any]:
-    """Attach the saved prompt and inventory once, on the first host-visible result."""
-    saved = engine.state.software_audit
-    if not _prompt_pending(saved):
-        return _deliver_report_notes_once(engine, response)
-    _mark_prompt_delivered(engine)
-    return _deliver_report_notes_once(engine, _include_saved_prompt(response, saved))
-
-
-_REPORT_GUIDE_DELIVERED = "report_guide_delivered"
-_CANDIDATE_NOTES_SHA256 = "candidate_notes_sha256"
 _REPORT_NOTES_ALREADY_SENT = (
     "Use the report_guide and candidate_notes already in context; they were sent "
     "earlier and have not changed. Only after context loss call "
     "get_run_status(repo_root=..., include_audit_details=True)."
 )
-
-
-def _deliver_report_notes_once(
-    engine: Engine, response: dict[str, Any]
-) -> dict[str, Any]:
-    """Send the report guide once and candidate notes only when they changed.
-
-    A resume or an AUDIT_INCOMPLETE retry after the last batch would otherwise
-    resend both unchanged. A failed save keeps them in the response.
-    """
-    saved = engine.state.software_audit
-    previous = {
-        key: saved.get(key)
-        for key in (_REPORT_GUIDE_DELIVERED, _CANDIDATE_NOTES_SHA256)
-    }
-    omitted = False
-    if "report_guide" in response:
-        if saved.get(_REPORT_GUIDE_DELIVERED):
-            response = {k: v for k, v in response.items() if k != "report_guide"}
-            omitted = True
-        else:
-            saved[_REPORT_GUIDE_DELIVERED] = True
-    if "candidate_notes" in response:
-        digest = hashlib.sha256(
-            json.dumps(response["candidate_notes"], sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        if saved.get(_CANDIDATE_NOTES_SHA256) == digest:
-            response = {k: v for k, v in response.items() if k != "candidate_notes"}
-            omitted = True
-        else:
-            saved[_CANDIDATE_NOTES_SHA256] = digest
-    if any(saved.get(key) != value for key, value in previous.items()):
-        try:
-            engine._remember()
-        except OSError:
-            saved.update(previous)
-            raise
-    if omitted:
-        response = {**response, "report_notes": _REPORT_NOTES_ALREADY_SENT}
-    return response
-
-
-def _deliver_compact_audit(engine: Engine, audit: dict[str, Any]) -> dict[str, Any]:
-    """Return a compact audit, including the prompt when the host has not received it."""
-    return _deliver_fix_rules(
-        engine, _first_prompt_delivery(engine, _compact_audit(audit))
-    )
-
-
-_FIX_RULES_DELIVERED = "fix_rules_delivered"
-
-
-def _deliver_fix_rules(engine: Engine, response: dict[str, Any]) -> dict[str, Any]:
-    """Attach the fix-phase rules once, on the first response carrying a selection.
-
-    The review prompt omits them, so the host does not carry them through the audit.
-    """
-    saved = engine.state.software_audit
-    if (
-        response.get("status") != "FIX_FROM_AUDIT_REPORT"
-        or saved.get("status") != "FIX_FROM_AUDIT_REPORT"
-        or saved.get(_FIX_RULES_DELIVERED)
-    ):
-        return response
-    saved[_FIX_RULES_DELIVERED] = True
-    try:
-        engine._remember()
-    except OSError:
-        saved[_FIX_RULES_DELIVERED] = False
-        raise
-    return {**response, "fix_rules": audit_fix_rules()}
-
-
-def _software_audit_blocked(engine: Engine) -> dict[str, Any] | None:
-    """Return a wait result while a human window or package batch is still open."""
-    if engine.state.software_audit.get("status") == "AWAITING_HUMAN":
-        return _compact_audit(engine.state.software_audit)
-    selection = engine.state.fix_selection or {}
-    if (selection.get("package_execution") or {}).get("status") in {
-        "QUEUED",
-        "RUNNING",
-    }:
-        return {
-            "status": _STATUS_REMEDIATION_RUNNING,
-            "message": "Wait until the approved package batch finishes. Do not start the software audit yet.",
-        }
-    if (
-        engine.state.workflow or selection.get("presentation") == "WINDOWS_DIALOG"
-    ) and selection.get("status") in {"REQUESTED", "AWAITING_HUMAN"}:
-        return {
-            "status": "AWAITING_HUMAN",
-            "message": "Wait for the open fix-selection window before choosing a software audit action.",
-        }
-    approval = engine.state.false_positive_approval_form or {}
-    if approval.get("presentation") == "WINDOWS_DIALOG" and approval.get("status") in {
-        "REQUESTED",
-        "AWAITING_HUMAN",
-    }:
-        return {
-            "status": "AWAITING_HUMAN",
-            "message": "Wait for the open false-positive window before choosing a software audit action.",
-        }
-    return None
-
-
-def _audit_folder(name: str) -> str:
-    """Return a path's folder; files in one folder are reviewed together."""
-    return name.rpartition("/")[0]
-
-
-def _audit_module(name: str) -> str:
-    """Return a path's top-level folder, the widest grouping a batch may span."""
-    return name.partition("/")[0] if "/" in name else ""
-
-
-def _audit_batch(root: Path, remaining: list[str]) -> list[str]:
-    """Return the next related paths that fit the batch budget; always at least one."""
-    batch: list[str] = []
-    total = 0
-    unsized = 0
-    for name in remaining[:_AUDIT_BATCH_MAX_FILES]:
-        if batch and _audit_folder(name) != _audit_folder(batch[-1]):
-            # Root files (build manifests) may join the first module they precede.
-            related = _audit_module(batch[0]) in {"", _audit_module(name)}
-            if len(batch) >= _AUDIT_BATCH_MIN_FILES or not related:
-                break
-        try:
-            size = (root / name).stat().st_size
-        except OSError:
-            unsized += 1
-            size = 0
-        if batch and total + size > _AUDIT_BATCH_MAX_BYTES:
-            break
-        batch.append(name)
-        total += size
-    if unsized:
-        logger.warning(_LOG_AUDIT_BATCH_UNSIZED, unsized, root)
-    return batch
-
-
-def _audit_sources(root: Path, batch: list[str]) -> dict[str, str]:
-    """Return each readable batch file as numbered lines so the host needs no read calls."""
-    sources: dict[str, str] = {}
-    unreadable = 0
-    for name in batch:
-        try:
-            text = (root / name).read_text(encoding="utf-8")
-        except OSError, UnicodeDecodeError:
-            unreadable += 1
-            continue
-        sources[name] = "\n".join(
-            f"{number}{_AUDIT_SOURCE_LINE_SEPARATOR}{line}"
-            for number, line in enumerate(text.splitlines(), start=1)
-        )
-    if unreadable:
-        logger.warning(_LOG_AUDIT_SOURCES_UNREADABLE, unreadable, root)
-    return sources
-
-
-def _audit_batch_handoff(
-    root: Path, remaining: list[str], *, preflight_done: bool
-) -> dict[str, Any]:
-    """Return the next batch and, after the generation preflight, its numbered source."""
-    # Recheck at send time: a file can become generated after the inventory was taken.
-    candidates: list[str] = []
-    for start in range(0, len(remaining), _AUDIT_BATCH_MAX_FILES):
-        window = remaining[start : start + _AUDIT_BATCH_MAX_FILES]
-        generated = generated_paths(root, window)
-        candidates = [name for name in window if name not in generated]
-        if candidates:
-            break
-    batch = _audit_batch(root, candidates)
-    if not preflight_done:
-        return {"next_files": batch, "generation_preflight": _AUDIT_PREFLIGHT_REQUIRED}
-    handoff: dict[str, Any] = {
-        "next_files": batch,
-        "next_sources": _audit_sources(root, batch),
-    }
-    # Name forced high-risk paths up front so a receipt is not rejected for its risk.
-    forced = {
-        name: reason for name in batch if (reason := forced_high_risk(name)) is not None
-    }
-    if forced:
-        handoff["required_high_risk"] = forced
-    return handoff
-
-
-def _audit_report_guide(prompt: str | None) -> str | None:
-    """Return the prompt's report-writing sections, from Severity through Output format."""
-    if not prompt:
-        return None
-    start = prompt.find(_AUDIT_REPORT_GUIDE_START)
-    end = prompt.find(_AUDIT_REPORT_GUIDE_END, start)
-    if start < 0 or end < 0:
-        return None
-    return prompt[start:end].rstrip().removesuffix("---").rstrip()
-
-
-def _audit_review_handoff(
-    root: Path,
-    result: dict[str, Any],
-    coverage: dict,
-    *,
-    routine: bool = False,
-    audit_prompt: str | None = None,
-) -> dict[str, Any]:
-    """Return bounded continuation context without discarding recoverable evidence.
-
-    A routine handoff follows an accepted receipt batch: the host already holds
-    the full action and its own exclusions, so both are shortened. The last
-    handoff carries the report-writing sections so the host never recovers the
-    whole prompt and every receipt just to write the report.
-    """
-    gaps = (
-        result.get("coverage_gaps") if result["status"] == "AUDIT_INCOMPLETE" else None
-    )
-    remaining = (
-        gaps["remaining_files"]
-        if gaps is not None
-        else [
-            path
-            for path in coverage.get("files", [])
-            if path not in coverage.get("reviews", {})
-        ]
-    )
-    response = {
-        key: value
-        for key, value in result.items()
-        if key not in {"audit_prompt", "coverage", "coverage_gaps", "prompt_delivered"}
-    }
-    handoff = _audit_batch_handoff(
-        root,
-        remaining,
-        preflight_done=bool(coverage.get(_AUDIT_PREFLIGHT_KEY)),
-    )
-    batch = handoff["next_files"]
-    if gaps is not None:
-        response["coverage_gaps"] = {
-            **gaps,
-            "remaining_files": batch,
-            "remaining_file_count": len(remaining),
-            "remaining_files_truncated": len(remaining) > len(batch),
-        }
-    finished = not remaining and bool(coverage.get("files"))
-    routine = routine and not finished
-    exclusions = coverage.get("generated_exclusions", [])
-    report_guide = _audit_report_guide(audit_prompt) if finished else None
-    return {
-        **deepcopy(
-            {
-                **response,
-                "continue_review": True,
-                **(
-                    {"generated_exclusion_count": len(exclusions)}
-                    if routine
-                    else {"generated_exclusions": exclusions}
-                ),
-                "remaining_file_count": len(remaining),
-                "next_files": batch,
-                "remaining_phases": gaps["remaining_phases"]
-                if gaps is not None
-                else sorted(REVIEW_PHASES - set(coverage.get("completed_phases", [])))
-                if coverage.get("files")
-                else [],
-                "context_recovery_tool": "get_run_status",
-                "next_action": _AUDIT_ROUTINE_ACTION
-                if routine
-                else _AUDIT_HANDOFF_ACTION.format(reread=_REREAD_SAVED_PROMPT),
-            }
-        ),
-        **{key: value for key, value in handoff.items() if key != "next_files"},
-        # Durable per-file notes: the report is written from these, not from memory.
-        **({"candidate_notes": audit_candidate_notes(coverage)} if finished else {}),
-        **({"report_guide": report_guide} if report_guide else {}),
-    }
-
-
-def _show_audit_prompt(engine: Engine, prompt: str) -> None:
-    """Show the exact prompt to the developer; console and log never enter AI context."""
-    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    header = (
-        f"===== Software audit prompt for {engine.repo_root} "
-        f"({len(prompt)} characters, sha256 {digest}) ====="
-    )
-    text = f"{header}\n{prompt}\n===== End of software audit prompt ====="
-    logger.info("%s", text)
-    console = _console_for_progress()
-    if console is not None:
-        console.write(text)
-
-
-def _software_audit_result(
-    engine: Engine,
-    choice: str,
-    *,
-    select_after_report: bool = False,
-    deliver: bool = True,
-) -> dict[str, Any]:
-    """Prepare the automatic read-only audit or retain the human's exit choice."""
-    when = datetime.now(UTC)
-    project_name = _audit_project_name(engine)
-    if choice == "generate_report" or select_after_report:
-        destination = audit_report_path(project_name, when, engine.repo_root)
-        coverage = audit_inventory(engine.repo_root)
-        result = {
-            "status": "GENERATE_AUDIT_REPORT",
-            "choice": choice,
-            "select_after_report": select_after_report,
-            "repo_root": str(engine.repo_root),
-            "output_path": str(destination),
-            "audit_prompt": render_audit_prompt(when, _audit_revision(engine)),
-            "coverage": coverage,
-            "requested_at": datetime.now(UTC).isoformat(),
-            "message": (
-                "Write the software audit markdown to output_path and nowhere else. "
-                "Follow audit_prompt exactly, including its selectable-findings section. "
-                "Do not change application code, tests, dependencies, CI, or GitLab. "
-                "Do not commit or push. "
-                "Do not read the output_path draft. Send "
-                "progress.generation_preflight_done=true before numbered source arrives, "
-                "and never open generated code. Review next_files from next_sources and "
-                "do not read those paths again. After the last batch, write output_path "
-                "once from candidate_notes and call "
-                "choose_software_audit_action(repo_root=..., report_ready=True)."
-            ),
-        }
-        _show_audit_prompt(engine, result["audit_prompt"])
-    else:
-        result = {
-            "status": "DONE",
-            "choice": "done",
-            "message": "No further action. Do not change code, commit, or push.",
-        }
-    recorded = _record_audit_result(engine, result)
-    if deliver and _prompt_pending(engine.state.software_audit):
-        _mark_prompt_delivered(engine)
-    if result["status"] == "GENERATE_AUDIT_REPORT":
-        # The batch source is returned, never saved in run state.
-        return {
-            **recorded,
-            **_audit_batch_handoff(
-                engine.repo_root, result["coverage"]["files"], preflight_done=False
-            ),
-        }
-    return recorded
-
-
-def _audit_fix_from_report(
-    report: Path,
-    selected_ids: list[str] | None,
-    expected_report_hash: str | None = None,
-) -> dict[str, Any]:
-    """Return the human-checked audit items, or ask for that selection first."""
-    try:
-        text = report.read_text(encoding="utf-8")
-        if audit_report_is_draft(text):
-            return {
-                "status": "ITEMS_REQUIRED",
-                "choice": "fix_from_report",
-                "report_path": str(report),
-                "message": "Replace the incomplete progress draft with the complete audit findings report before report_ready. No fixes are authorized by a draft.",
-            }
-        report_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if expected_report_hash is not None and report_hash != expected_report_hash:
-            return {
-                "status": "ERROR",
-                "reason": "The audit report changed while the selection window was open. No fixes were authorized; review the new report first.",
-            }
-        items = audit_items(text)
-    except (OSError, UnicodeError) as exc:
-        log_unexpected(exc, "software audit report read")
-        return {
-            "status": "ERROR",
-            "choice": "fix_from_report",
-            "reason": f"The software audit report could not be read: {exc}",
-        }
-    if not items and audit_has_no_findings(text):
-        return {
-            "status": "NO_FINDINGS",
-            "choice": "fix_from_report",
-            "report_path": str(report),
-            "selected_items": [],
-            "message": "The report explicitly lists no selectable findings. No fixes were authorized.",
-        }
-    if not items:
-        return {
-            "status": "ITEMS_REQUIRED",
-            "choice": "fix_from_report",
-            "report_path": str(report),
-            "message": (
-                "The report has no selectable-findings lines. Regenerate it with one "
-                "`- ID | severity | location | problem` line per finding. "
-                "Do not invent items and do not change code."
-            ),
-        }
-    if selected_ids is None:
-        return {
-            "status": "SELECTION_REQUIRED",
-            "choice": "fix_from_report",
-            "report_path": str(report),
-            "items": items,
-            "report_hash": report_hash,
-            "message": (
-                "The human form shows one unchecked checkbox per item. "
-                "A tool argument cannot select items. An empty form fixes nothing."
-            ),
-        }
-    known = {item["id"] for item in items}
-    unknown = [item_id for item_id in selected_ids if item_id not in known]
-    if unknown:
-        return {
-            "status": "ERROR",
-            "choice": "fix_from_report",
-            "reason": "selected_ids includes an id that is not in the audit report: "
-            + ", ".join(unknown),
-        }
-    selected = [item for item in items if item["id"] in set(selected_ids)]
-    if not selected:
-        return {
-            "status": "NONE_SELECTED",
-            "choice": "fix_from_report",
-            "report_path": str(report),
-            "selected_items": [],
-            "message": "No audit items were checked. Do not change code, commit, or push.",
-        }
-    return {
-        "status": "FIX_FROM_AUDIT_REPORT",
-        "choice": "fix_from_report",
-        "report_path": str(report),
-        "selected_items": selected,
-        "message": (
-            "Fix only selected_items. Follow the fix_rules in this response: "
-            "reproduce the root cause, record the check that failed before the "
-            "change and passed after it, and put the why-comment on each changed "
-            "line. Leave every unchecked item unchanged. Unknown reachability is "
-            "not a false positive. Show the human one unchecked box per false "
-            "positive and record each checked id as failed. Do not call "
-            "submit_false_positive_approvals from this job. Do not commit, push, "
-            "or open a merge request."
-        ),
-    }
-
-
-def _software_audit_fix(
-    engine: Engine,
-    selected_ids: list[str] | None,
-    *,
-    expected_report_hash: str | None = None,
-) -> dict[str, Any]:
-    """Resolve a fix choice to checked report items. This writes no repository file."""
-    pending = engine.state.software_audit
-    destination = pending.get("output_path")
-    existing = Path(destination) if destination else None
-    if existing is None:
-        return _software_audit_result(
-            engine, "fix_from_report", select_after_report=True
-        )
-    if not pending.get("report_complete"):
-        return _deliver_compact_audit(engine, pending)
-    result = _audit_fix_from_report(existing, selected_ids, expected_report_hash)
-    if destination:
-        result.update(
-            output_path=destination,
-            select_after_report=pending.get("select_after_report", False),
-        )
-    return _record_audit_result(engine, result)
-
-
-def _report_format_issues(report: Path) -> list[str]:
-    """Read the finished audit report and list its departures from the required format."""
-    return audit_format_issues(report.read_text(encoding="utf-8"))
-
-
-def _record_audit_result(engine: Engine, result: dict[str, Any]) -> dict[str, Any]:
-    """Store the closing choice and return the same result."""
-    previous = engine.state.software_audit
-    details = dict(result)
-    if result["status"] != "GENERATE_AUDIT_REPORT" and previous.get("output_path"):
-        details = {
-            **{
-                key: previous[key]
-                for key in (
-                    "repo_root",
-                    "audit_prompt",
-                    "prompt_delivered",
-                    "output_path",
-                    "coverage",
-                    "report_complete",
-                    "items",
-                    "requested_at",
-                    "format_checked",
-                    "format_issues",
-                    _REPORT_GUIDE_DELIVERED,
-                    _CANDIDATE_NOTES_SHA256,
-                )
-                if key in previous
-            },
-            **details,
-        }
-    if details.get("output_path") and result["status"] in {
-        "GENERATE_AUDIT_REPORT",
-        "AUDIT_IN_PROGRESS",
-        "AUDIT_INCOMPLETE",
-    }:
-        persist_audit_draft(
-            Path(details["output_path"]),
-            engine.repo_root,
-            details.get("coverage") or {},
-            details.get("progress"),
-        )
-    engine.record_software_audit(
-        {
-            **details,
-            "choice": result.get("choice"),
-            "status": result["status"],
-            "report_path": details.get("report_path") or details.get("output_path"),
-        }
-    )
-    progress = result.get("progress") or {}
-    status = result["status"]
-    _editor_progress(
-        engine.repo_root,
-        "software-audit",
-        "Software audit",
-        progress.get("message") or result.get("message") or status,
-        status="WAITING_FOR_AI"
-        if status
-        in {
-            "GENERATE_AUDIT_REPORT",
-            "AUDIT_IN_PROGRESS",
-            "AUDIT_INCOMPLETE",
-            "FIX_FROM_AUDIT_REPORT",
-        }
-        else "WAITING_FOR_HUMAN"
-        if status
-        in {
-            "AUDIT_REPORT_GENERATED",
-            "CHOICE_REQUIRED",
-            "CHOICE_UNAVAILABLE",
-            "SELECTION_REQUIRED",
-        }
-        else status,
-        completed=progress.get("reviewed_files"),
-        total=progress.get("total_files"),
-    )
-    with _progress_console_lock:
-        if result["status"] in _AUDIT_PENDING:
-            if _progress_console_enabled:
-                _audit_progress_roots.add(engine.repo_root)
-        else:
-            _audit_progress_roots.discard(engine.repo_root)
-    if result["status"] in {
-        "GENERATE_AUDIT_REPORT",
-        "SELECTION_REQUIRED",
-        "ITEMS_REQUIRED",
-    }:
-        sink = progress_sink.get()
-        if sink is not None:
-            sink(
-                f"WAITING_FOR_AI | Software audit: {result['status']} | {result.get('message', '')}"
-            )
-    if not _publish_audit_activity(engine) and status in {
-        "ERROR",
-        "CONSENT_UNAVAILABLE",
-    }:
-        workflow.activity(
-            engine,
-            result.get("reason") or result.get("message") or status,
-            status="INTERRUPTED" if status == "CONSENT_UNAVAILABLE" else "FAILED",
-        )
-    return result
-
-
-async def _ask_software_audit_choice(
-    ctx: Context, engine: Engine
-) -> str | None | InputRequiredResult:
-    """Ask the human for one closing action. Cancel means stop."""
-    sink = progress_sink.get()
-    if sink is not None:
-        sink("WAITING_FOR_HUMAN | Choose the software audit action.")
-    if desktop_approval.available():
-        selected = await asyncio.to_thread(
-            desktop_approval.ask_choice,
-            "Software audit",
-            "The audit report is complete. Select findings to fix, or exit and keep the report.",
-            choice_labels(),
-        )
-        choice = normalize_choice(selected)
-        if choice is None:
-            raise ValueError(
-                _RAISE_THE_SOFTWARE_AUDIT_WINDOW_RETURNED_AN_UNKNOWN_CHOICE.format(
-                    selected
-                )
-            )
-        return choice
-    if not _form_supported(ctx):
-        return None
-    message = (
-        "The audit report is complete. Select findings to fix, or exit. "
-        "Cancel stops without code changes. Nothing is committed or pushed."
-    )
-    request_id = _bound_form_request(
-        ctx, engine.state.software_audit, _FORM_AUDIT_CHOICE
-    )
-    if request_id is None:
-        request_id = "legacy"
-        if _modern_protocol(ctx):
-            request_id = uuid4().hex
-            stored = dict(engine.state.software_audit)
-            stored["form_request_id"] = request_id
-            stored["form_slot"] = _FORM_AUDIT_CHOICE
-            engine.record_software_audit(stored)
-    response = await _fix_form_response(
-        ctx, message, SoftwareAuditChoice, request_id, _FORM_AUDIT_CHOICE
-    )
-    if isinstance(response, InputRequiredResult):
-        return response
-    if response.action != "accept" or response.data is None:
-        return "done"
-    return normalize_choice(response.data.action)
-
-
-async def _ask_audit_items(
-    ctx: Context, engine: Engine, items: list[dict[str, str]]
-) -> list[str] | None | InputRequiredResult:
-    """Show one unchecked box per audit item. None means the host must show them."""
-    sink = progress_sink.get()
-    if sink is not None:
-        sink(
-            f"WAITING_FOR_HUMAN | Software audit findings: {len(items)} unchecked items; no fixes authorized yet."
-        )
-    schema = _checkbox_model(
-        "SoftwareAuditFixes",
-        items,
-        lambda item: (
-            f"{item['id']}: {item['problem']}",
-            f"{item['severity']} at {item['location']}",
-        ),
-    )
-    if desktop_approval.available():
-        properties = schema.model_json_schema()["properties"]
-        for index, item in enumerate(items):
-            properties[f"finding_{index}"]["summary"] = (
-                f"{item['severity']} at {item['location']}"
-            )
-        response = await asyncio.to_thread(
-            desktop_approval.ask_checkboxes,
-            "Check only the audit items to fix. Every box starts unchecked. "
-            "Fix checked items changes only those items. Cancel fixes nothing.",
-            properties,
-            title="Software audit fixes",
-            detail_header="Finding",
-            submit_label="Fix checked items",
-        )
-        if response.get("action") != "accept":
-            return []
-        return [item["id"] for item in _checked(items, response.get("content") or {})]
-    if not _form_supported(ctx):
-        return None
-    message = (
-        "Check only the audit items to fix. Every box starts unchecked. "
-        "Submit fixes only the checked items. Cancel fixes nothing."
-    )
-    request_id = _bound_form_request(
-        ctx, engine.state.software_audit, _FORM_AUDIT_ITEMS
-    )
-    if request_id is None:
-        request_id = "legacy"
-        if _modern_protocol(ctx):
-            request_id = uuid4().hex
-            stored = dict(engine.state.software_audit)
-            stored["form_request_id"] = request_id
-            stored["form_slot"] = _FORM_AUDIT_ITEMS
-            engine.record_software_audit(stored)
-    response = await _fix_form_response(
-        ctx, message, schema, request_id, _FORM_AUDIT_ITEMS
-    )
-    if isinstance(response, InputRequiredResult):
-        return response
-    if response.action != "accept" or response.data is None:
-        return []
-    return [item["id"] for item in _checked(items, response.data.model_dump())]
 
 
 async def _wait_for_audit_handoff(selected: Engine) -> None:
@@ -5769,7 +3668,7 @@ def get_run_status(
     )
 
 
-_PROGRESS_INSTALL_THREAD = "progress-extension-install"
+_EDITOR_DIRECTORY_THREAD = "editor-directory"
 _LOG_SERVER_INTERRUPTED = (
     "Server stopped by SIGTERM or Ctrl+C; closing engines, windows and the console"
 )
@@ -5803,10 +3702,11 @@ def main() -> None:
     """Serve MCP tools over stdio until the client disconnects."""
     _install_host_logging()
     logger.info(_LOG_SERVING_STDIO, __version__)
-    # A second window must speak MCP while another window still holds the install lock.
+    # Leave the editor install folder without delaying the MCP handshake.
+    # The Windows installer installs the progress extension.
     threading.Thread(
-        target=install_progress_extension,
-        name=_PROGRESS_INSTALL_THREAD,
+        target=leave_owning_editor_directory,
+        name=_EDITOR_DIRECTORY_THREAD,
         daemon=True,
     ).start()
     # Ask about a run the last IDE session left unfinished, without blocking MCP.

@@ -8,10 +8,10 @@ import time
 import httpx
 import pytest
 
-from gitlab_security_mcp.advisory import _MAX_ADVISORY_BYTES, AdvisoryClient
 from gitlab_security_mcp.fanout import map_ordered
-from gitlab_security_mcp.gitlab_client import GitLabClient
-from gitlab_security_mcp.official_docs import REQUIRED_DOCS, OfficialDocs
+from gitlab_security_mcp.gitlab.client import GitLabClient
+from gitlab_security_mcp.review.advisory import _MAX_ADVISORY_BYTES, AdvisoryClient
+from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS, OfficialDocs
 from gitlab_security_mcp.util import (
     read_bounded_response,
     share_in_flight,
@@ -271,7 +271,7 @@ def test_source_receipt_cache_evicts_old_records_not_frequently_used_catalog(
 ):
     """Bound cache growth without repeatedly fetching the shared publisher catalog."""
     # Arrange
-    from gitlab_security_mcp import official_docs
+    from gitlab_security_mcp.review import official_docs
 
     monkeypatch.setattr(official_docs, "_MAX_SOURCE_CACHE", 4)
     requests = []
@@ -321,10 +321,10 @@ def test_parallel_gradle_findings_share_one_dependency_inspection(
     from unittest.mock import Mock
 
     from gitlab_security_mcp import engine as engine_module
-    from gitlab_security_mcp.advisory import AdvisoryLookup
     from gitlab_security_mcp.commands import CommandResult
     from gitlab_security_mcp.engine import Engine
     from gitlab_security_mcp.report import render
+    from gitlab_security_mcp.review.advisory import AdvisoryLookup
 
     show_all_warnings = "--warning-mode=all"
     parse = Mock(wraps=engine_module.parse_gradle_report)

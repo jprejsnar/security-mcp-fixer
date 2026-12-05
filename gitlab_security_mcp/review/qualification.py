@@ -25,8 +25,13 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from gitlab_security_mcp.commands import assert_allowed, resolve_tool, tool_name
-from gitlab_security_mcp.manifests import iter_files, java_project_root
-from gitlab_security_mcp.official_docs import manager_documentation
+from gitlab_security_mcp.dependencies.manifests import iter_files, java_project_root
+from gitlab_security_mcp.dependencies.validate import (
+    _run_result,
+    java_wrapper,
+)
+from gitlab_security_mcp.dependencies.versions import is_major_upgrade, parse_version
+from gitlab_security_mcp.review.official_docs import manager_documentation
 from gitlab_security_mcp.util import (
     atomic_write_text,
     json_object,
@@ -34,11 +39,6 @@ from gitlab_security_mcp.util import (
     read_bounded,
     resolve_inside,
 )
-from gitlab_security_mcp.validate import (
-    _run_result,
-    java_wrapper,
-)
-from gitlab_security_mcp.versions import is_major_upgrade, parse_version
 
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_DEPENDENCY_ROLLBACK_FAILED = "Could not restore dependency file %s: %s"
@@ -480,6 +480,22 @@ def _sources(value: object, label: str) -> list[str]:
                 _RAISE_REQUIRES_HTTPS_URLS_WITHOUT_CREDENTIALS.format(label)
             )
     return value
+
+
+PACKAGE_REVIEW_IDENTITY = ("ecosystem", "package", "target")
+
+
+def identify_package_review(review: dict, plan: dict) -> dict:
+    """Copy the selected plan's identity when the host omits those fields.
+
+    A supplied value is left unchanged so a contradiction can be rejected.
+    The caller's mapping is not modified.
+    """
+    identified = dict(review)
+    for key in PACKAGE_REVIEW_IDENTITY:
+        if identified.get(key) in (None, ""):
+            identified[key] = plan.get(key)
+    return identified
 
 
 def review_package(review: dict) -> None:

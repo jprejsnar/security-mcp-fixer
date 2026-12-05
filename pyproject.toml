@@ -22,18 +22,18 @@ dev = ["anyio>=4.16.0,<5", "pytest>=9.2.0", "ruff>=0.17.6,<1"]
 [project.scripts]
 gitlab-security-mcp = "gitlab_security_mcp.server:main"
 
-[tool.setuptools]
-packages = ["gitlab_security_mcp"]
+[tool.setuptools.packages.find]
+include = ["gitlab_security_mcp*"]
 
 # The release version is written only in gitlab_security_mcp/__init__.py.
 [tool.setuptools.dynamic]
 version = { attr = "gitlab_security_mcp.__version__" }
 
 [tool.setuptools.package-data]
-gitlab_security_mcp = [
+gitlab_security_mcp = ["editor_progress/*"]
+"gitlab_security_mcp.audit" = [
     "software_audit_prompt.md",
     "software_audit_fix_rules.md",
-    "editor_progress/*",
 ]
 
 [tool.pytest.ini_options]

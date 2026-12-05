@@ -9,12 +9,14 @@ from subprocess import TimeoutExpired
 
 import pytest
 
-from gitlab_security_mcp.advisory import AdvisoryLookup
 from gitlab_security_mcp.commands import CommandResult, assert_allowed
+from gitlab_security_mcp.dependencies.validate import _lint_result, _product_result
 from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.qualification import (
+from gitlab_security_mcp.review.advisory import AdvisoryLookup
+from gitlab_security_mcp.review.qualification import (
     capture_version_alignment,
     dependency_file_hashes,
+    identify_package_review,
     load_policy,
     review_major_upgrade,
     review_package,
@@ -24,7 +26,6 @@ from gitlab_security_mcp.qualification import (
     tree_snapshot,
     validate_edits,
 )
-from gitlab_security_mcp.validate import _lint_result, _product_result
 from tests.conftest import manager_doc_sources, select_release_for_test
 
 
@@ -105,8 +106,8 @@ def test_node_validation_stops_after_required_check_fails(
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.manifests import detect_stack
-    from gitlab_security_mcp.validate import _node
+    from gitlab_security_mcp.dependencies.manifests import detect_stack
+    from gitlab_security_mcp.dependencies.validate import _node
 
     manifest = tmp_path / "package.json"
     manifest.write_text(
@@ -176,8 +177,8 @@ def test_node_validation_stops_when_required_lint_script_is_missing(tmp_path):
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.manifests import detect_stack
-    from gitlab_security_mcp.validate import _node
+    from gitlab_security_mcp.dependencies.manifests import detect_stack
+    from gitlab_security_mcp.dependencies.validate import _node
 
     manifest = tmp_path / "package.json"
     manifest.write_text(
@@ -1189,7 +1190,10 @@ def test_validation_matrix_never_runs_lint_before_qualification(package_engine):
 def test_lint_rule_inventory_preserves_unique_structured_and_text_rule_names():
     """Export exact rule IDs across supported lint formats without losing raw issues."""
     # Arrange
-    from gitlab_security_mcp.validate import _lint_result, lint_rule_inventory
+    from gitlab_security_mcp.dependencies.validate import (
+        _lint_result,
+        lint_rule_inventory,
+    )
 
     structured = json.dumps(
         [
@@ -1474,7 +1478,7 @@ def test_lint_only_mode_never_launches_product_work(
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.validate import run_validation
+    from gitlab_security_mcp.dependencies.validate import run_validation
 
     (tmp_path / filename).write_text(source, encoding="utf-8")
     runner = Mock()
@@ -2478,7 +2482,7 @@ def test_bounded_reads_close_streams_and_limit_allocation(
     from io import BytesIO
     from pathlib import Path
 
-    from gitlab_security_mcp.qualification import _read_bounded
+    from gitlab_security_mcp.review.qualification import _read_bounded
 
     stream = BytesIO(b"abcde" if oversized else b"abcd")
     monkeypatch.setattr(Path, "open", lambda *args, **kwargs: stream)
@@ -2784,7 +2788,7 @@ def test_incompatible_product_framework_requires_review(
 def test_native_dotnet_smoke_filter_variants(tmp_path, flag, value):
     """Allow only known MSTest/NUnit, xUnit v3, and TUnit smoke categories."""
     # Arrange
-    from gitlab_security_mcp.qualification import _check_variants
+    from gitlab_security_mcp.review.qualification import _check_variants
 
     argv = ["dotnet", "test", "--configuration", "Release", "--nologo", flag, value]
 
@@ -2853,7 +2857,7 @@ def test_tree_snapshot_stops_at_the_byte_budget_before_later_files(
     # Arrange
     from pathlib import Path
 
-    from gitlab_security_mcp import qualification
+    from gitlab_security_mcp.review import qualification
 
     monkeypatch.setattr(qualification, "MAX_TREE_BYTES", 10)
     for name in ("a.txt", "b.txt", "c.txt"):
@@ -2885,7 +2889,7 @@ def test_tree_snapshot_reuses_unchanged_digests_and_rereads_changes(
     import time
     from pathlib import Path
 
-    from gitlab_security_mcp import qualification
+    from gitlab_security_mcp.review import qualification
 
     old = time.time_ns() - 10_000_000_000
     for name in ("same.txt", "edited.txt"):
@@ -3189,7 +3193,9 @@ def test_failed_dependency_restore_is_logged_and_preserved(
         """Fail the restore after the hash check has selected this file."""
         raise OSError(_ROLLBACK_DISK)
 
-    monkeypatch.setattr("gitlab_security_mcp.qualification.atomic_write_text", fail)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.review.qualification.atomic_write_text", fail
+    )
 
     # Act
     with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
@@ -3268,3 +3274,21 @@ def test_raw_hash_from_an_older_receipt_still_matches_the_workspace(tmp_path):
     # Assert
     assert result["status"] == "ROLLED_BACK"
     assert workspace.read_text(encoding="utf-8") == _WORKSPACE_ORIGINAL
+
+
+def test_package_review_identity_comes_from_the_selected_plan():
+    """Omitted identity fields are copied from the plan, and a contradiction stays."""
+    # Arrange
+    plan = {"ecosystem": "npm", "package": "left-pad", "target": "1.3.0"}
+    review = {"documentation": {"complete": True}}
+
+    # Act
+    filled = identify_package_review(review, plan)
+    contradicted = identify_package_review({**review, "target": "9.9.9"}, plan)
+
+    # Assert
+    assert filled["ecosystem"] == "npm"
+    assert filled["package"] == "left-pad"
+    assert filled["target"] == "1.3.0"
+    assert contradicted["target"] == "9.9.9"
+    assert "ecosystem" not in review

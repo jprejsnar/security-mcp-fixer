@@ -16,8 +16,7 @@ import pytest
 from mcp.types import ClientCapabilities
 
 from gitlab_security_mcp import server, workflow
-from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.software_audit import (
+from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
     REQUIRED_REPORT_SECTIONS,
     REVIEW_PHASES,
@@ -32,6 +31,7 @@ from gitlab_security_mcp.software_audit import (
     record_audit_coverage,
     render_audit_prompt,
 )
+from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.util import checkout_file_id
 
 _NOT_APPLICABLE = {
@@ -78,7 +78,7 @@ def _compliant_report(selectable: str) -> str:
 def isolate_native_choices_and_home(tmp_path, monkeypatch):
     """Keep simulated native flows from opening real windows or writing real home reports."""
     monkeypatch.setattr(
-        "gitlab_security_mcp.software_audit.Path.home", lambda: tmp_path
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: tmp_path
     )
     monkeypatch.setattr(
         server.desktop_approval, "ask_choice", Mock(return_value="fix_from_report")
@@ -555,7 +555,7 @@ def test_report_path_uses_the_project_and_a_windows_safe_utc_stamp(
     """Name the home-directory report from the GitLab project and a basic ISO stamp."""
     # Arrange
     monkeypatch.setattr(
-        "gitlab_security_mcp.software_audit.Path.home", lambda: tmp_path
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: tmp_path
     )
     moment = datetime(2026, 11, 18, 19, 56, 7, tzinfo=UTC)
 
@@ -772,7 +772,9 @@ def test_generate_report_returns_the_prompt_and_home_path(tmp_path, monkeypatch)
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     context = _context()
@@ -1661,7 +1663,7 @@ def test_high_risk_receipt_accepts_explained_none_or_candidates(tmp_path):
 def test_high_risk_paths_are_forced_and_tests_are_exempt(path, reason):
     """Trust-boundary, data, and deployment paths cannot be marked standard."""
     # Arrange
-    from gitlab_security_mcp.software_audit import forced_high_risk
+    from gitlab_security_mcp.audit.software_audit import forced_high_risk
 
     # Act
     result = forced_high_risk(path)
@@ -2137,7 +2139,9 @@ def test_fix_choice_argument_does_not_start_a_scan(tmp_path, monkeypatch):
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
@@ -2158,7 +2162,9 @@ def test_scan_progress_then_report_ready_opens_the_exact_report(tmp_path, monkey
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     boxes = Mock(return_value={"action": "accept", "content": {"finding_0": True}})
@@ -2231,7 +2237,9 @@ def test_report_ready_never_uses_an_unrelated_report(
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     boxes = AsyncMock()
@@ -2292,7 +2300,9 @@ def test_report_ready_requests_the_required_format_once(tmp_path, monkeypatch):
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setattr(server, "_ask_audit_items", AsyncMock())
@@ -2345,7 +2355,9 @@ def test_background_handoff_stays_visible_after_the_starting_request(
 
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     engine.state.fix_selection = {"request_id": "owned", "status": "AWAITING_HUMAN"}
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
@@ -2479,7 +2491,9 @@ def test_invalid_audit_progress_does_not_change_the_pending_scan(
     # Arrange
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     initial = server._software_audit_result(
@@ -2507,7 +2521,9 @@ def test_fix_choice_requires_selectable_findings(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     report = _report(home, "# Audit\n")
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout", report=report)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
@@ -2543,7 +2559,9 @@ def test_fix_choice_lists_unchecked_items_before_any_edit(tmp_path, monkeypatch)
             ]
         ),
     )
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     monkeypatch.setattr(server.desktop_approval, "available", lambda: False)
     engine = _engine(tmp_path / "checkout", report=report)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
@@ -2578,7 +2596,9 @@ def test_fix_choice_keeps_only_checked_items(tmp_path, monkeypatch):
             ]
         ),
     )
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout", report=report)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
@@ -2609,7 +2629,9 @@ def test_empty_checkbox_selection_fixes_nothing(tmp_path, monkeypatch):
         home,
         "### 7. Selectable findings\n- R01 | High | src/App.cs:12 | Null on startup\n",
     )
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout", report=report)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
@@ -2637,7 +2659,9 @@ def test_unknown_audit_item_is_rejected(tmp_path, monkeypatch):
         home,
         "### 7. Selectable findings\n- R01 | High | src/App.cs:12 | Null on startup\n",
     )
-    monkeypatch.setattr("gitlab_security_mcp.software_audit.Path.home", lambda: home)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.audit.software_audit.Path.home", lambda: home
+    )
     engine = _engine(tmp_path / "checkout", report=report)
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
 
@@ -3344,7 +3368,7 @@ def test_mixed_selection_returns_approved_source_work_before_the_audit(
 def test_repeated_persistence_of_one_batch_adds_one_progress_section(tmp_path):
     """Server and editor hooks persist the same batch; the AI-read draft must not repeat it."""
     # Arrange
-    from gitlab_security_mcp.software_audit import persist_audit_draft
+    from gitlab_security_mcp.audit.software_audit import persist_audit_draft
 
     report = tmp_path / "project_2026-11-20T000000Z_software_audit_report.md"
     coverage = {"files": ["a.py", "b.py"], "reviews": {"a.py": {}}}

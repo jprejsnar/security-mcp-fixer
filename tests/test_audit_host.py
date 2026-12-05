@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gitlab_security_mcp.audit_host import handle_event, install_hooks, main
+from gitlab_security_mcp.audit.host import handle_event, install_hooks, main
 
 
 @pytest.fixture
@@ -263,7 +263,7 @@ def test_malformed_hook_input_is_reported_instead_of_claiming_success():
     argv = [
         sys.executable,
         "-m",
-        "gitlab_security_mcp.audit_host",
+        "gitlab_security_mcp.audit.host",
         "--host",
         "cursor",
         "--event",
@@ -290,7 +290,7 @@ def test_malformed_hook_input_is_reported_instead_of_claiming_success():
 def test_continuation_turns_are_capped_independent_of_repository_size(audit):
     """Each automatic continuation is a paid AI turn; a large inventory must not raise the cap."""
     # Arrange
-    from gitlab_security_mcp import audit_host
+    from gitlab_security_mcp.audit import host as audit_host
 
     state_path, state, _, payload = audit
     files = [f"src/File{index}.java" for index in range(495)]
@@ -313,13 +313,18 @@ def test_continuation_turns_are_capped_independent_of_repository_size(audit):
 
     # Assert
     assert turns == audit_host._MAX_CONTINUATIONS < len(files)
+    binding = json.loads(
+        next(Path.home().rglob("audit-hosts/*.json")).read_text(encoding="utf-8")
+    )
+    assert binding["active"] is False
+    assert handle_event("cursor", "stop", payload) == {}
 
 
 @pytest.mark.parametrize("host", ["cursor", "copilot", "vscode-local"])
 def test_host_differences_come_only_from_its_profile(audit, host):
     """Shared continuation logic is host-agnostic; each profile supplies the native shape."""
     # Arrange
-    from gitlab_security_mcp.audit_host import _MAX_CONTINUATIONS, HOSTS, _continuation
+    from gitlab_security_mcp.audit.host import _MAX_CONTINUATIONS, HOSTS, _continuation
 
     _, _, report, payload = audit
     root = Path(payload["cwd"]).resolve()

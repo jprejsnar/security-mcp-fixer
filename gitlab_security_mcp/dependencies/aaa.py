@@ -7,7 +7,7 @@ import os
 import re
 from pathlib import Path
 
-from gitlab_security_mcp.manifests import _read_json, iter_files
+from gitlab_security_mcp.dependencies.manifests import _read_json, iter_files
 from gitlab_security_mcp.util import atomic_write_text, log_unexpected
 
 _MAX_SLUG_LENGTH = 60

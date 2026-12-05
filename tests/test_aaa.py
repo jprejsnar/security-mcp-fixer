@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from gitlab_security_mcp.aaa import (
+from gitlab_security_mcp.dependencies.aaa import (
     DEPENDENCY_STRATEGIES,
     generate_aaa_test,
 )
@@ -136,7 +136,7 @@ def test_node_frameworks_receive_an_aaa_base_image_test(
 def test_package_type_defaults_when_metadata_is_missing_or_invalid(tmp_path):
     """Module syntax falls back to CommonJS when package.json cannot say otherwise."""
     # Arrange
-    from gitlab_security_mcp.aaa import _package_type
+    from gitlab_security_mcp.dependencies.aaa import _package_type
 
     missing = tmp_path / "missing"
     invalid = tmp_path / "invalid"

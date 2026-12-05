@@ -17,6 +17,11 @@ from gitlab_security_mcp.util import (
     _resource_interval,
     exception_record,
     log_concurrency,
+    log_unexpected,
+)
+
+_FANOUT_SIBLING_FAILURE = (
+    "fan-out worker failed after another worker had already failed"
 )
 
 MAX_WORKERS = 8
@@ -32,7 +37,8 @@ def map_ordered[Item, Result](
 
     The caller owns shutdown of any client the function uses. An exception
     from function propagates after the pool finishes work it already started
-    and cancels work it has not started.
+    and cancels work it has not started. A second worker that also fails is
+    logged with its type, message, cause, and stack.
     on_result runs on the caller thread as each result arrives, before more
     work is submitted. Its index identifies the original input position.
     """
@@ -75,7 +81,14 @@ def map_ordered[Item, Result](
             raise
         finally:
             for future in pending:
-                future.cancel()
+                if future.cancel():
+                    continue
+                try:
+                    error = future.exception()
+                except BaseException as exc:
+                    error = exc
+                if error is not None and error is not failure:
+                    log_unexpected(error, _FANOUT_SIBLING_FAILURE)
             elapsed = perf_counter() - started
             log_concurrency(
                 "fanout",

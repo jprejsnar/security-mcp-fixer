@@ -66,8 +66,8 @@ def start_owned_task(
     repo_root: Path,
     request_id: str,
     worker: Coroutine[Any, Any, None],
-) -> None:
-    """Keep the request's task owned until completion and log escaping failures."""
+) -> asyncio.Task:
+    """Create the request's task, keep it owned until completion, and return it."""
     task = tasks[request_id] = asyncio.create_task(worker)
 
     def release(completed: asyncio.Task) -> None:
@@ -80,6 +80,7 @@ def start_owned_task(
             )
 
     task.add_done_callback(release)
+    return task
 
 
 _LOG_STARTING_APPROVAL_WINDOW = "Starting approval window pid=%s title=%r choices=%s"

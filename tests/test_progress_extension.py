@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from gitlab_security_mcp import __version__
-from gitlab_security_mcp.progress_extension import (
+from gitlab_security_mcp.progress.extension import (
     _editor_cli,
     _linux_process_tree,
     _posix_process_tree,
@@ -180,7 +180,7 @@ def test_editor_cli_reports_an_oversized_launcher(tmp_path, monkeypatch, caplog)
     # Arrange
     limit = 32
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._MAX_LAUNCHER_BYTES", limit
+        "gitlab_security_mcp.progress.extension._MAX_LAUNCHER_BYTES", limit
     )
     launcher = tmp_path / "bin" / "code.cmd"
     launcher.parent.mkdir()
@@ -207,7 +207,7 @@ def test_linux_proc_tree_keeps_the_editor_executable(tmp_path, monkeypatch):
     )
     binary = tmp_path / "cursor"
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._linked_executable",
+        "gitlab_security_mcp.progress.extension._linked_executable",
         lambda _entry: binary,
     )
 
@@ -233,7 +233,7 @@ def test_linux_proc_tree_skips_a_malformed_stat_line(tmp_path, monkeypatch):
     (broken / "stat").write_text("41 (bad) S not-a-pid\n", encoding="utf-8")
     binary = tmp_path / "cursor"
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._linked_executable",
+        "gitlab_security_mcp.progress.extension._linked_executable",
         lambda _entry: binary,
     )
 
@@ -250,16 +250,16 @@ def test_a_stuck_process_list_does_not_stop_the_server(monkeypatch, caplog):
     """A ps timeout is an identification failure and the server still starts."""
     # Arrange
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.sys.platform", "darwin")
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.sys.platform", "darwin")
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.Path.is_dir", lambda _self: False
+        "gitlab_security_mcp.progress.extension.Path.is_dir", lambda _self: False
     )
 
     def run(*_args, **_kwargs):
         """Stall the process listing."""
         raise subprocess.TimeoutExpired(["ps"], 5)
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.run_for_lifetime", run)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
 
     # Act
     with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
@@ -301,27 +301,33 @@ def test_editor_cli_finds_resources_above_a_linux_bin_directory(tmp_path):
     assert os.path.normcase(found) == os.path.normcase(cli)
 
 
-def test_the_server_speaks_mcp_while_the_extension_install_is_still_running(
+def test_the_server_speaks_mcp_without_installing_the_progress_extension(
     monkeypatch,
 ):
-    """One window's install lock must not delay another window's MCP handshake."""
+    """Editor-directory cleanup must not delay MCP, and startup must not install."""
     # Arrange
     from gitlab_security_mcp import server
 
     release = threading.Event()
     started = threading.Event()
+    installed = threading.Event()
     monkeypatch.setenv("PROGRESS_CONSOLE", "off")
 
-    def install():
-        """Block the way a locked install does."""
+    def leave():
+        """Block the way a slow editor lookup does."""
         release.wait(timeout=_INSTALL_BLOCK_SECONDS)
 
+    def install():
+        """Record an install the server must not start."""
+        installed.set()
+
     def run(*_args, **_kwargs):
-        """Record that the protocol started and release the installer."""
+        """Record that the protocol started and release the directory lookup."""
         started.set()
         release.set()
 
-    monkeypatch.setattr(server, "install_progress_extension", install)
+    monkeypatch.setattr(server, "leave_owning_editor_directory", leave)
+    monkeypatch.setattr(server, "install_progress_extension", install, raising=False)
     monkeypatch.setattr(server.mcp, "run", run)
     worker = threading.Thread(target=server.main)
 
@@ -335,6 +341,7 @@ def test_the_server_speaks_mcp_while_the_extension_install_is_still_running(
 
     # Assert
     assert ready
+    assert not installed.is_set()
     assert not worker.is_alive()
 
 
@@ -422,9 +429,9 @@ def test_ps_asks_for_the_full_command_so_a_long_path_is_not_cut(monkeypatch):
         recorded["argv"] = argv
         return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.run_for_lifetime", run)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.Path.is_dir", lambda _self: False
+        "gitlab_security_mcp.progress.extension.Path.is_dir", lambda _self: False
     )
 
     # Act
@@ -440,14 +447,14 @@ def test_an_unreadable_process_tree_is_not_an_install_failure(monkeypatch, caplo
     """A missing process list is an identification failure, not an install failure."""
     # Arrange
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.sys.platform", "win32")
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.sys.platform", "win32")
 
     def broken():
         """Fail while reading the process list."""
         raise OSError("process snapshot failed")
 
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._windows_process_tree", broken
+        "gitlab_security_mcp.progress.extension._windows_process_tree", broken
     )
 
     # Act
@@ -464,20 +471,20 @@ def test_an_install_error_does_not_escape_to_the_server(monkeypatch, tmp_path, c
     # Arrange
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.editor_command",
+        "gitlab_security_mcp.progress.extension.editor_command",
         lambda *_args: [str(tmp_path / "Cursor.exe"), str(tmp_path / "cli.js")],
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._windows_process_tree",
+        "gitlab_security_mcp.progress.extension._windows_process_tree",
         lambda: ({}, {}),
     )
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.sys.platform", "win32")
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.sys.platform", "win32")
 
     def broken(_path):
         """Fail while building the VSIX."""
         raise ValueError("package.json is missing")
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.write_vsix", broken)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.write_vsix", broken)
 
     # Act
     with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
@@ -509,14 +516,14 @@ def _editor_with_installed(monkeypatch, tmp_path, listing):
     calls = []
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._reload_required_version", None
+        "gitlab_security_mcp.progress.extension._reload_required_version", None
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.editor_command",
+        "gitlab_security_mcp.progress.extension.editor_command",
         lambda *_args: [str(tmp_path / "Cursor.exe"), str(tmp_path / "cli.js")],
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._windows_process_tree",
+        "gitlab_security_mcp.progress.extension._windows_process_tree",
         lambda: ({}, {}),
     )
 
@@ -528,7 +535,7 @@ def _editor_with_installed(monkeypatch, tmp_path, listing):
             "Completed", (), {"returncode": 0, "stdout": stdout, "stderr": ""}
         )()
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.run_for_lifetime", run)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
     return calls
 
 
@@ -551,7 +558,7 @@ def test_server_leaves_the_editor_installation_folder(
 ):
     """A working directory inside the editor install would block its update."""
     # Arrange
-    from gitlab_security_mcp import progress_extension
+    from gitlab_security_mcp.progress import extension as progress_extension
 
     (tmp_path / image).parent.mkdir(parents=True)
     (tmp_path / image).write_bytes(b"")
@@ -632,11 +639,11 @@ def test_server_startup_installs_when_an_editor_launched_it(monkeypatch, tmp_pat
     calls = []
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.editor_command",
+        "gitlab_security_mcp.progress.extension.editor_command",
         lambda *_args: [str(tmp_path / "Cursor.exe"), str(tmp_path / "cli.js")],
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._windows_process_tree",
+        "gitlab_security_mcp.progress.extension._windows_process_tree",
         lambda: ({}, {}),
     )
 
@@ -645,7 +652,7 @@ def test_server_startup_installs_when_an_editor_launched_it(monkeypatch, tmp_pat
         calls.append((argv, kwargs))
         return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.run_for_lifetime", run)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
 
     # Act
     install_progress_extension()
@@ -670,11 +677,11 @@ def test_two_windows_install_one_editors_extension_one_at_a_time(monkeypatch, tm
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     editor = tmp_path / "Cursor.exe"
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.editor_command",
+        "gitlab_security_mcp.progress.extension.editor_command",
         lambda *_args: [str(editor), str(tmp_path / "cli.js")],
     )
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension._windows_process_tree",
+        "gitlab_security_mcp.progress.extension._windows_process_tree",
         lambda: ({}, {}),
     )
 
@@ -691,7 +698,7 @@ def test_two_windows_install_one_editors_extension_one_at_a_time(monkeypatch, tm
             state["current"] -= 1
         return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr("gitlab_security_mcp.progress_extension.run_for_lifetime", run)
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
     first = threading.Thread(target=install_progress_extension)
     second = threading.Thread(target=install_progress_extension)
 
@@ -714,7 +721,7 @@ def test_unit_tests_do_not_install_the_extension(monkeypatch):
     # Arrange
     calls = []
     monkeypatch.setattr(
-        "gitlab_security_mcp.progress_extension.run_for_lifetime",
+        "gitlab_security_mcp.progress.extension.run_for_lifetime",
         lambda *_args, **_kwargs: calls.append(True),
     )
 

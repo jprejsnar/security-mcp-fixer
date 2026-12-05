@@ -14,45 +14,8 @@ from xml.etree.ElementTree import ParseError
 import httpx
 import pytest
 
-from gitlab_security_mcp import package_releases, security_artifacts, util
-from gitlab_security_mcp.commands import CommandResult, progress_sink
-from gitlab_security_mcp.git_ops import (
-    GitOps,
-    gitlab_project_from_remote,
-    is_metadata_path,
-    meaningful_status,
-)
-from gitlab_security_mcp.gitlab_client import (
-    _GITLAB_BACKOFF_SECONDS,
-    GitLabClient,
-    _response_excerpt,
-    _retry_wait,
-)
-from gitlab_security_mcp.official_docs import (
-    DocSource,
-    OfficialDocs,
-    _unique,
-)
-from gitlab_security_mcp.package_releases import (
-    MAX_RELEASE_BYTES,
-    release_catalog,
-    reviewed_selection,
-)
-from gitlab_security_mcp.progress import mirror_directory
-from gitlab_security_mcp.report import (
-    _dismissal_summary,
-    _unit_test_validation,
-    _validation_caveats,
-    render,
-    write_unresolved_report,
-)
-from gitlab_security_mcp.security_artifacts import (
-    _record_failure,
-    _snapshot,
-    archive_run_logs,
-    review_security_artifacts,
-)
-from gitlab_security_mcp.software_audit import (
+from gitlab_security_mcp import util
+from gitlab_security_mcp.audit.software_audit import (
     REVIEW_PHASES,
     audit_has_no_findings,
     audit_inventory,
@@ -61,7 +24,46 @@ from gitlab_security_mcp.software_audit import (
     persist_audit_draft,
     record_audit_coverage,
 )
-from gitlab_security_mcp.source_findings import (
+from gitlab_security_mcp.commands import CommandResult, progress_sink
+from gitlab_security_mcp.dependencies import releases as package_releases
+from gitlab_security_mcp.dependencies.releases import (
+    MAX_RELEASE_BYTES,
+    release_catalog,
+    reviewed_selection,
+)
+from gitlab_security_mcp.git_ops import (
+    GitOps,
+    gitlab_project_from_remote,
+    is_metadata_path,
+    meaningful_status,
+)
+from gitlab_security_mcp.gitlab import artifacts as security_artifacts
+from gitlab_security_mcp.gitlab.artifacts import (
+    _record_failure,
+    _snapshot,
+    archive_run_logs,
+    review_security_artifacts,
+)
+from gitlab_security_mcp.gitlab.client import (
+    _GITLAB_BACKOFF_SECONDS,
+    GitLabClient,
+    _response_excerpt,
+    _retry_wait,
+)
+from gitlab_security_mcp.progress.publish import mirror_directory
+from gitlab_security_mcp.report import (
+    _dismissal_summary,
+    _unit_test_validation,
+    _validation_caveats,
+    render,
+    write_unresolved_report,
+)
+from gitlab_security_mcp.review.official_docs import (
+    DocSource,
+    OfficialDocs,
+    _unique,
+)
+from gitlab_security_mcp.review.source_findings import (
     _MAX_APPROVAL_REASON,
     MAX_SOURCE_BYTES,
     SourceEvidence,
@@ -618,7 +620,7 @@ def test_documentation_progress_and_page_failures_stay_informational(
 
     token = progress_sink.set(fail)
     monkeypatch.setattr(
-        "gitlab_security_mcp.official_docs._pages_for",
+        "gitlab_security_mcp.review.official_docs._pages_for",
         lambda _finding, pages: pages,
     )
 
@@ -633,7 +635,7 @@ def test_documentation_progress_and_page_failures_stay_informational(
         )
         empty = docs._read_page({"name": PAGE_NAME, "url": PAGE_URL, "markers": ()})
         monkeypatch.setattr(
-            "gitlab_security_mcp.official_docs.timed_http_stream", fail_stream
+            "gitlab_security_mcp.review.official_docs.timed_http_stream", fail_stream
         )
         doc_logger = logging.getLogger("gitlab_security_mcp")
         previous = doc_logger.propagate
@@ -689,7 +691,7 @@ def _redirected_page():
         """Call the real reader with the redirected stream installed."""
         return original(self, page)
 
-    from gitlab_security_mcp import official_docs
+    from gitlab_security_mcp.review import official_docs
 
     official_docs.timed_http_stream = stream
     client = httpx.Client()

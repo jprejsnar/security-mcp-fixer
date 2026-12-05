@@ -6,15 +6,14 @@ later server that can take the lock while a checkpoint exists knows the run
 was interrupted rather than still active in another editor window.
 
 When a job finishes, the server saves a checkpoint: the complete in-memory run
-state plus the exact content of every changed checkout file. Resuming puts the
-checkout back to that checkpoint, which undoes only the half-done job's edits,
+state plus a git blob id for every changed checkout file. Resuming reads those
+blobs back into the worktree, which undoes only the half-done job's edits,
 and restarts that job. Aborting moves every change into one named git stash,
 returns to main, deletes the run's own merged branch, and resets the run state.
 """
 
 from __future__ import annotations
 
-import base64
 import errno
 import json
 import logging
@@ -30,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from gitlab_security_mcp import __version__
 from gitlab_security_mcp.commands import CommandRunner
 from gitlab_security_mcp.git_ops import GitOps, is_metadata_path
-from gitlab_security_mcp.progress import publish
+from gitlab_security_mcp.progress.publish import publish
 from gitlab_security_mcp.state import RunState
 from gitlab_security_mcp.util import (
     GIT_OPERATION_FAILURES,
@@ -58,11 +57,8 @@ _LOCK_PROBE_LEGACY = "probe legacy lock"
 _LOCK_CLOSE_PROBE = "close ownership probe"
 _LOCK_RELEASE = "release lock"
 _WINDOWS_ERROR_ATTRIBUTE = "winerror"
-_CHECKPOINT_FORMAT = 1
+_CHECKPOINT_FORMAT = 2
 _LOCK_BYTES = 1
-# A checkpoint that would copy more changed-file content than this is saved
-# without it; that run can still be aborted but not resumed.
-MAX_CHECKPOINT_FILE_BYTES = 64 * 1024 * 1024
 _MAIN_BRANCH = "main"
 _ABORT_STASH_MESSAGE = "gitlab-security-mcp aborted run {}"
 _WORKFLOW_TASK = "workflow"
@@ -94,11 +90,16 @@ JOB_LABELS = (
 ) = range(1, len(JOB_LABELS) + 1)
 JOB_COUNT = len(JOB_LABELS)
 
+_STATUS_NOT_STARTED = "NOT_STARTED"
+_STATUS_PRECHECK_PASSED = "PRECHECK_PASSED"
+_TOOL_RUN_PRECHECKS = "run_prechecks"
+_REASON_PRECHECK_NOT_PASSED = "Precheck not passed"
+_REASON_PULLS_NOT_SUCCEEDED = "Pulls not succeeded"
+_REASON_BRANCH_NOT_CREATED = "Branch not created yet"
 _PRECHECK_NEXT_TOOL = {
-    "PRECHECK_PASSED": "pull_main_twice",
+    _STATUS_PRECHECK_PASSED: "pull_main_twice",
     "PULLS_SUCCEEDED": "create_security_branch",
 }
-_DEFAULT_NEXT_TOOL = "complete_security_run"
 _JOB_ORDER_STATUS = "JOB_ORDER_REQUIRED"
 _JOB_ORDER_MESSAGE = (
     "Finish the current job before starting another. Call {} to continue."
@@ -120,13 +121,7 @@ _AUDIT_REPORT_STATUSES = {
     "FIX_FROM_AUDIT_REPORT",
     "ITEMS_REQUIRED",
 }
-# Delivery markers describe what the previous AI session already holds.
-_AUDIT_DELIVERY_KEYS = (
-    "prompt_delivered",
-    "fix_rules_delivered",
-    "report_guide_delivered",
-    "candidate_notes_sha256",
-)
+# Resume drops every delivery flag audit/delivery.py sets.
 _AUDIT_FIX_KEYS = ("selected_items", "report_hash", "choice")
 _NEXT_TOOL = {
     JOB_DOWNLOAD: "list_security_findings",
@@ -167,8 +162,8 @@ _RAISE_GIT_OPERATION = (
     "A git {operation} is in progress. Finish or abort it, then try again."
 )
 _RAISE_NOT_RESTORABLE = (
-    "The checkpoint did not keep file contents because they exceeded the size "
-    "limit, so the run cannot be resumed; abort it instead."
+    "The checkpoint could not store its changed files in git, so the run "
+    "cannot be resumed; abort it instead."
 )
 _RAISE_UNSAFE_PATH = "Refusing to restore a path outside the checkout: {}"
 _LOG_CHECKPOINT_FAILED = (
@@ -176,9 +171,9 @@ _LOG_CHECKPOINT_FAILED = (
     "previous checkpoint: %s"
 )
 _LOG_CHECKPOINT_UNREADABLE = "Ignoring an unreadable interrupted-run checkpoint %s: %s"
-_LOG_CHECKPOINT_TOO_LARGE = (
-    "Changed files under %s exceed %s bytes; this checkpoint can be aborted but "
-    "not resumed"
+_LOG_CHECKPOINT_BLOB_FAILED = (
+    "Checkpoint for %s could not store %s in git; this checkpoint can be "
+    "aborted but not resumed: %s"
 )
 _LOG_CHECKPOINT_FILE_PRESERVED = (
     "Checkpoint for %s cannot read %s, probably held open by another program; "
@@ -379,15 +374,14 @@ def _json_default(value: object) -> object:
 def _changed_file_contents(
     engine: Engine,
 ) -> tuple[dict[str, str | None], bool, list[str]]:
-    """Copy every changed checkout file; None marks a deleted tracked file.
+    """Store a git blob id for every changed file; None marks a deletion.
 
     A file another program holds open, such as an Office ``~$`` owner file,
     is listed as preserved: resume leaves it untouched instead of failing the
-    whole checkpoint.
+    whole checkpoint. The checkpoint JSON keeps the blob id, not the bytes.
     """
     contents: dict[str, str | None] = {}
     preserved: list[str] = []
-    total = 0
     for path in engine.git.changed_paths():
         target = engine.repo_root / path
         if not target.is_file():
@@ -405,13 +399,17 @@ def _changed_file_contents(
             )
             preserved.append(path)
             continue
-        total += len(data)
-        if total > MAX_CHECKPOINT_FILE_BYTES:
+        try:
+            contents[path] = engine.git.store_blob(data)
+        except GIT_OPERATION_FAILURES as exc:
             logger.warning(
-                _LOG_CHECKPOINT_TOO_LARGE, engine.repo_root, MAX_CHECKPOINT_FILE_BYTES
+                _LOG_CHECKPOINT_BLOB_FAILED,
+                engine.repo_root,
+                path,
+                exc,
+                exc_info=exc,
             )
             return {}, False, preserved
-        contents[path] = base64.b64encode(data).decode("ascii")
     return contents, True, preserved
 
 
@@ -554,7 +552,7 @@ def _restore_files(
         if encoded is None:
             target.unlink(missing_ok=True)
             continue
-        data = base64.b64decode(encoded)
+        data = engine.git.read_blob(encoded)
         if target.is_file() and target.read_bytes() == data:
             continue
         undone.append(path)
@@ -569,6 +567,8 @@ def _resumed_audit(root: Path, saved: dict, current_job: int) -> dict:
     Audit review is read-only, so its receipts are taken from the newer
     inspection file. Selected audit fixes restart, so the human chooses again.
     """
+    from gitlab_security_mcp.audit.delivery import _AUDIT_DELIVERY_KEYS
+
     audit = dict(saved)
     if current_job == JOB_AUDIT:
         try:
@@ -738,6 +738,15 @@ def abort_run(engine: Engine) -> dict[str, Any]:
 def precheck_next_tool(status: str) -> str | None:
     """Name the job 1 step that follows a successful precheck or pull."""
     return _PRECHECK_NEXT_TOOL.get(status)
+
+
+def refusal_next_tool(status: str, reason: str) -> str | None:
+    """Name the precheck tool a call made before that step should use."""
+    if status == _STATUS_NOT_STARTED:
+        return _TOOL_RUN_PRECHECKS
+    if reason == _REASON_PULLS_NOT_SUCCEEDED and status == _STATUS_PRECHECK_PASSED:
+        return _PRECHECK_NEXT_TOOL[_STATUS_PRECHECK_PASSED]
+    return None
 
 
 def start(engine: Engine) -> None:

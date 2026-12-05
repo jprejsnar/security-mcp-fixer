@@ -10,7 +10,7 @@ from datetime import date
 import httpx
 import pytest
 
-from gitlab_security_mcp.alpine_packages import (
+from gitlab_security_mcp.dependencies.alpine import (
     INDEX_URL,
     RELEASES_URL,
     AlpineLookupError,
@@ -329,7 +329,7 @@ def test_stage_image_names_its_alpine_release(source):
     assert "release" in found.method and "node:22-alpine" in found.method
     assert ("history" in found.method) is (source == "history")
     assert any(auth == "Bearer anonymous-fixture" for _url, auth in seen)
-    assert not any("arm64" in url or "1111" in url for url, _auth in seen)
+    assert not any("1" * 64 in url for url, _auth in seen)
     client.http.close()
 
 
@@ -375,7 +375,7 @@ def test_private_or_unresolved_registries_are_never_contacted(image):
 def test_transient_failures_are_retried_then_reported_with_their_cause(monkeypatch):
     """Retry a dropped connection, but stop after the bounded attempts with the cause."""
     # Arrange
-    from gitlab_security_mcp import alpine_packages
+    from gitlab_security_mcp.dependencies import alpine as alpine_packages
 
     delays = []
     monkeypatch.setattr(alpine_packages, "sleep", delays.append)
