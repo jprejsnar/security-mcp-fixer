@@ -225,7 +225,7 @@ def review_security_artifacts(
                             0,
                             "Prior run has an unsuccessful or uncertain GitLab dismissal",
                         )
-                except (UnicodeError, ValueError, TypeError):
+                except UnicodeError, ValueError, TypeError:
                     record(path, 0, "Prior run state is malformed or unreadable")
                 continue
             if path.suffix.lower() not in {".log", ".jsonl"}:
@@ -253,7 +253,7 @@ def review_security_artifacts(
                             )
                         if failure:
                             record(path, number, failure)
-                    except (UnicodeError, ValueError):
+                    except UnicodeError, ValueError:
                         record(path, number, "Log entry is malformed or unreadable")
         if _snapshot(root) != snapshot:
             raise ValueError(
@@ -519,7 +519,7 @@ def archive_run_logs(
             ):
                 raise ValueError(_RAISE_LOGS_CHANGED_DURING_ARCHIVE)
         os.replace(temporary, target)
-    except (OSError, ValueError, zipfile.BadZipFile):
+    except OSError, ValueError, zipfile.BadZipFile:
         Path(temporary).unlink(missing_ok=True)
         raise
     removed = []

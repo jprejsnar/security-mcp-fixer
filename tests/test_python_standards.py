@@ -93,7 +93,7 @@ def test_python_objects_are_documented(source_path):
     "source_path", PYTHON_FILES, ids=lambda path: path.relative_to(ROOT).as_posix()
 )
 def test_text_io_declares_encoding(source_path):
-    """Keep text decoding identical on Python 3.11 and 3.15's UTF-8 default."""
+    """Keep text decoding explicit on the Python 3.15.2 floor."""
     # Arrange
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(source_path))
@@ -161,13 +161,13 @@ def test_unit_tests_follow_arrange_act_assert(source_path):
 
 
 @pytest.mark.parametrize("source_path", SOURCE_FILES, ids=lambda path: path.name)
-def test_source_retains_python_311_syntax(source_path):
-    """Parse production modules with the Python 3.11 grammar."""
+def test_source_retains_python_315_syntax(source_path):
+    """Parse production modules with the Python 3.15 grammar."""
     # Arrange
     source = source_path.read_text(encoding="utf-8")
 
     # Act
-    tree = ast.parse(source, filename=str(source_path), feature_version=(3, 11))
+    tree = ast.parse(source, filename=str(source_path), feature_version=(3, 15))
 
     # Assert
     assert isinstance(tree, ast.Module)

@@ -872,7 +872,7 @@ def _cited(lines: list[str], start: object) -> tuple[int, str] | None:
     """Return the 1-based cited line when it falls inside the file."""
     try:
         number = int(start)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if number < 1 or number > len(lines):
         return None

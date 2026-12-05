@@ -783,6 +783,8 @@ schemas and approval annotations remain unchanged. The MCP response middleware
 also compacts canonical SDK JSON text without removing fields, truncating
 evidence or changing string contents. Custom Markdown, exact number spellings
 that cannot round-trip, error flags and structured results are preserved.
+A structured status of `ERROR` is also marked `is_error`, so the client treats
+that call as a tool failure while the structured fields stay available.
 It handles both typed and serialized SDK result envelopes, so compaction and
 the bounded progress fallback work on actual stdio calls, not only direct tests.
 Live progress remains available.
@@ -2492,7 +2494,7 @@ The wheel is **not** a bundled Python interpreter or a system-tool installer.
 Provision these separately on the machine, container, or remote environment
 where the MCP server runs:
 
-- **Required for the server:** Python 3.11 or newer with `venv` and `pip`, and
+- **Required for the server:** Python 3.15.2 or newer with `venv` and `pip`, and
   Git. On Windows, the supplied installer also needs the `py` launcher for a
   new environment and PowerShell 7 (`pwsh`) on `PATH`.
 - **Required host:** VS Code with an agent-capable Copilot harness, or Cursor/
@@ -2533,13 +2535,13 @@ installed separately.
 
 ### Prerequisites
 
-- Python 3.11 or newer, including `pip` and `venv`, and Git on Windows,
+- Python 3.15.2 or newer, including `pip` and `venv`, and Git on Windows,
   macOS, or Linux. VS Code and Cursor start the `gitlab-security-mcp` Python
   program; Git is required before that program can check or update a checkout.
   The Windows helper
   [Install-GitLabSecurityMcp.ps1](Install-GitLabSecurityMcp.ps1) stops before
-  it creates or changes an environment when `py -3` is missing, older than
-  3.11, or has no `venv` and `pip`, and when `git` is missing. It does not
+  it creates or changes an environment when `py -3.15` is missing, older than
+  3.15.2, or has no `venv` and `pip`, and when `git` is missing. It does not
   install them for you. On Windows, install them with the
   [winget commands](#install-windows-prerequisites-with-winget).
 - PowerShell 7 (`pwsh`) before a Windows install that uses the same helper.
@@ -3204,7 +3206,7 @@ already exist, install dependencies, check the source, and build:
 ### Windows build
 
 ```powershell
-py -3 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m ruff check gitlab_security_mcp server.py tests
 .\.venv\Scripts\python.exe -m ruff format --check gitlab_security_mcp server.py tests
@@ -3216,7 +3218,7 @@ Get-ChildItem .\dist\*.whl
 ### macOS and Linux build
 
 ```bash
-python3 -m venv .venv
+python3.15 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m ruff check gitlab_security_mcp server.py tests
 .venv/bin/python -m ruff format --check gitlab_security_mcp server.py tests
@@ -3293,14 +3295,14 @@ application checkout. Wheel users can skip directly to
 ### Source installation on Windows
 
 ```powershell
-py -3 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ### Source installation on macOS and Linux
 
 ```bash
-python3 -m venv .venv
+python3.15 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
@@ -3311,13 +3313,13 @@ global Python installation cannot select the wrong server.
 ### Install Windows prerequisites with winget
 
 Run these three commands once in Windows PowerShell or PowerShell 7 before the
-Windows helper. PowerShell 7 provides `pwsh`. Python 3.14 satisfies the 3.11
-minimum and includes the `py` launcher, `venv`, and `pip`. Git for Windows
+Windows helper. PowerShell 7 provides `pwsh`. Python 3.15.2 is the minimum
+and includes the `py` launcher, `venv`, and `pip`. Git for Windows
 provides `git`.
 
 ```powershell
 winget install --id Microsoft.PowerShell -e
-winget install --id Python.Python.3.14 -e
+winget install --id Python.Python.3.15 -e --version 3.15.2
 winget install --id Git.Git -e
 ```
 
@@ -3328,7 +3330,7 @@ helper does not install these programs.
 
 **Windows upgrades:** close **all instances of VS Code and Cursor**, including
 Agents/background windows, before installing. Install PowerShell 7, Python
-3.11 or newer, and Git with the
+3.15.2 or newer, and Git with the
 [winget commands](#install-windows-prerequisites-with-winget), then use a
 standalone PowerShell window. The helper checks all three before it creates
 or changes the environment.
@@ -3343,7 +3345,7 @@ wheel and run it instead of the raw pip command:
 ```
 
 The helper defaults to `$HOME\Tools\gitlab-security-mcp`. It checks PowerShell
-7, Python 3.11, pip, and Git, then checks for a locked launcher **before** pip
+7, Python 3.15.2, pip, and Git, then checks for a locked launcher **before** pip
 can alter the installation. It creates the environment if needed. A lock produces the explicit close-all-windows message; the helper
 never kills applications or server processes. It reinstalls the package to repair
 an interrupted upgrade and checks dependencies. Use `-InstallDirectory` for a
@@ -3354,7 +3356,7 @@ For a first installation or upgrade on macOS/Linux, after stopping the host's
 server connection, use the equivalent dedicated environment:
 
 ```bash
-python3 -m venv "$HOME/Tools/gitlab-security-mcp"
+python3.15 -m venv "$HOME/Tools/gitlab-security-mcp"
 "$HOME/Tools/gitlab-security-mcp/bin/python" -m pip install --upgrade --force-reinstall "$HOME/Downloads/gitlab_security_mcp-<version>-py3-none-any.whl"
 "$HOME/Tools/gitlab-security-mcp/bin/python" -m pip show gitlab-security-mcp
 "$HOME/Tools/gitlab-security-mcp/bin/python" -m pip check
@@ -3765,7 +3767,7 @@ resume a run. A saved checkpoint can be restored only after the user chooses
 | Installed `gitlab-security-mcp` entry point | Obtain the new trusted wheel; stop all connections using that environment; install the wheel into that exact environment; check version/dependencies; start the connection again. Updating the source clone alone has no effect. |
 | Virtualenv Python plus the absolute source `server.py` | Obtain reviewed source changes in that clone; install changed runtime requirements into its configured virtualenv if needed; stop/start the connection. Source-only changes need no wheel build or reinstall. |
 
-For Windows wheel deployments, install PowerShell 7, Python 3.11 or newer,
+For Windows wheel deployments, install PowerShell 7, Python 3.15.2 or newer,
 and Git with the
 [winget commands](#install-windows-prerequisites-with-winget). Close all
 VS Code/Cursor windows, including Agents/background windows, and use
@@ -3823,7 +3825,7 @@ environment and list anything still behind:
 `--upgrade-strategy eager` updates transitive dependencies within their
 constraints. `pip list --outdated` compares versions with the configured index
 but does not prove that a newer release fits the entire dependency graph.
-Keep package bounds and the Python 3.11 minimum unless deliberately changing
+Keep package bounds and the Python 3.15.2 minimum unless deliberately changing
 support. `pip check` must report no broken requirements. Run the unit
 suite before trusting a development environment, then start the MCP connection
 again. Restarting loads the upgraded libraries; an open server keeps the old
@@ -4602,7 +4604,7 @@ Keep transport and forms in [the MCP server](gitlab_security_mcp/server.py),
 live workflow/authorization in [the engine](gitlab_security_mcp/engine.py), and
 discovery, evidence validation and product checks in their existing helper modules.
 Helpers take only the inputs they use; package review validates evidence without
-returning a source-edit plan. Python 3.11+ supplies `tomllib` directly.
+returning a source-edit plan. Python 3.15.2 supplies `tomllib` directly.
 Retain tests for active safety contracts; remove obsolete scaffolding and tests
 for deleted behavior, not callbacks or platform paths merely absent from one run.
 
@@ -4625,7 +4627,7 @@ Run development commands from this MCP project's root. Use the equivalent
 .\.venv\Scripts\python.exe -W error::DeprecationWarning -W error::ResourceWarning -m pytest -q -W error::pytest.PytestUnraisableExceptionWarning -W error::pytest.PytestUnhandledThreadExceptionWarning
 ```
 
-GitHub Actions runs that check on Python 3.11 and 3.14 from
+GitHub Actions runs that check on Python 3.15.2 from
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The workflow grants
 `GITHUB_TOKEN` read access to contents and runs on `push` and `pull_request`.
 Action commits are pinned in [`.github/workflows/actions.lock`](.github/workflows/actions.lock).
@@ -4645,17 +4647,17 @@ Remove-Item Env:\SECURITY_MCP_DESKTOP_TESTS
 
 ### Python and AAA standards
 
-The support floor remains Python 3.11. Follow [PEP 8](https://peps.python.org/pep-0008/),
+The support floor is Python 3.15.2. Follow [PEP 8](https://peps.python.org/pep-0008/),
 [PEP 257](https://peps.python.org/pep-0257/), the official
 [docstring guidance](https://docs.python.org/3/tutorial/controlflow.html#documentation-strings),
-and [Python porting guidance](https://docs.python.org/3/whatsnew/3.15.html#porting-to-python-3-15)
-without introducing newer-only syntax or APIs. Text I/O uses explicit UTF-8;
-injected clients stay caller-owned. Python 3.15 makes UTF-8 the default
-encoding ([PEP 686](https://peps.python.org/pep-0686/)), while 3.11 may use a
-locale code page such as cp1252. Text reads, writes, `open()` and text-mode
-subprocess calls in source and tests therefore pass `encoding`; desktop
-PowerShell windows also emit UTF-8. Generator-based context managers are
-annotated as `Generator`, not the deprecated `Iterator` overload.
+and [Python porting guidance](https://docs.python.org/3/whatsnew/3.15.html#porting-to-python-3-15).
+Text I/O uses explicit UTF-8;
+injected clients stay caller-owned. Python 3.15 uses UTF-8 as the default
+encoding ([PEP 686](https://peps.python.org/pep-0686/)). Text reads, writes,
+`open()` and text-mode subprocess calls in source and tests still pass
+`encoding`; desktop PowerShell windows also emit UTF-8. Generator-based context managers are
+annotated as `Generator`, not the deprecated `Iterator` overload. Generic functions
+use type parameters, and those annotations omit the default send and return parameters.
 
 Ruff also checks async misuse, logging calls/formatting, known correctness
 errors, explicit text encodings, context-manager annotations and context-managed
@@ -4680,7 +4682,7 @@ ownership, side effects, failures, and limits. Private and nested helpers have
 docstrings or leading intent comments. Tests follow Arrange-Act-Assert (AAA);
 comments explain non-obvious intent instead of narrating every statement.
 
-The standards suite checks lint, formatter compliance, Python 3.11 source
+The standards suite checks lint, formatter compliance, Python 3.15 source
 syntax, explicit text encodings, and documentation on named definitions in
 maintained source and tests:
 

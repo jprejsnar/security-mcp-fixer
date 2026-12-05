@@ -891,7 +891,7 @@ def _editor_progress(
     try:
         publish_editor_progress(root, task_id, label, message, **details)
         _publish_extension_reload_notice(root)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         logger.warning(_LOG_EDITOR_PROGRESS_FAILED, root, exc_info=True)
 
 
@@ -932,7 +932,7 @@ def _seconds_since(stamp: str) -> int | None:
     """
     try:
         moment = datetime.fromisoformat(stamp)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
@@ -1272,7 +1272,7 @@ def _compact_tool_text(result: CallToolResult) -> None:
             continue
         try:
             payload = json.loads(item.text)
-        except (ValueError, RecursionError):
+        except ValueError, RecursionError:
             continue
         # Round-trip equality protects custom JSON number spellings and precision.
         if json.dumps(payload, ensure_ascii=False, indent=2) == item.text:
@@ -1424,6 +1424,14 @@ async def _progress_middleware(
             result.structured_content if isinstance(result, CallToolResult) else result
         )
         status = payload.get("status", "") if isinstance(payload, dict) else ""
+        if (
+            isinstance(result, CallToolResult)
+            and status == _STATUS_ERROR
+            and not result.is_error
+        ):
+            # The model reads is_error. A structured ERROR without that flag
+            # looks like a successful tool call. Keep the structured fields.
+            result.is_error = True
         ownership_blocked = status in (
             workflow.RUN_ACTIVE_ELSEWHERE,
             workflow.RUN_OWNER_LOCK_ERROR,
@@ -1534,7 +1542,7 @@ async def _progress_middleware(
 
 
 @contextlib.asynccontextmanager
-async def _server_lifespan(_server: MCPServer) -> AsyncGenerator[dict[str, Any], None]:
+async def _server_lifespan(_server: MCPServer) -> AsyncGenerator[dict[str, Any]]:
     """Run shutdown while the SDK event loop still owns the background tasks."""
     try:
         yield {}
@@ -4671,7 +4679,7 @@ def _audit_sources(root: Path, batch: list[str]) -> dict[str, str]:
     for name in batch:
         try:
             text = (root / name).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except OSError, UnicodeDecodeError:
             unreadable += 1
             continue
         sources[name] = "\n".join(

@@ -225,7 +225,7 @@ def install_progress_extension() -> None:
         else:
             tree = _posix_process_tree()
         command = editor_command(os.getppid(), *tree)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except OSError, ValueError, subprocess.TimeoutExpired:
         logger.warning(_LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS, exc_info=True)
         return
     if command is None:
@@ -276,7 +276,7 @@ def leave_editor_directory(image: Path, cwd: Path | None = None) -> Path | None:
 
 
 @contextmanager
-def _editor_install_lock(editor: str) -> Generator[None, None, None]:
+def _editor_install_lock(editor: str) -> Generator[None]:
     """Serialize installs that share one editor's extension directory."""
     override = os.environ.get(_INSTALL_LOCK_ENV)
     directory = (
@@ -349,7 +349,7 @@ def _install_with_command(command: list[str]) -> None:
                 timeout=_INSTALL_TIMEOUT_SECONDS,
                 env=child_env,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             logger.warning(_LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION, exc_info=True)
             return
     if completed.returncode != 0:
@@ -387,7 +387,7 @@ def _installed_version(
             timeout=_INSTALL_TIMEOUT_SECONDS,
             env=env,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         logger.warning(_LOG_EXTENSION_LIST_FAILED, exc_info=True)
         return None
     if completed.returncode != 0:
@@ -432,7 +432,7 @@ def _linux_process_tree(
         pid = int(entry.name)
         try:
             parsed = _proc_stat((entry / "stat").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             continue
         if parsed is None:
             continue

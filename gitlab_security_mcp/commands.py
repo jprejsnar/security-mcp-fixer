@@ -486,7 +486,7 @@ def _inside_repo(raw: str, repo_root: Path) -> bool:
         if not path.is_absolute():
             path = repo_root / path
         path.resolve().relative_to(repo_root.resolve())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return True
 
@@ -1262,7 +1262,7 @@ def _nt_resume_process():
 
     try:
         resume = ctypes.WinDLL("ntdll").NtResumeProcess
-    except (AttributeError, OSError):
+    except AttributeError, OSError:
         return None
     resume.argtypes = [wintypes.HANDLE]
     resume.restype = wintypes.LONG
@@ -1576,7 +1576,7 @@ def _kill_tree(process: subprocess.Popen[str]) -> None:
                     check=False,
                     shell=False,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError, subprocess.TimeoutExpired:
                 logging.getLogger(_LOGGER_NAME).warning(
                     _LOG_COMMAND_TREE_TERMINATION_FAILED_ATTEMPTING_DIRECT_KILL,
                     process.pid,

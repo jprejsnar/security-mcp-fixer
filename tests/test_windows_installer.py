@@ -172,7 +172,7 @@ def _run_restricted(executable, command):
     )
 
 
-def test_installer_stops_when_python_311_is_not_installed(tmp_path):
+def test_installer_stops_when_the_python_floor_is_not_installed(tmp_path):
     """PowerShell 7 alone must not create an environment when Python is missing."""
     # Arrange
     executable = _shell("pwsh")
@@ -190,12 +190,12 @@ def test_installer_stops_when_python_311_is_not_installed(tmp_path):
     # Assert
     combined = result.stdout + result.stderr
     assert result.returncode != 0
-    assert "Python 3.11 or newer is not installed" in combined
+    assert "Python 3.15.2 or newer is not installed" in combined
     assert not install.exists()
 
 
 def test_installer_stops_when_git_is_not_installed(tmp_path):
-    """Python 3.11 must not create an environment when Git is missing."""
+    """The Python floor must not create an environment when Git is missing."""
     # Arrange
     executable = _shell("pwsh")
     py = shutil.which("py")

@@ -55,16 +55,17 @@ function Get-PythonVersion {
     return $parsed
 }
 
-function Assert-Python311Installed {
+function Assert-PythonFloorInstalled {
     param([string] $ExistingPython)
 
-    $missing = ('Installation blocked: Python 3.11 or newer is not installed. ' +
-        'Install Python 3.11 or newer from python.org, including the py launcher and pip, ' +
+    $MinimumPython = [version]'3.15.2'
+    $missing = ('Installation blocked: Python 3.15.2 or newer is not installed. ' +
+        'Install Python 3.15.2 or newer from python.org, including the py launcher and pip, ' +
         'then rerun this installer.')
     if (Test-Path -LiteralPath $ExistingPython -PathType Leaf) {
         $version = Get-PythonVersion -Executable $ExistingPython -PrefixArguments @()
-        if ($null -eq $version -or $version -lt [version]'3.11.0') {
-            throw "Installation blocked: $ExistingPython is not Python 3.11 or newer."
+        if ($null -eq $version -or $version -lt $MinimumPython) {
+            throw "Installation blocked: $ExistingPython is not Python 3.15.2 or newer."
         }
         $null = & $ExistingPython -m pip --version
         if ($LASTEXITCODE -ne 0) {
@@ -77,13 +78,13 @@ function Assert-Python311Installed {
     if ($null -eq $launcher) {
         throw $missing
     }
-    $version = Get-PythonVersion -Executable $launcher.Source -PrefixArguments @('-3')
-    if ($null -eq $version -or $version -lt [version]'3.11.0') {
+    $version = Get-PythonVersion -Executable $launcher.Source -PrefixArguments @('-3.15')
+    if ($null -eq $version -or $version -lt $MinimumPython) {
         throw $missing
     }
-    $null = & $launcher.Source -3 -c 'import venv, ensurepip'
+    $null = & $launcher.Source -3.15 -c 'import venv, ensurepip'
     if ($LASTEXITCODE -ne 0) {
-        throw ('Installation blocked: Python 3.11 or newer is installed, but venv or pip is unavailable. ' +
+        throw ('Installation blocked: Python 3.15.2 or newer is installed, but venv or pip is unavailable. ' +
             'Reinstall Python with those features, then rerun this installer.')
     }
 }
@@ -132,7 +133,7 @@ No applications or servers were automatically terminated.
 }
 
 Assert-PowerShell7Installed
-Assert-Python311Installed -ExistingPython $python
+Assert-PythonFloorInstalled -ExistingPython $python
 Assert-GitInstalled
 Assert-LauncherAvailable -LauncherPath $launcher
 if (-not $PSCmdlet.ShouldProcess($installRoot, "Install or repair GitLab security MCP from $wheel")) {

@@ -280,7 +280,7 @@ _FILE_LOCK_BYTES = 1
 
 
 @contextmanager
-def cross_process_lock(path: Path) -> Generator[None, None, None]:
+def cross_process_lock(path: Path) -> Generator[None]:
     """Hold an exclusive OS lock on ``path`` shared by every server process.
 
     Windows ``LK_LOCK`` retries for about 10 seconds, then raises ``OSError``;
@@ -646,9 +646,7 @@ def log_concurrency(kind: str, name: str, **fields: object) -> None:
 
 
 @contextmanager
-def logged_lock(
-    lock: threading.Lock | threading.RLock, name: str
-) -> Generator[None, None, None]:
+def logged_lock(lock: threading.Lock | threading.RLock, name: str) -> Generator[None]:
     """Acquire a lock and log only when another thread already held it.
 
     The wait is measured before the critical section. The record is written
@@ -722,7 +720,7 @@ def share_in_flight(
 
 
 @contextmanager
-def log_task(name: str) -> Generator[None, None, None]:
+def log_task(name: str) -> Generator[None]:
     """Log how long a task took and the CPU, memory and GC it used.
 
     The record is one stderr JSON line. It has no arguments, source, or secrets.
@@ -769,7 +767,7 @@ def _measure(value: object) -> int:
         return 0
     try:
         return len(json.dumps(ready, ensure_ascii=False, separators=(",", ":")))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
@@ -818,7 +816,7 @@ def _json_object(text: str) -> dict | None:
         return None
     try:
         parsed = json.loads(text)
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -954,7 +952,7 @@ def _request_bytes(response: httpx.Response | None) -> int | None:
     ):
         try:
             return len(request.content)
-        except (httpx.RequestNotRead, httpx.StreamConsumed, httpx.HTTPError):
+        except httpx.RequestNotRead, httpx.StreamConsumed, httpx.HTTPError:
             continue
     return None
 
@@ -972,7 +970,7 @@ def _response_bytes(response: httpx.Response | None) -> int | None:
         return downloaded
     try:
         return len(response.content)
-    except (httpx.ResponseNotRead, httpx.StreamConsumed, httpx.HTTPError):
+    except httpx.ResponseNotRead, httpx.StreamConsumed, httpx.HTTPError:
         return None
 
 
@@ -984,7 +982,7 @@ def _http_log_url(url: str | httpx.URL) -> str:
                 username="", password="", query=None, fragment=None
             )
         )
-    except (httpx.InvalidURL, ValueError):
+    except httpx.InvalidURL, ValueError:
         return "[invalid URL]"
 
 
@@ -998,7 +996,7 @@ def timed_http_stream(
     log_path: Path | None = None,
     operation: str | None = None,
     **kwargs,
-) -> Generator[httpx.Response, None, None]:
+) -> Generator[httpx.Response]:
     """Time a request through body consumption and log safe concurrent spans.
 
     Only the final append is serialized. Network and body work stay concurrent.

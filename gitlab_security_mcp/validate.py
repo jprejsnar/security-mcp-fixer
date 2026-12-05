@@ -893,7 +893,7 @@ def _lint_result(result: CommandResult) -> dict:
     for stream in (result.stdout, result.stderr):
         try:
             reports = json.loads(stream)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             reports = None
         if isinstance(reports, list) and all(
             isinstance(report, dict) and isinstance(report.get("messages"), list)

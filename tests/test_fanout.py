@@ -636,7 +636,7 @@ def test_http_timings_include_body_failures_without_secrets(
                 response.raise_for_status()
                 if outcome == "body_error":
                     raise ValueError("secret-body")
-        except (httpx.HTTPError, ValueError):
+        except httpx.HTTPError, ValueError:
             assert outcome != "success"
 
     # Assert

@@ -232,7 +232,7 @@ def _nvd_retry_delay(error: httpx.HTTPError, attempt: int) -> float | None:
                     if date.tzinfo is None:
                         date = date.replace(tzinfo=UTC)
                     delay = (date - datetime.now(UTC)).total_seconds()
-                except (ValueError, TypeError, OverflowError):
+                except ValueError, TypeError, OverflowError:
                     delay = -1
             if delay >= 0:
                 return delay

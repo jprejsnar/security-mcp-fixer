@@ -1206,7 +1206,7 @@ def _parsed_yaml_digest(raw: bytes) -> str | None:
     """Hash parsed YAML settings, or return None when the bytes are not YAML."""
     try:
         data = YAML(typ="safe", pure=True).load(raw.decode("utf-8"))
-    except (YAMLError, UnicodeDecodeError):
+    except YAMLError, UnicodeDecodeError:
         return None
     canonical = json.dumps(data, sort_keys=True, default=str, ensure_ascii=False)
     return (

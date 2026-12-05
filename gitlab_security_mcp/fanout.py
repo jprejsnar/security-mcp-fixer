@@ -11,7 +11,6 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from itertools import islice
 from time import perf_counter
-from typing import TypeVar
 
 from gitlab_security_mcp.util import (
     _resource_counters,
@@ -22,11 +21,8 @@ from gitlab_security_mcp.util import (
 
 MAX_WORKERS = 8
 
-Item = TypeVar("Item")
-Result = TypeVar("Result")
 
-
-def map_ordered(
+def map_ordered[Item, Result](
     function: Callable[[Item], Result],
     items: Iterable[Item],
     *,

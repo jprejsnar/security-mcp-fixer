@@ -1716,6 +1716,7 @@ def test_package_selection_compacts_completed_verification_only(scenario, compac
     # Assert
     expected = messages[-1:] if compact else messages
     assert delivered == messages
+    assert result.is_error is (scenario == "error")
     assert result.structured_content["progress_output"] == expected
     assert result.content[0].text == "## Execution Progress\n```text\n" + (
         "\n".join(expected) + "\n```"

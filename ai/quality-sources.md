@@ -8,7 +8,7 @@ Sites: https://www.python.org/ and https://docs.python.org/
 
 - Prefer the obvious, readable form. Explicit is better than implicit. Simple is better than nested. An error may stay out of the log only when the startup guardrail already records it in the result or in a warning. If a fact is ambiguous, look it up instead of guessing. That is PEP 20: https://peps.python.org/pep-0020/
 - Match this repository's Ruff settings. Do not restyle unrelated code to satisfy a general style page. PEP 8 is the public baseline: https://peps.python.org/pep-0008/
-- Use the standard library and current language docs for the module you touch. Check the versionchanged notes. Do not adopt syntax or APIs that need a newer interpreter than 3.11.
+- Use the standard library and current language docs for the module you touch. Check the versionchanged notes. Do not adopt syntax or APIs that need a newer interpreter than 3.15.2.
 - Name exceptions you handle. Close files you open. Pass `encoding` for text. Keep public behavior stable when a cleanup is possible without a rewrite.
 - Do not call a deprecated or scheduled-for-removal Python API. Use the current replacement on https://docs.python.org.
 - Write dates and times as ISO 8601. `date.isoformat()` and timezone-aware `datetime.isoformat()` are the normal forms. A file or branch name may use `YYYY-MM-DD` or the basic form `YYYY-MM-DDTHHMMSSZ` when a colon is not legal.

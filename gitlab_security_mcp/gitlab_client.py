@@ -331,7 +331,7 @@ class GitLabClient:
                 self._idle.notify_all()
 
     @contextmanager
-    def _dismissal_access(self, vulnerability_id: str) -> Generator[None, None, None]:
+    def _dismissal_access(self, vulnerability_id: str) -> Generator[None]:
         """Overlap distinct targets while serializing each target and owned shutdown."""
         with self._idle:
             if self._closed or self._closing:

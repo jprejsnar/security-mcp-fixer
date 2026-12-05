@@ -739,7 +739,7 @@ class Engine:
     @contextmanager
     def _tool_access(
         self, finding_id: str | None = None, *, verification: bool = False
-    ) -> Generator[None, None, None]:
+    ) -> Generator[None]:
         """Exclude mutations until all reserved finding assessments finish."""
         with logged_lock(self._lock, "engine"):
             self._verification_done.wait_for(
