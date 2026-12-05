@@ -2032,7 +2032,8 @@ editor hooks once using `Install-GitLabSecurityMcp.ps1 -WheelPath <wheel>
 -EnableAuditContinuation`, or run the installed Python with
 `-m gitlab_security_mcp.audit.host --install`. This is opt-in because it enables
 automatic additional AI turns and can consume credits. Existing hooks are
-preserved. Cursor's `afterMCPExecution`/`stop` hooks and the VS Code **Copilot
+preserved. A registration of the retired module `gitlab_security_mcp.audit_host`
+is replaced by `gitlab_security_mcp.audit.host`. Cursor's `afterMCPExecution`/`stop` hooks and the VS Code **Copilot
 harness** `PostToolUse`/`Stop` hooks bind continuation to the session that actually
 used the live audit tool. Saved run state alone cannot start continuation or
 approve a scan/fix. A new user prompt, cancellation, error, human selection, or

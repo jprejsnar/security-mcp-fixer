@@ -238,6 +238,37 @@ def test_hook_install_preserves_existing_entries_and_is_idempotent(tmp_path):
     }
 
 
+def test_hook_install_replaces_the_retired_module_path(tmp_path):
+    """An upgrade drops hooks registered under the old audit_host module."""
+    # Arrange
+    cursor = tmp_path / ".cursor" / "hooks.json"
+    cursor.parent.mkdir()
+    retired = {
+        "command": (
+            "& 'C:\\Python\\python.exe' -m gitlab_security_mcp.audit_host "
+            "--host cursor --event stop"
+        ),
+        "timeout": 15,
+    }
+    cursor.write_text(
+        json.dumps({"version": 1, "hooks": {"stop": [retired]}}),
+        encoding="utf-8",
+    )
+    python = tmp_path / "python.exe"
+
+    # Act
+    install_hooks(tmp_path, python)
+
+    # Assert
+    commands = [
+        item["command"]
+        for item in json.loads(cursor.read_text(encoding="utf-8"))["hooks"]["stop"]
+    ]
+    assert len(commands) == 1
+    assert "gitlab_security_mcp.audit.host" in commands[0]
+    assert "gitlab_security_mcp.audit_host" not in commands[0]
+
+
 def test_install_command_prints_written_hook_paths(tmp_path, monkeypatch, capsys):
     """Successful installation lists each written hook file on stdout."""
     # Arrange

@@ -38,6 +38,7 @@ _ACTIVE = {
 }
 _PREFIX = "[gitlab-security-mcp audit continuation]"
 _HOOK_MODULE = "gitlab_security_mcp.audit.host"
+_RETIRED_HOOK_MODULE = "gitlab_security_mcp.audit_host"
 # Each continuation is a paid host turn; never scale the cap with repository size.
 _MAX_CONTINUATIONS = 24
 # A turn can end mid-file before a new receipt is written; allow a few retries
@@ -323,6 +324,12 @@ def _hook_command(python: Path, host: str, event: str) -> str:
     return shlex.join([executable, *args])
 
 
+def _owned_hook(item: object) -> bool:
+    """Return whether this entry runs the current or retired audit hook module."""
+    encoded = json.dumps(item)
+    return _HOOK_MODULE in encoded or _RETIRED_HOOK_MODULE in encoded
+
+
 def install_hooks(home: Path, python: Path) -> list[Path]:
     """Merge dedicated user hooks without replacing existing editor hooks."""
     written = []
@@ -344,9 +351,9 @@ def install_hooks(home: Path, python: Path) -> list[Path]:
             previous = hooks.setdefault(name, [])
             if not isinstance(previous, list):
                 raise ValueError(_RAISE_INVALID_HOOK_EVENT_LIST.format(name, path))
-            hooks[name] = [
-                item for item in previous if _HOOK_MODULE not in json.dumps(item)
-            ] + [profile.entry(_hook_command(python, host, event), event)]
+            hooks[name] = [item for item in previous if not _owned_hook(item)] + [
+                profile.entry(_hook_command(python, host, event), event)
+            ]
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps(config, indent=2) + "\n")
         written.append(path)
