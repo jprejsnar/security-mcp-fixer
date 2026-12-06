@@ -54,6 +54,24 @@ _GRAPHQL_ERRORS_MALFORMED = "malformed GraphQL error"
 _GRAPHQL_ERROR_UNKNOWN = "unknown GraphQL error"
 _URL_WITH_USERINFO = re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@")
 _URL_QUERY_OR_FRAGMENT = re.compile(r"(?i)(https?://[^\s?#]+)[?#][^\s]*")
+_REDACTED_EMAIL = "[redacted-email]"
+_REDACTED_PHONE = "[redacted-phone]"
+_REDACTED_SSN = "[redacted-ssn]"
+_REDACTED_IDENTIFIER = "[redacted-identifier]"
+_REDACTED_HOME = "~"
+_MIN_HOME_PREFIX_LENGTH = 4
+_EMAIL_ADDRESS = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])(?!git@)"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}"
+)
+_PHONE_NUMBER = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[\s.-])?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"
+)
+_SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_LABELED_IDENTIFIER = re.compile(
+    r"(?i)\b(patient[ _-]?id|mrn|ssn|npi|date[ _-]?of[ _-]?birth|dob|"
+    r"member[ _-]?id|subscriber[ _-]?id)\b(\s*[:=]\s*)[\"']?[^\s,\"']+"
+)
 _LOG_RESOLVE_INSIDE = "Could not resolve %s inside %s: %s"
 _SERVER_LOG_DIRECTORY = "gitlab-security-mcp"
 _ATOMIC_REPLACE_ATTEMPTS = 10
@@ -450,10 +468,10 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
 
 
 def _safe_log_text(text: str) -> str:
-    """Redact credentials and URL userinfo, queries, and fragments."""
+    """Redact credentials, personal identifiers, and URL userinfo, queries, and fragments."""
     cleaned = _URL_QUERY_OR_FRAGMENT.sub(r"\1", text)
     cleaned = _URL_WITH_USERINFO.sub(r"\1", cleaned)
-    return redact(cleaned, environment_secrets())
+    return redact_log_text(cleaned)
 
 
 def _exception_message(exc: BaseException) -> str:
@@ -1050,7 +1068,7 @@ def timed_http_stream(
         record["worker"] = record["thread"]
         if operation is not None:
             record["operation"] = operation
-        text = json.dumps(record, ensure_ascii=True)
+        text = redact_log_text(json.dumps(record, ensure_ascii=True))
         _remember_http(record)
         logger.info(_LOG_HTTP_TIMING, text)
         if log_path is not None:
@@ -1148,6 +1166,113 @@ def redact(text: str, secrets: list[str | None]) -> str:
         if encoded != secret:
             redacted = redacted.replace(encoded, "[REDACTED]")
     return redacted
+
+
+def _home_prefixes() -> tuple[str, ...]:
+    """Return the local home path in the forms a log line can contain."""
+    raw = str(Path.home())
+    if len(raw) < _MIN_HOME_PREFIX_LENGTH:
+        return ()
+    escaped = raw.replace("\\", "\\\\")
+    forward = raw.replace("\\", "/")
+    prefixes = [raw]
+    if escaped != raw:
+        prefixes.append(escaped)
+    if forward != raw:
+        prefixes.append(forward)
+    return tuple(prefixes)
+
+
+def _replace_home(text: str) -> str:
+    """Replace the local account directory so a checkout path stays usable."""
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for prefix in _home_prefixes():
+        text = re.sub(
+            re.escape(prefix) + r"(?=[\\/]|$)",
+            _REDACTED_HOME,
+            text,
+            flags=flags,
+        )
+    return text
+
+
+def _redact_labeled_identifier(match: re.Match[str]) -> str:
+    """Keep the field name and remove the identifier value."""
+    return f"{match.group(1)}{match.group(2)}{_REDACTED_IDENTIFIER}"
+
+
+def redact_log_text(text: str) -> str:
+    """Remove secrets and personal or health identifiers from one log line.
+
+    Git SSH locations that start with ``git@`` stay. A date written as ISO 8601
+    stays, including a date of birth that has no field label. Clinical prose
+    has no reliable pattern and is not detected here.
+    """
+    cleaned = redact(text, environment_secrets())
+    cleaned = _EMAIL_ADDRESS.sub(_REDACTED_EMAIL, cleaned)
+    cleaned = _PHONE_NUMBER.sub(_REDACTED_PHONE, cleaned)
+    cleaned = _LABELED_IDENTIFIER.sub(_redact_labeled_identifier, cleaned)
+    cleaned = _SSN.sub(_REDACTED_SSN, cleaned)
+    return _replace_home(cleaned)
+
+
+def _literal_spans(text: str, value: str) -> list[tuple[int, int]]:
+    """Return non-overlapping spans of one exact secret in a log line."""
+    if not value:
+        return []
+    spans = []
+    start = 0
+    while True:
+        found = text.find(value, start)
+        if found < 0:
+            return spans
+        spans.append((found, found + len(value)))
+        start = found + len(value)
+
+
+def _sensitive_spans(text: str) -> list[tuple[int, int]]:
+    """Return spans redact_log_text would replace, including those not yet flushed."""
+    spans = [
+        match.span()
+        for pattern in (_EMAIL_ADDRESS, _PHONE_NUMBER, _SSN, _LABELED_IDENTIFIER)
+        for match in pattern.finditer(text)
+    ]
+    for secret in environment_secrets():
+        if not secret:
+            continue
+        spans.extend(_literal_spans(text, secret))
+        encoded = quote(secret, safe="")
+        if encoded != secret:
+            spans.extend(_literal_spans(text, encoded))
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for prefix in _home_prefixes():
+        spans.extend(
+            match.span()
+            for match in re.finditer(
+                re.escape(prefix) + r"(?=[\\/]|$)", text, flags=flags
+            )
+        )
+    return spans
+
+
+def redact_log_head(text: str, emit_end: int) -> tuple[str, str]:
+    """Redact a complete prefix and return the unredacted remainder.
+
+    ``emit_end`` is the first index that may start a value whose ending is not
+    yet known. A value that begins before that index and is fully present in
+    ``text`` is removed with the prefix. The remainder starts after that value,
+    so a later flush does not log its tail.
+    """
+    cut = emit_end
+    spans = _sensitive_spans(text)
+    moved = True
+    while moved:
+        moved = False
+        for start, end in spans:
+            if start < cut < end:
+                cut = end
+                moved = True
+    return redact_log_text(text[:cut]), text[cut:]
 
 
 def parse_xml(source: str | bytes | bytearray) -> ET.Element:

@@ -86,12 +86,11 @@ from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     attach_server_log,
     diagnostic_line,
-    environment_secrets,
     log_ai_tokens,
     log_tool_catalog,
     log_unexpected,
     logged_lock,
-    redact,
+    redact_log_text,
 )
 from gitlab_security_mcp.workflow import (
     JOB_AUDIT,
@@ -675,7 +674,7 @@ class _StderrFormatter(logging.Formatter):
             extra = diagnostic_line()
             if extra:
                 rendered = f"{rendered}\n{extra}"
-        return redact(rendered, environment_secrets())
+        return redact_log_text(rendered)
 
 
 def _log_formatter() -> _StderrFormatter:

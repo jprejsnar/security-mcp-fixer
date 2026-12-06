@@ -2307,7 +2307,12 @@ Child processes do not receive `GITLAB_TOKEN`,
 `GITLAB_PERSONAL_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `NVD_API_KEY`.
 Other environment variables, including a private-registry token the build
 needs, are copied. Logged and returned text also redacts those secrets after
-percent-encoding.
+percent-encoding. Stderr, `server.log`, command logs, HTTP timing lines, and
+the command audit record also remove email addresses, phone numbers, US Social
+Security numbers, labeled patient or member identifiers, and the account name
+in the local home directory. A Git SSH URL that starts with `git@` stays. The
+command result the runner keeps still has the original output. An ISO 8601
+date stays, including a date of birth that has no field label.
 
 Advisory responses larger than 2 MB are refused. The cache holds at most 256
 records and is cleared on shutdown. A GitLab success body larger than 8 MiB is
@@ -4238,12 +4243,12 @@ checkout folder name when no project is known.
 | Artifact | Purpose |
 | --- | --- |
 | `.security-mcp/run-state.json` | Atomic inspection snapshot of the active run; never reloaded for resume. |
-| `.security-mcp/audit.jsonl` | Command metadata and output hashes, not raw output logs. |
-| `.security-mcp/http-timings.jsonl` | Concurrent HTTP request spans with sanitized endpoint URLs, UTC times, milliseconds, status, request and response byte counts (a followed redirect reports the original request body), CPU, memory, GC, thread name, failure type, and the safe GraphQL operation name when present. New GitLab/advisory/documentation calls only. The same line is also written to stderr and `server.log`. |
-| `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
+| `.security-mcp/audit.jsonl` | Command metadata and output hashes, not raw output logs. Paths omit the local home-directory account name. An email address, phone number, US Social Security number, or labeled patient or member identifier in a recorded argument is removed. |
+| `.security-mcp/http-timings.jsonl` | Concurrent HTTP request spans with sanitized endpoint URLs, UTC times, milliseconds, status, request and response byte counts (a followed redirect reports the original request body), CPU, memory, GC, thread name, failure type, and the safe GraphQL operation name when present. Email addresses, phone numbers, US Social Security numbers, labeled patient or member identifiers, and the home-directory account name are removed. New GitLab/advisory/documentation calls only. The same line is also written to stderr and `server.log`. |
+| `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks, with the same personal and health identifiers removed. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
-| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Each line includes the source file and line of the logging call. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Each line includes the source file and line of the logging call. Secrets and the personal and health identifiers named above are removed, including from tracebacks. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
 | `.security-mcp/lint-issues.json` | Informational lint baseline and completeness; qualification normally records an empty baseline without running pre-edit lint. A separate supported path can capture best-effort diagnostics. Never gates security fixes. |
 | `.security-mcp/lint-rules.json` | Rule inventory derived from the informational lint baseline, which can be empty. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |

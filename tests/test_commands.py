@@ -859,6 +859,7 @@ def test_product_logs_preserve_all_output_and_final_summary(
     import sys
 
     from gitlab_security_mcp import commands
+    from gitlab_security_mcp.util import redact_log_text
 
     real_popen = commands.subprocess.Popen
     summary = "Tests: 4910 passed, 4910 total\n"
@@ -897,8 +898,8 @@ def test_product_logs_preserve_all_output_and_final_summary(
         commands.Path(result.stderr_log_path).read_text(encoding="utf-8")
         == "b" * 200000 + diagnostic
     )
-    assert record["stdout_log_path"] == result.stdout_log_path
-    assert record["stderr_log_path"] == result.stderr_log_path
+    assert record["stdout_log_path"] == redact_log_text(result.stdout_log_path)
+    assert record["stderr_log_path"] == redact_log_text(result.stderr_log_path)
     assert not any("4910/4910 tests" in text for text in updates)
     assert updates[-1].endswith(f"command finished; exit {code}")
     assert ("!" * 20 if code else "#" * 20) in updates[-1]
@@ -1109,6 +1110,95 @@ def test_redact_removes_percent_encoded_secrets():
     assert "glpat-abc/def" not in text
     assert "glpat-abc%2Fdef" not in text
     assert text.count("[REDACTED]") == 2
+
+
+def test_log_text_removes_personal_and_health_identifiers(monkeypatch, tmp_path):
+    """Logs keep a checkout path without emails, phones, or patient identifiers."""
+    # Arrange
+    import os
+    from pathlib import Path
+
+    from gitlab_security_mcp.util import redact_log_text
+
+    home = tmp_path / "Home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    email = "ada@hospital.example"
+    phone = "202-555-0100"
+    ssn = "123-45-6789"
+    patient = "MRN-9"
+    text = (
+        f"checkout {home}{os.sep}repo author {email} phone {phone} "
+        f"ssn {ssn} patient_id={patient} git@gitlab.com:group/repo.git"
+    )
+
+    # Act
+    redacted = redact_log_text(text)
+
+    # Assert
+    assert email not in redacted
+    assert phone not in redacted
+    assert ssn not in redacted
+    assert patient not in redacted
+    assert str(home) not in redacted
+    assert "[redacted-email]" in redacted
+    assert "[redacted-phone]" in redacted
+    assert "[redacted-ssn]" in redacted
+    assert "patient_id=[redacted-identifier]" in redacted
+    assert "git@gitlab.com:group/repo.git" in redacted
+    assert f"{os.sep}repo" in redacted
+
+
+def test_command_log_redacts_an_identifier_split_across_reads():
+    """A contact address broken across two reads is still removed from the log."""
+    # Arrange
+    from io import StringIO
+
+    from gitlab_security_mcp.commands import _RedactedLog
+
+    log = StringIO()
+    writer = _RedactedLog(log)
+    prefix = "x" * 300
+
+    # Act
+    writer.write(prefix + " ada@hos")
+    writer.write("pital.example ok")
+    writer.close()
+
+    # Assert
+    text = log.getvalue()
+    assert "ada@hospital.example" not in text
+    assert "[redacted-email]" in text
+    assert prefix in text
+    assert text.endswith(" ok")
+
+
+def test_command_log_redacts_an_identifier_across_the_flush_boundary():
+    """A value that crosses the flush cut is removed whole, not as two fragments."""
+    # Arrange
+    from io import StringIO
+
+    from gitlab_security_mcp.commands import _MAX_LOG_IDENTIFIER_CHARS, _RedactedLog
+
+    email = "ada@hospital.example"
+    held = len(email) // 2
+    prefix = "p" * 300
+    suffix = "z" * (_MAX_LOG_IDENTIFIER_CHARS - held)
+    log = StringIO()
+    writer = _RedactedLog(log)
+
+    # Act
+    writer.write(f"{prefix} {email} {suffix}")
+    writer.close()
+
+    # Assert
+    text = log.getvalue()
+    assert email not in text
+    assert email[:held] not in text
+    assert email[held:] not in text
+    assert "[redacted-email]" in text
+    assert prefix in text
+    assert suffix in text
 
 
 def test_ai_token_log_splits_each_task_and_omits_billed_usage(

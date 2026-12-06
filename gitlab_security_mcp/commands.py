@@ -25,12 +25,12 @@ from uuid import uuid4
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     atomic_write_text,
-    environment_secrets,
     exception_record,
     log_concurrency,
     log_task,
     logged_lock,
-    redact,
+    redact_log_head,
+    redact_log_text,
     safe_token,
     utc_now_iso,
 )
@@ -61,6 +61,7 @@ _RAISE_COULD_NOT_READ_COMMAND_OUTPUT = "Could not read command output"
 _RAISE_COULD_NOT_READ_COMMAND_OUTPUT_CAUSE = "{}: {}"
 _RAISE_FAILED = "{} failed ({}): {}"
 _COMMAND_EXCERPT_LIMIT = 500
+_MAX_LOG_IDENTIFIER_CHARS = 254
 _COMMAND_FAILURE_LOG = (
     "Command failed tool=%s exit=%s cwd=%s duration_ms=%s truncated=%s "
     "stdout_log=%s stderr_log=%s detail=%s"
@@ -1184,15 +1185,15 @@ class CommandRunner:
         self.audit_path.parent.mkdir(parents=True, exist_ok=True)
         record = {
             "ts": utc_now_iso(),
-            "argv": result.argv,
-            "cwd": str(cwd),
+            "argv": [redact_log_text(arg) for arg in result.argv],
+            "cwd": redact_log_text(str(cwd)),
             "exit_code": result.exit_code,
             "duration_ms": result.duration_ms,
             "stdout_sha256": result.stdout_sha256,
             "stderr_sha256": result.stderr_sha256,
             "truncated": result.truncated,
-            "stdout_log_path": result.stdout_log_path,
-            "stderr_log_path": result.stderr_log_path,
+            "stdout_log_path": _redact_optional_log_text(result.stdout_log_path),
+            "stderr_log_path": _redact_optional_log_text(result.stderr_log_path),
             "stdout_bytes_kept": len(result.stdout.encode("utf-8", errors="replace")),
             "stderr_bytes_kept": len(result.stderr.encode("utf-8", errors="replace")),
         }
@@ -1200,12 +1201,18 @@ class CommandRunner:
             handle.write(json.dumps(record) + "\n")
 
 
+def _redact_optional_log_text(value: str | None) -> str | None:
+    """Redact one stored path, leaving an absent path absent."""
+    if value is None:
+        return None
+    return redact_log_text(value)
+
+
 def _command_excerpt(result: CommandResult) -> str:
     """Return a redacted tail of the stream that explains a non-zero exit."""
-    return redact(
-        (result.stderr or result.stdout).strip(),
-        environment_secrets(),
-    )[:_COMMAND_EXCERPT_LIMIT]
+    return redact_log_text((result.stderr or result.stdout).strip())[
+        :_COMMAND_EXCERPT_LIMIT
+    ]
 
 
 def _command_failure_text(result: CommandResult) -> str:
@@ -1261,10 +1268,44 @@ def _log_git_warnings(result: CommandResult, cwd: Path) -> None:
         result.duration_ms,
         result.truncated,
         result.stderr_log_path,
-        redact(_GIT_WARNING_SEPARATOR.join(warnings), environment_secrets())[
-            :_COMMAND_EXCERPT_LIMIT
-        ],
+        redact_log_text(_GIT_WARNING_SEPARATOR.join(warnings))[:_COMMAND_EXCERPT_LIMIT],
     )
+
+
+class _RedactedLog:
+    """Write command output after removing personal and health identifiers.
+
+    The last identifier-sized span stays buffered so a value split across two
+    reads is removed once. Redaction of the flushed prefix can see that span,
+    and a value that crosses the flush point is removed before the remainder
+    is kept.
+    """
+
+    def __init__(self, log):
+        """Hold the open command log and the unflushed tail."""
+        self._log = log
+        self._pending = ""
+
+    def write(self, block: str) -> None:
+        """Append one decoded block, flushing only text ahead of the held tail."""
+        self._pending = self._emit(self._pending + block, final=False)
+
+    def close(self) -> None:
+        """Flush the held tail. The caller still closes the file."""
+        self._emit(self._pending, final=True)
+        self._pending = ""
+
+    def _emit(self, text: str, *, final: bool) -> str:
+        """Write redacted text and return the span that must wait for more input."""
+        if final:
+            if text:
+                self._log.write(redact_log_text(text))
+            return ""
+        if len(text) <= _MAX_LOG_IDENTIFIER_CHARS:
+            return text
+        prefix, pending = redact_log_head(text, len(text) - _MAX_LOG_IDENTIFIER_CHARS)
+        self._log.write(prefix)
+        return pending
 
 
 def _read_capped(
@@ -1289,9 +1330,11 @@ def _read_capped(
     tail_limit = limit // 2
     shutdown_bytes = 0
     log = None
+    redacted = None
     try:
         if log_path is not None:
             log = log_path.open("w", encoding="utf-8", newline="")
+            redacted = _RedactedLog(log)
         while True:
             available = _pipe_available(pipe)
             if available is None:
@@ -1307,8 +1350,8 @@ def _read_capped(
             block = decoder.decode(raw)
             if on_output is not None:
                 on_output(block)
-            if log is not None:
-                log.write(block)
+            if redacted is not None:
+                redacted.write(block)
             if tail_limit:
                 tail = (tail + block)[-tail_limit:]
             if stop.is_set():
@@ -1332,18 +1375,22 @@ def _read_capped(
         if final:
             if on_output is not None:
                 on_output(final)
-            if log is not None:
-                log.write(final)
+            if redacted is not None:
+                redacted.write(final)
             if tail_limit:
                 tail = (tail + final)[-tail_limit:]
             chunks.append(final[: max(0, limit - kept)])
             truncated = truncated or kept + len(final) > limit
     finally:
         try:
-            if log is not None:
-                log.close()
+            if redacted is not None:
+                redacted.close()
         finally:
-            pipe.close()
+            try:
+                if log is not None:
+                    log.close()
+            finally:
+                pipe.close()
     prefix = "".join(chunks)
     return (
         prefix[: limit - tail_limit] + tail if truncated and tail_limit else prefix

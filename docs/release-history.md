@@ -2,6 +2,10 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
 
+## 2026-12-05
+
+Server logs drop email addresses, phone numbers, US Social Security numbers, labeled patient and member identifiers, and the local home-directory account name. Git SSH URLs that start with `git@` stay. The command result kept for the runner still has the original output. A command-log value that crosses a flush boundary is removed with the earlier text, and its tail is not written again.
+
 Current implementation highlights:
 - Each MCP task logs an estimated host-token breakdown by area, including
   the server instructions, the tool catalog, tool arguments, and the result
