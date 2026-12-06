@@ -1285,13 +1285,18 @@ def test_ai_token_log_uses_host_reported_counts(caplog, monkeypatch, tmp_path):
             "output_tokens": 40,
             "cache_read_tokens": 800,
             "cache_write_tokens": 100,
+            "cwd": str(tmp_path),
             "prompt": "must not be stored",
         }
     )
 
     # Act
     with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
-        log_ai_tokens("run_prechecks", {"status": "OK"})
+        log_ai_tokens(
+            "run_prechecks",
+            {"status": "OK"},
+            arguments={"repo_root": str(tmp_path)},
+        )
     record = json.loads(
         next(
             item.message.removeprefix("AI tokens ")
@@ -1425,6 +1430,47 @@ def test_model_usage_hook_install_keeps_an_existing_command(tmp_path):
     )
     assert [item["command"] for item in again["hooks"]["stop"]] == commands
     assert "afterAgentResponse" in config["hooks"]
+
+
+def test_hook_install_waits_for_the_other_editor_process(tmp_path):
+    """Two editor processes do not replace hooks.json while the other holds it."""
+    # Arrange
+    import threading
+    import time
+
+    from gitlab_security_mcp.progress.model_usage import install_model_usage_hooks
+    from gitlab_security_mcp.util import cross_process_lock
+
+    home = tmp_path / "home"
+    hook = home / ".cursor" / "hooks.json"
+    hook.parent.mkdir(parents=True)
+    lock_path = hook.with_name(hook.name + ".lock")
+    started = threading.Event()
+
+    def install() -> None:
+        """Install after the test has taken the hook file's lock."""
+        started.set()
+        install_model_usage_hooks(home, tmp_path / "python.exe")
+
+    worker = threading.Thread(target=install)
+
+    # Act
+    with cross_process_lock(lock_path):
+        worker.start()
+        assert started.wait(2)
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            assert not hook.is_file()
+            time.sleep(0.05)
+    worker.join(5)
+
+    # Assert
+    assert hook.is_file()
+    saved = json.loads(hook.read_text(encoding="utf-8"))
+    commands = [item["command"] for item in saved["hooks"]["stop"]]
+    assert any(
+        "gitlab_security_mcp.progress.model_usage" in command for command in commands
+    )
 
 
 def test_lifetime_helper_returns_output_and_enforces_check_and_timeout():

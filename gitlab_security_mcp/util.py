@@ -915,9 +915,12 @@ def log_ai_tokens(
         if not areas:
             areas = [_token_area("tool_result", 0, _REASON_REMAINDER)]
         characters = sum(int(area["characters"]) for area in areas)
-        from gitlab_security_mcp.progress.model_usage import host_usage_for_log
+        from gitlab_security_mcp.progress.model_usage import (
+            host_usage_for_log,
+            usage_root_from_arguments,
+        )
 
-        usage = host_usage_for_log()
+        usage = host_usage_for_log(usage_root_from_arguments(arguments))
         record = {
             "event": "ai_tokens",
             "task": task,

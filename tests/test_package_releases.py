@@ -835,6 +835,78 @@ def test_release_review_sends_only_selectable_versions(release_engine, monkeypat
     )
 
 
+def test_release_catalog_caller_cannot_change_the_cached_copy(
+    release_engine, monkeypatch
+):
+    """Editing the catalog just fetched leaves the copy kept for the next read."""
+    # Arrange
+    calls = []
+
+    def fetch(*_args, **_kwargs):
+        """Return one catalog and count the download."""
+        calls.append(1)
+        return {
+            "source": "https://registry.npmjs.org/example",
+            "versions": ["1.0.1"],
+        }
+
+    monkeypatch.setattr("gitlab_security_mcp.engine.release_catalog", fetch)
+
+    # Act
+    first = release_engine._release_catalog("npm", "example")
+    first["versions"].append("9.9.9")
+    second = release_engine._release_catalog("npm", "example")
+
+    # Assert
+    assert first["versions"] == ["1.0.1", "9.9.9"]
+    assert second["versions"] == ["1.0.1"]
+    assert first is not second
+    assert calls == [1]
+
+
+def test_concurrent_release_catalog_reads_keep_the_stored_catalog(
+    release_engine, monkeypatch
+):
+    """Overlapping catalog fetches leave a catalog the next read can reuse."""
+    # Arrange
+    import threading
+
+    started = threading.Barrier(2)
+    calls = []
+
+    def fetch(*_args, **_kwargs):
+        """Let both readers miss the cache, then return one catalog."""
+        calls.append(1)
+        started.wait(5)
+        return {
+            "source": "https://registry.npmjs.org/example",
+            "versions": ["1.0.1"],
+        }
+
+    monkeypatch.setattr("gitlab_security_mcp.engine.release_catalog", fetch)
+    results = []
+
+    def read() -> None:
+        """Read the shared catalog from one verification thread."""
+        results.append(release_engine._release_catalog("npm", "example"))
+
+    workers = [threading.Thread(target=read) for _ in range(2)]
+
+    # Act
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(5)
+    before = len(calls)
+    reused = release_engine._release_catalog("npm", "example")
+
+    # Assert
+    assert len(results) == 2
+    assert all(item["versions"] == ["1.0.1"] for item in results)
+    assert reused["versions"] == ["1.0.1"]
+    assert len(calls) == before
+
+
 def test_release_review_reuses_the_catalog_until_it_is_stale(
     release_engine, monkeypatch
 ):

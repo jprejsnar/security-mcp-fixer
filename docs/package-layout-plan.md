@@ -74,7 +74,7 @@ include = ["gitlab_security_mcp*"]
 
 ## Steps
 
-Do the steps in this order. Each step is one folder. Finish its imports, then run the suite once for that step. Stop if the suite fails.
+These steps landed. Do not repeat them. The suite for a layout change runs once at the end, not after each folder.
 
 1. Switch `pyproject.toml` to package discovery. Move nothing. Confirm `editor_progress` is still package data.
 2. Move `session/`. `Engine` methods stay one-line delegates and keep `@_serialized`.
@@ -84,9 +84,9 @@ Do the steps in this order. Each step is one folder. Finish its imports, then ru
 6. Move `audit/` and the two markdown files. Update the `files(...)` calls and package data.
 7. Move `gitlab/`. GraphQL stays the vulnerability read and dismissal path.
 8. Move `dependencies/`. `commands.py` stays the allowlist those modules call.
-9. Update the README architecture flowchart, class diagrams, and artifact paths to the new module paths. Leave the dated December 1, 2026 notes as history.
+9. Update the README architecture flowchart, class diagrams, and artifact paths to the new module paths. Write dated release notes in `docs/release-history.md`.
 
-After each step, from the checkout, with `.venv\Scripts\python.exe`:
+After the whole change, from the checkout, with `.venv\Scripts\python.exe`:
 
 ```text
 -m ruff format gitlab_security_mcp server.py tests

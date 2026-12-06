@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import codecs
-import contextlib
 import functools
 import hashlib
 import json
@@ -98,6 +97,13 @@ _RAISE_COMMAND_DESCENDANTS_CONTINUED_WRITING_AFTER_SHUTDOWN_OUTPUT_CAPTURE = (
 )
 _LOG_COMMAND_PROCESS_WAS_NOT_REAPED_AFTER_TERMINATION = (
     "Command process was not reaped after termination pid=%s"
+)
+_LOG_HELPER_KILL_FAILED = "Could not kill helper pid=%s: %s"
+_LOG_LIFETIME_CHILD_KILL_FAILED = (
+    "Could not kill helper pid=%s still running at server exit: %s"
+)
+_LOG_HELPER_COMMUNICATE_FAILED = (
+    "Could not finish helper communication after pid=%s stopped: %s"
 )
 _LOG_COMMAND_EXECUTION_FAILED_BEFORE_A_RESULT = (
     "Command execution failed before a result: tool=%s cwd=%s pid=%s"
@@ -923,12 +929,10 @@ class CommandRunner:
             _lifetime_children.add(process)
         try:
             contain_for_lifetime(process)
-            try:
-                stdout, stderr = process.communicate(stdin, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-                raise
+            stdout, stderr = process.communicate(stdin, timeout=timeout)
+        except BaseException:
+            _abandon_helper(process)
+            raise
         finally:
             with _lifetime_lock:
                 _lifetime_children.discard(process)
@@ -1466,6 +1470,35 @@ def _close_pipes(process: subprocess.Popen[str]) -> None:
             pipe.close()
 
 
+def _abandon_helper(process: subprocess.Popen[str]) -> None:
+    """Kill a helper communicate will not reap, then drain and close its pipes.
+
+    A second communicate is how a timed-out Popen finishes the reader threads
+    it already started. The original caller exception is left to propagate.
+    """
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError as exc:
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_HELPER_KILL_FAILED, process.pid, exc, exc_info=exc
+            )
+    try:
+        process.communicate(timeout=_REAP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logging.getLogger(_LOGGER_NAME).warning(
+            _LOG_COMMAND_PROCESS_WAS_NOT_REAPED_AFTER_TERMINATION,
+            process.pid,
+            exc_info=True,
+        )
+        _close_pipes(process)
+    except (OSError, ValueError) as exc:
+        logging.getLogger(_LOGGER_NAME).warning(
+            _LOG_HELPER_COMMUNICATE_FAILED, process.pid, exc, exc_info=exc
+        )
+        _close_pipes(process)
+
+
 _SECRET_ENV = frozenset(
     {
         "GITLAB_TOKEN",
@@ -1830,8 +1863,14 @@ def contain_for_lifetime(process: object) -> None:
             logging.getLogger(_LOGGER_NAME).warning(
                 _LOG_LIFETIME_RESUME_FAILED, pid, resume_failure, exc_info=True
             )
-            with contextlib.suppress(ProcessLookupError, OSError):
+            try:
                 process.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                logging.getLogger(_LOGGER_NAME).warning(
+                    _LOG_HELPER_KILL_FAILED, pid, exc, exc_info=exc
+                )
             raise
 
 
@@ -1879,13 +1918,9 @@ def run_for_lifetime(
             logging.getLogger(_LOGGER_NAME).warning(
                 _LOG_LIFETIME_TIMEOUT, tool_name(args[0]), timeout
             )
-            process.kill()
-            process.communicate()
             raise
     except BaseException:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
+        _abandon_helper(process)
         raise
     finally:
         with _lifetime_lock:
@@ -1902,8 +1937,14 @@ def _stop_lifetime_children() -> None:
         running = [child for child in _lifetime_children if child.poll() is None]
     for child in running:
         logging.getLogger(_LOGGER_NAME).info(_LOG_LIFETIME_CHILD_STOPPED, child.pid)
-        with contextlib.suppress(OSError):
+        try:
             child.kill()
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_LIFETIME_CHILD_KILL_FAILED, child.pid, exc, exc_info=exc
+            )
 
 
 atexit.register(_stop_lifetime_children)

@@ -415,3 +415,53 @@ def test_transient_failures_are_retried_then_reported_with_their_cause(monkeypat
     assert "after 4 attempts" in str(failed.value)
     flaky.http.close()
     offline.http.close()
+
+
+def test_close_waits_for_an_alpine_release_read():
+    """Shutdown leaves the HTTP client open until the in-flight release read ends."""
+    # Arrange
+    entered = threading.Event()
+    release = threading.Event()
+    started = threading.Event()
+    holder: dict[str, AlpinePackages] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Block inside the release read so shutdown has to wait."""
+        entered.set()
+        assert release.wait(5)
+        assert holder["client"].http.is_closed is False
+        if str(request.url) == RELEASES_URL:
+            return httpx.Response(200, json=RELEASES)
+        return httpx.Response(404)
+
+    client = AlpinePackages(
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+        today=lambda: date(2026, 11, 18),
+    )
+    client._owns_http = True
+    holder["client"] = client
+
+    def shutdown() -> None:
+        """Mark that close has been entered, then wait for the active read."""
+        started.set()
+        client.close()
+
+    reader = threading.Thread(target=client.supported_branches)
+    closer = threading.Thread(target=shutdown)
+
+    # Act
+    reader.start()
+    assert entered.wait(3)
+    closer.start()
+    assert started.wait(3)
+    closer.join(0.2)
+    still_reading = closer.is_alive()
+    release.set()
+    reader.join(5)
+    closer.join(5)
+
+    # Assert
+    assert still_reading
+    assert client.http.is_closed
+    with pytest.raises(AlpineLookupError, match="closed"):
+        client.supported_branches()

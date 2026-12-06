@@ -691,23 +691,45 @@ class Engine:
         self._release_catalogs: dict[tuple[str, str], tuple[dict, float]] = {}
 
     def _release_catalog(self, ecosystem: str, package: str) -> dict:
-        """Return a recent public release catalog, fetching it only when stale."""
+        """Return a recent public release catalog, fetching it only when stale.
+
+        Concurrent verifications share the cache. The network read stays
+        outside the engine lock; only the lookup and the store take it.
+        """
         key = (ecosystem, package)
-        now = monotonic()
-        cached = self._release_catalogs.get(key)
-        if cached is not None and now - cached[1] < _RELEASE_CATALOG_TTL_SECONDS:
+        cached = self._stored_release_catalog(key)
+        if cached is not None:
+            return cached
+        catalog = release_catalog(ecosystem, package, log_path=self.http_log_path)
+        with self._lock:
+            cached = self._stored_release_catalog(key)
+            if cached is not None:
+                return cached
+            now = monotonic()
+            self._release_catalogs = {
+                name: entry
+                for name, entry in self._release_catalogs.items()
+                if now - entry[1] < _RELEASE_CATALOG_TTL_SECONDS
+            }
+            stored = deepcopy(catalog)
+            self._release_catalogs[key] = (stored, now)
+        return catalog
+
+    def _stored_release_catalog(self, key: tuple[str, str]) -> dict | None:
+        """Return a copy of a fresh catalog, or None when this key must be fetched."""
+        with self._lock:
+            now = monotonic()
+            cached = self._release_catalogs.get(key)
+            if cached is None or now - cached[1] >= _RELEASE_CATALOG_TTL_SECONDS:
+                return None
+            ecosystem, package = key
             logger.info(
-                _LOG_RELEASE_CATALOG_REUSED, ecosystem, package, round(now - cached[1])
+                _LOG_RELEASE_CATALOG_REUSED,
+                ecosystem,
+                package,
+                round(now - cached[1]),
             )
             return deepcopy(cached[0])
-        catalog = release_catalog(ecosystem, package, log_path=self.http_log_path)
-        self._release_catalogs = {
-            name: entry
-            for name, entry in self._release_catalogs.items()
-            if now - entry[1] < _RELEASE_CATALOG_TTL_SECONDS
-        }
-        self._release_catalogs[key] = (deepcopy(catalog), now)
-        return catalog
 
     def _documentation(self) -> OfficialDocs:
         """Return the injected documentation client or open one on first use."""

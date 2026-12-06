@@ -1,6 +1,6 @@
 # Runtime and host-handoff plan
 
-Scan date: 2026-12-05. Implemented. The checked-in 1.0.90 wheel was left in place.
+Scan date: 2026-12-05. Implemented. The numbered fix below is the change that landed. Do not apply it again. The checked-in 1.0.90 wheel was left in place.
 
 The scan checked call-time lookups on `server` and `engine`, unbound module globals, `next_tool` strings against the registered MCP tools, the audit prompt against the delivery messages, and the checked-in 1.0.90 wheel against `Install-GitLabSecurityMcp.ps1`.
 

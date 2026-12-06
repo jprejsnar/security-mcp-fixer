@@ -18,7 +18,11 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from gitlab_security_mcp.util import atomic_write_text, log_unexpected
+from gitlab_security_mcp.util import (
+    atomic_write_text,
+    cross_process_lock,
+    log_unexpected,
+)
 
 logger = logging.getLogger("gitlab_security_mcp")
 
@@ -62,6 +66,12 @@ _COPILOT_EVENTS = ("Stop",)
 _EMPTY_HOOK_RESPONSE = "{}\n"
 _OPERATION_MODEL_USAGE = "reading host model usage"
 _OPERATION_MODEL_USAGE_HOOKS = "installing the host model-usage hook"
+_LOCK_SUFFIX = ".lock"
+_CHECKOUTS = "checkouts"
+_UNSCOPED_CHECKOUT = ""
+_LOG_USAGE_WITHOUT_CHECKOUT = (
+    "Host model usage had no workspace path, so it was not stored for a checkout"
+)
 _LOG_MODEL_USAGE_HOOKS = "Could not install the host model-usage hook: %s"
 _LOG_UNSUPPORTED_USAGE_HOOK = (
     "Host model-usage hook was not installed because %s is not hook version %s"
@@ -69,6 +79,7 @@ _LOG_UNSUPPORTED_USAGE_HOOK = (
 _LOG_COPILOT_LOG_TRUNCATED = (
     "Copilot usage log %s exceeded %s bytes; counts include only the part read"
 )
+_LOG_COPILOT_LOG_LINES = "Copilot usage log %s skipped %s unreadable line(s)"
 _COPILOT_LOG_ROOT_ENV = "GITLAB_SECURITY_COPILOT_LOG_ROOT"
 _MAX_COPILOT_LOG_BYTES = 32 * 1024 * 1024
 _COPILOT_LOG_NAME = "main.jsonl"
@@ -247,6 +258,7 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
     seen: set[str] = set()
     read = 0
     truncated = False
+    skipped = 0
     try:
         with path.open(encoding="utf-8") as handle:
             for line in handle:
@@ -254,9 +266,13 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
                 if read > _MAX_COPILOT_LOG_BYTES:
                     truncated = True
                     break
+                if not line.strip():
+                    continue
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    if line.endswith("\n"):
+                        skipped += 1
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -279,6 +295,8 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
         return None
     if truncated:
         logger.warning(_LOG_COPILOT_LOG_TRUNCATED, path.name, _MAX_COPILOT_LOG_BYTES)
+    if skipped:
+        logger.warning(_LOG_COPILOT_LOG_LINES, path.name, skipped)
     if _INPUT_TOKENS not in totals and _OUTPUT_TOKENS not in totals:
         return None
     if _INPUT_TOKENS in totals and _OUTPUT_TOKENS in totals:
@@ -306,36 +324,76 @@ def record_model_usage(payload: dict) -> dict | None:
         usage = usage_from_copilot_session(payload)
     if usage is None:
         return None
+    keys = _checkout_keys(payload)
+    if not keys:
+        logger.warning(_LOG_USAGE_WITHOUT_CHECKOUT)
+        return usage
     path = usage_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(usage, ensure_ascii=True))
+    try:
+        with _usage_lock(path):
+            try:
+                store = _load_store(path)
+            except json.JSONDecodeError as exc:
+                log_unexpected(exc, _OPERATION_MODEL_USAGE)
+                return usage
+            store.pop(_UNSCOPED_CHECKOUT, None)
+            for key in keys:
+                store[key] = usage
+            atomic_write_text(
+                path,
+                json.dumps({_CHECKOUTS: store}, ensure_ascii=True),
+            )
+    except OSError as exc:
+        log_unexpected(exc, _OPERATION_MODEL_USAGE)
+        return usage
     return usage
 
 
-def host_usage_for_log() -> dict[str, int | None]:
-    """Return the latest host counts, with nulls when the host has not reported."""
-    usage = latest_model_usage() or {}
+def host_usage_for_log(root: Path | None = None) -> dict[str, int | None]:
+    """Return one checkout's host counts, with nulls when that checkout has not reported."""
+    usage = latest_model_usage(root) or {}
     return {field: usage.get(field) for field in _COUNT_FIELDS}
 
 
-def latest_model_usage() -> dict | None:
-    """Return the newest host usage receipt, or None when the host has not reported."""
-    path = usage_path()
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+def usage_root_from_arguments(arguments: object) -> Path | None:
+    """Return the checkout named by a tool call, when the call names one."""
+    if not isinstance(arguments, dict):
         return None
+    raw = arguments.get("repo_root")
+    if not isinstance(raw, str) or not raw.strip() or "${" in raw:
+        return None
+    try:
+        return Path(raw).expanduser().resolve()
     except OSError as exc:
         log_unexpected(exc, _OPERATION_MODEL_USAGE)
         return None
+
+
+def latest_model_usage(root: Path | None = None) -> dict | None:
+    """Return one checkout's host usage receipt.
+
+    A call without a checkout reads only a receipt that named no workspace.
+    It does not return another checkout's counts.
+    """
+    path = usage_path()
+    if not path.is_file():
+        return None
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+        with _usage_lock(path):
+            store = _load_store(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as exc:
         log_unexpected(exc, _OPERATION_MODEL_USAGE)
         return None
-    if not isinstance(payload, dict):
+    if root is None:
+        return store.get(_UNSCOPED_CHECKOUT)
+    try:
+        resolved = root.expanduser().resolve()
+    except OSError as exc:
+        log_unexpected(exc, _OPERATION_MODEL_USAGE)
         return None
-    return _stored_usage(payload)
+    return store.get(_path_key(resolved))
 
 
 def _stored_usage(payload: dict) -> dict | None:
@@ -375,8 +433,93 @@ def _copilot_entry(command: str) -> dict:
     return {"type": "command", shell: command, "timeoutSec": _HOOK_TIMEOUT_SECONDS}
 
 
+def _path_key(root: Path) -> str:
+    """Return the checkout key shared by a hook path and an engine root."""
+    from gitlab_security_mcp.progress.publish import editor_repo_root
+
+    return os.path.normcase(editor_repo_root(root))
+
+
+def _keys_for_path(raw: str) -> list[str]:
+    """Key a workspace path and the Git checkout that contains it."""
+    try:
+        path = Path(raw).expanduser().resolve()
+    except OSError as exc:
+        log_unexpected(exc, _OPERATION_MODEL_USAGE)
+        return []
+    keys = [_path_key(path)]
+    for parent in path.parents:
+        if (parent / ".git").exists():
+            git_key = _path_key(parent)
+            if git_key not in keys:
+                keys.append(git_key)
+            break
+        if parent.parent == parent:
+            break
+    return keys
+
+
+def _checkout_keys(payload: dict) -> list[str]:
+    """Collect the workspaces this hook event named."""
+    roots = payload.get("workspace_roots")
+    if roots is None:
+        roots = payload.get("workspaceRoots")
+    if isinstance(roots, str):
+        roots = [roots]
+    candidates = []
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        candidates.append(cwd)
+    if isinstance(roots, list):
+        candidates.extend(
+            item for item in roots if isinstance(item, str) and item.strip()
+        )
+    keys = []
+    for raw in candidates:
+        for key in _keys_for_path(raw):
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
+def _load_store(path: Path) -> dict[str, dict]:
+    """Return checkout receipts. A legacy single receipt stays unscoped."""
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        return {}
+    nested = payload.get(_CHECKOUTS)
+    if isinstance(nested, dict):
+        store = {}
+        for key, value in nested.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            usage = _stored_usage(value)
+            if usage is not None:
+                store[key] = usage
+        return store
+    usage = _stored_usage(payload)
+    if usage is None:
+        return {}
+    return {_UNSCOPED_CHECKOUT: usage}
+
+
+def _usage_lock(path: Path):
+    """Return the exclusive lock shared by every editor process for one receipt."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return cross_process_lock(path.with_name(path.name + _LOCK_SUFFIX))
+
+
 def _merge_hook_file(path: Path, events: tuple[str, ...], entry: dict) -> Path | None:
     """Add this usage command to each event without removing another hook."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with cross_process_lock(path.with_name(path.name + _LOCK_SUFFIX)):
+        return _write_hook_file(path, events, entry)
+
+
+def _write_hook_file(path: Path, events: tuple[str, ...], entry: dict) -> Path | None:
+    """Replace one hook file. The caller holds that file's process lock."""
     config = (
         json.loads(path.read_text(encoding="utf-8"))
         if path.is_file()
@@ -402,7 +545,6 @@ def _merge_hook_file(path: Path, events: tuple[str, ...], entry: dict) -> Path |
         ]
         kept.append(entry)
         hooks[name] = kept
-    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, json.dumps(config, indent=2) + "\n")
     return path
 
@@ -439,7 +581,8 @@ def main() -> None:
     """Read one editor hook payload and store its token counts."""
     try:
         payload = json.loads(sys.stdin.read() or "{}")
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        log_unexpected(exc, _OPERATION_MODEL_USAGE)
         payload = {}
     if isinstance(payload, dict):
         try:

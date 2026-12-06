@@ -73,7 +73,7 @@ automatically discard and regenerate the lockfile.
 
 **In-editor progress uses the extension bundled in the Python wheel.**
 The MCP server writes `progress.json` and does not install that extension.
-The Windows installer installs it into the editor that launched the server.
+The Windows installer installs it into each detected VS Code and Cursor.
 Startup installs the model-usage hook and leaves the editor's installation
 directory so an editor update can replace that folder. The wheel alone cannot
 force an editor status bar or persistent notification. See
@@ -178,7 +178,12 @@ flowchart TD
 Billed, cache, and reasoning counts are not part of the MCP tool result. Startup
 installs a hook that writes those integers to
 `~/.cache/gitlab-security-mcp/model-usage.json`. The progress view reads that
-file. Cursor's stop hook already carries input, output, and cache counts.
+file, one receipt per checkout. A window reads only its own checkout, so
+another editor's counts stay on that editor's repo. VS Code and Cursor
+processes lock the file and the hook files, so one window does not replace a
+half-written receipt or drop the other window's hook command. A receipt with
+no workspace path is not stored. Cursor's stop hook already carries input,
+output, and cache counts.
 VS Code's Stop hook does not, so the hook reads that session's Copilot Chat
 debug log when agent debug file logging is already on. A missing field stays
 "not reported." Prompt text is not stored.
@@ -2062,10 +2067,11 @@ a process can also serve more than one checkout.
 | --- | --- | --- |
 | Run state, engine, reports, command logs, `.security-mcp/` | One checkout | Separate per checkout. |
 | Run owner lock `gitlab-security-mcp.owner.lock` in `git rev-parse --git-dir` | One checkout or linked worktree | A second window on the same checkout gets `RUN_ACTIVE_ELSEWHERE` and changes nothing. Two clones, or two linked worktrees, each have their own lock. |
-| Progress files and the `~/.cache/gitlab-security-mcp/progress/` mirror | One checkout | Named by a hash of the checkout path. Each window shows only its own folders' runs. |
+| Progress files and the `~/.cache/gitlab-security-mcp/progress/` mirror | One checkout | Named by a hash of the checkout path. Each window shows only its own folders' runs. Mirror writes and expired-mirror deletion share one OS lock, so one process does not delete a file another process just published. |
 | Run ZIP in `~/softwareSecurityAuditReports/` and the home audit report | One checkout | Names carry a UTC stamp and a checkout token. `server.log` starts at that run's spool offset; it can also contain overlapping activity from another checkout in the same process. |
 | Server log spool | One process | Named by process ID in the temp folder. |
 | Progress extension install | One editor installation | Serialized by an OS file lock, so windows installing at once do not collide. |
+| Model-usage receipt and editor hook files | Receipt: one checkout. Hook files: one user home | `model-usage.json` keeps each checkout's counts under an OS lock. A window does not show another repo's counts. A receipt with no workspace path is not stored. The Cursor and Copilot hook files are replaced under their own locks. |
 | NVD API rate limit | Per user on this machine | NVD limits requests per address or key, not per process. Servers sharing the same home directory reserve slots in `~/.cache/gitlab-security-mcp/nvd-schedule.json` under an OS lock, and a `Retry-After` is shared. If that file cannot be used, the server logs a warning and paces only its own requests. Other users or machines sharing an address or key are not coordinated. |
 | GitHub Advisory API | Whole machine | Without `GITHUB_TOKEN` the limit is 60 requests per hour per address, shared by every window. A limited lookup is recorded and the server falls through to NVD; set `GITHUB_TOKEN` for many windows. |
 | Package-manager and build caches (pnpm store, npm cache, Gradle, Maven, NuGet) | Whole machine | Managed by those tools. Concurrent production builds also share CPU and memory. |
@@ -2378,9 +2384,9 @@ When installed normally with `pip`, the wheel supplies or requests:
   missing dependencies from the configured package index; the wheel does not
   contain them. `--no-deps` skips their installation.
 - **Progress extension files:** bundled in the package. The Windows installer
-  installs the extension into the editor that launched it. The MCP server
+  installs the extension into each detected VS Code and Cursor. The MCP server
   writes `progress.json` and does not install the extension. A VSIX install
-  is the fallback when the installer is not launched from the editor.
+  is the fallback when neither editor's CLI is found.
 
 The wheel does not install Git, Python, an editor, application toolchains, or
 developer-only tools such as pytest and Ruff. Development dependencies are
@@ -2394,8 +2400,10 @@ installed separately.
   The Windows helper
   [Install-GitLabSecurityMcp.ps1](Install-GitLabSecurityMcp.ps1) stops before
   it creates or changes an environment when `py -3.15` is missing, older than
-  3.15.2, or has no `venv` and `pip`, and when `git` is missing. It does not
-  install them for you. On Windows, install them with the
+  3.15.2, or has no `venv` and `pip`, and when `git` is missing. When that
+  interpreter is available and the launcher is not locked, an existing
+  environment older than 3.15.2 is replaced. The helper does not install
+  Python or Git for you. On Windows, install them with the
   [winget commands](#install-windows-prerequisites-with-winget).
 - PowerShell 7 (`pwsh`) before a Windows install that uses the same helper.
   The helper stops in the same way when `pwsh` is missing or older than 7.
@@ -3199,7 +3207,9 @@ wheel and run it instead of the raw pip command:
 
 The helper defaults to `$HOME\Tools\gitlab-security-mcp`. It checks PowerShell
 7, Python 3.15.2, pip, and Git, then checks for a locked launcher **before** pip
-can alter the installation. It creates the environment if needed. A lock produces the explicit close-all-windows message; the helper
+can alter the installation. It creates the environment if needed. An existing
+environment whose Python is older than 3.15.2 is replaced when `py -3.15` meets
+that floor. A lock produces the explicit close-all-windows message; the helper
 never kills applications or server processes. It reinstalls the package to repair
 an interrupted upgrade and checks dependencies. Use `-InstallDirectory` for a
 different environment, or `-WhatIf` for a preflight-only preview.
@@ -3868,8 +3878,9 @@ than relying only on a short natural-language success message.
 ### Live progress and HTTP timings
 
 For progress **inside** Cursor or VS Code on Windows, macOS, or Linux, the
-Windows installer installs the progress extension into the editor that launched
-it. It asks the editor CLI for its installed extension versions and skips the
+Windows installer installs the progress extension into each detected VS Code
+and Cursor, including a portable editor that launched the installer. It asks
+the editor CLI for its installed extension versions and skips the
 install when the bundled version is already there. The MCP server writes
 `progress.json` and does not install the extension. Startup does install the
 model-usage hook into the editor's user hooks. For Cursor, that hook records
@@ -3887,8 +3898,8 @@ After an upgrade, an open
 window keeps running the previous extension, so the progress view shows a
 one-time **Progress extension updated** row naming the new version and asking
 for **Developer: Reload Window**. A manual
-`gitlab-security-progress-<version>.vsix` install is the fallback when the
-installer is not launched by the editor; the installer writes that file into
+`gitlab-security-progress-<version>.vsix` install is the fallback when neither
+editor CLI is found; the installer writes that file into
 the install directory and prints its path. The progress panel header and the status-bar
 tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report

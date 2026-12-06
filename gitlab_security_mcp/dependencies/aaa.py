@@ -11,6 +11,7 @@ from gitlab_security_mcp.dependencies.manifests import _read_json, iter_files
 from gitlab_security_mcp.util import atomic_write_text, log_unexpected
 
 _MAX_SLUG_LENGTH = 60
+_OPERATION_PACKAGE_TYPE = "reading package.json module type"
 
 DEPENDENCY_STRATEGIES = {
     "lockfile_only",
@@ -301,7 +302,8 @@ def _package_type(root: Path) -> str:
         return "commonjs"
     try:
         return json.loads(path.read_text(encoding="utf-8")).get("type") or "commonjs"
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        log_unexpected(exc, _OPERATION_PACKAGE_TYPE)
         return "commonjs"
 
 

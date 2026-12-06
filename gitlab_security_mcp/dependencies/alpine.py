@@ -17,6 +17,7 @@ number of times.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -25,6 +26,7 @@ import re
 import tarfile
 import threading
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -206,12 +208,26 @@ def parse_image(image: str | None) -> tuple[str, str, str] | None:
     return host, repository, target
 
 
+def _during_read(method):
+    """Keep one in-flight count around a public Alpine read, including nested calls."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        """Count this Alpine read until the wrapped call returns."""
+        with self._reading():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class AlpinePackages:
     """Read Alpine release metadata through one owned or injected HTTP client.
 
     Indexes are cached per branch and repository for the life of this object,
     and concurrent requests for the same index share one download. An
     injected client stays open; ``close`` releases only an owned client.
+    Shutdown waits until registry and release reads finish, then closes the
+    owned client before another read can start.
     """
 
     def __init__(
@@ -237,6 +253,32 @@ class AlpinePackages:
         self._branches: list[str] | None = None
         self._tokens: dict[tuple[str, str], str] = {}
         self._closed = False
+        self._active_reads = 0
+        self._read_depth = threading.local()
+
+    @contextmanager
+    def _reading(self):
+        """Count this thread's Alpine read until every nested call returns.
+
+        The first entry on a thread refuses a client that is already closing.
+        Later nested calls keep the same count so a gap between HTTP requests
+        cannot let shutdown close the pool.
+        """
+        with self._ready:
+            depth = getattr(self._read_depth, "count", 0)
+            if depth == 0:
+                if self._closed:
+                    raise AlpineLookupError(_RAISE_ALPINE_PACKAGE_LOOKUP_IS_CLOSED)
+                self._active_reads += 1
+            self._read_depth.count = depth + 1
+        try:
+            yield
+        finally:
+            with self._ready:
+                self._read_depth.count -= 1
+                if self._read_depth.count == 0:
+                    self._active_reads -= 1
+                    self._ready.notify_all()
 
     def close(self) -> None:
         """Drop cached indexes and close an owned HTTP client once."""
@@ -244,10 +286,12 @@ class AlpinePackages:
             if self._closed:
                 return
             self._closed = True
-            self._ready.wait_for(lambda: not self._pending)
+            self._ready.wait_for(lambda: not self._pending and self._active_reads == 0)
             self._indexes.clear()
-        if self._owns_http:
-            self.http.close()
+            self._branches = None
+            self._tokens.clear()
+            if self._owns_http:
+                self.http.close()
 
     def __enter__(self) -> AlpinePackages:
         """Return this client for a context manager."""
@@ -257,6 +301,7 @@ class AlpinePackages:
         """Close the owned HTTP client when the context ends."""
         self.close()
 
+    @_during_read
     def latest(
         self, image: str | None, pinned: dict[str, str], names: list[str]
     ) -> ApkPins:
@@ -334,6 +379,7 @@ class AlpinePackages:
                 )
         return ApkPins(branch, method, versions, repositories, tuple(sources))
 
+    @_during_read
     def image_branch(
         self, image: str | None, sources: list[str]
     ) -> tuple[str, str] | None:
@@ -532,6 +578,7 @@ class AlpinePackages:
             raise AlpineLookupError(_RAISE_THE_REGISTRY_DID_NOT_ISSUE_AN_ANONYMOUS_PULL)
         return token
 
+    @_during_read
     def supported_branches(self) -> list[str]:
         """Return stable branches that have not reached end of life, newest first."""
         key = ("releases.json", "")

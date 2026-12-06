@@ -1,5 +1,7 @@
 # Design simplification plan
 
+Do not apply step 1. Each MCP tool description is one line. The session instructions in `server.py` are the only copy of the package-review schema and the job procedure. Deleting that procedure leaves the host without it. Run the suite once at the end of any later step from this plan, not after each step.
+
 Measured on `main` on 16 November 2026. Token counts are characters divided by 4. They are planning estimates, not a tokenizer bill.
 
 The design can get simpler, faster, and cheaper to run in a host. The gain is a smaller prompt and a smaller result. A new plugin architecture would not make a run faster.
@@ -35,7 +37,7 @@ Do the steps in this order. Each step is independently testable. Stop after a st
 
 ### 1. Cut the session instructions
 
-Keep the phase order and the safety rules in `INSTRUCTIONS`. Delete the repeated procedure. The tool description is the procedure for that step, and it is already sent with the tool list.
+Do not do this step. The tool descriptions no longer carry the procedure. `INSTRUCTIONS` does. The list below is the old target, kept so the measurement can be read. It is not work to perform.
 
 The session text should keep only:
 
@@ -64,7 +66,7 @@ Safety that must remain in the session text:
 - Copy `final_summary_markdown` once. Completed source review is not a GitLab dismissal.
 - On corporate DNS failure, ask the user to connect to VPN and stop.
 
-Expected result: the session prompt drops by roughly 3,000 tokens. Tool descriptions should not grow by the same amount. If a rule exists only in `INSTRUCTIONS` and a tool needs it at call time, move that one rule onto that tool and delete it from the session text.
+This expected cut is withdrawn. Moving a session rule onto a one-line tool description and deleting it from `INSTRUCTIONS` drops the rule.
 
 ### 2. Stop embedding the file body
 
@@ -116,11 +118,9 @@ Do not split `engine.py` into plugins, handlers, or a new framework. The file is
 
 ## Verification
 
-After each of steps 1 to 3:
+After the remaining work:
 
-- Run the focused tests for source review, documentation reads, fan-out, config edits, and false-positive approval.
-- Run the full unit suite before calling the step done.
-- Re-measure `INSTRUCTIONS` and confirm a Python documentation read does not request the Java, Crystal, or Angular URLs.
-- Confirm a source tool result has `sha256` and `cited_text` and does not have `content`.
+- Run the suite once, at the end, with the checkout `.venv`: ruff format, ruff check, then pytest. Do not run it after each step.
+- Steps 2 and 3 stay proposals. Do not start them from this file unless a person asks. They change tool results the current tests still cover.
 
 Step 4 has no code change. Its check is that `Engine` is still the single pipeline and that GitLab pagination, advisory order, and command execution were not parallelized.

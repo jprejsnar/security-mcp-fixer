@@ -50,13 +50,31 @@ class _ProgressConsole:
             self._closed = True
             process = self.process
         if process.stdin is not None:
-            with mcp_server.contextlib.suppress(OSError, ValueError):
+            try:
                 process.stdin.close()
+            except ValueError:
+                pass
+            except OSError as exc:
+                mcp_server.logger.warning(
+                    mcp_server._LOG_PROGRESS_CONSOLE_STDIN_CLOSE_FAILED,
+                    process.pid,
+                    exc,
+                    exc_info=exc,
+                )
         try:
             process.wait(timeout=mcp_server._PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS)
         except mcp_server.subprocess.TimeoutExpired:
-            with mcp_server.contextlib.suppress(OSError):
+            try:
                 process.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                mcp_server.logger.warning(
+                    mcp_server._LOG_PROGRESS_CONSOLE_KILL_FAILED,
+                    process.pid,
+                    exc,
+                    exc_info=exc,
+                )
             try:
                 process.wait(timeout=mcp_server._PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS)
             except mcp_server.subprocess.TimeoutExpired:
@@ -66,9 +84,17 @@ class _ProgressConsole:
                     exc_info=True,
                 )
         for pipe in (process.stdout, process.stderr):
-            if pipe is not None and not pipe.closed:
-                with mcp_server.contextlib.suppress(OSError):
-                    pipe.close()
+            if pipe is None or pipe.closed:
+                continue
+            try:
+                pipe.close()
+            except OSError as exc:
+                mcp_server.logger.warning(
+                    mcp_server._LOG_PROGRESS_CONSOLE_PIPE_CLOSE_FAILED,
+                    process.pid,
+                    exc,
+                    exc_info=exc,
+                )
 
 
 def _open_progress_console() -> _ProgressConsole | None:

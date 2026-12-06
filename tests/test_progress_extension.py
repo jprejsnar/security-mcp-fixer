@@ -13,11 +13,13 @@ import pytest
 from gitlab_security_mcp import __version__
 from gitlab_security_mcp.progress.extension import (
     _editor_cli,
+    _editor_commands_for_images,
     _linux_process_tree,
     _posix_process_tree,
     _process_tree_from_ps,
     editor_command,
     extension_directory,
+    install_editor_progress_extensions,
     install_progress_extension,
     reload_required_version,
     write_vsix,
@@ -714,6 +716,62 @@ def test_two_windows_install_one_editors_extension_one_at_a_time(monkeypatch, tm
     assert state["peak"] == 1
     assert not first.is_alive()
     assert not second.is_alive()
+
+
+def _editor_with_cli(root: Path, executable: str) -> Path:
+    """Create one editor executable and the cli.js beside it."""
+    image = root / executable
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"")
+    cli = image.parent / "resources" / "app" / "out" / "cli.js"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.write_text("// cli\n", encoding="utf-8")
+    return image
+
+
+def test_editor_commands_include_cursor_and_visual_studio_code(tmp_path):
+    """Both editor layouts supply a CLI the installer can run."""
+    # Arrange
+    cursor = _editor_with_cli(tmp_path / "cursor", "Cursor.exe")
+    code = _editor_with_cli(tmp_path / "Microsoft VS Code", "Code.exe")
+
+    # Act
+    commands = _editor_commands_for_images([cursor, code])
+
+    # Assert
+    assert [Path(command[0]).name for command in commands] == ["Cursor.exe", "Code.exe"]
+    assert all(command[1].endswith("cli.js") for command in commands)
+
+
+def test_standalone_install_covers_cursor_and_visual_studio_code(monkeypatch, tmp_path):
+    """A shell that is not an editor still installs into both detected editors."""
+    # Arrange
+    cursor = _editor_with_cli(tmp_path / "cursor", "Cursor.exe")
+    code = _editor_with_cli(tmp_path / "Microsoft VS Code", "Code.exe")
+    calls = []
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(
+        "gitlab_security_mcp.progress.extension._owning_editor_command",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "gitlab_security_mcp.progress.extension._installed_editor_images",
+        lambda: [cursor, code],
+    )
+
+    def run(argv, **_kwargs):
+        """Record the editor install invocation."""
+        calls.append(argv)
+        return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
+
+    # Act
+    install_editor_progress_extensions()
+
+    # Assert
+    installed = [argv[0] for argv in calls if "--install-extension" in argv]
+    assert installed == [str(cursor), str(code)]
 
 
 def test_unit_tests_do_not_install_the_extension(monkeypatch):

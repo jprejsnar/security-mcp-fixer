@@ -133,9 +133,11 @@ def test_node_frameworks_receive_an_aaa_base_image_test(
     assert ORACLE in text
 
 
-def test_package_type_defaults_when_metadata_is_missing_or_invalid(tmp_path):
+def test_package_type_defaults_when_metadata_is_missing_or_invalid(tmp_path, caplog):
     """Module syntax falls back to CommonJS when package.json cannot say otherwise."""
     # Arrange
+    import logging
+
     from gitlab_security_mcp.dependencies.aaa import _package_type
 
     missing = tmp_path / "missing"
@@ -145,11 +147,13 @@ def test_package_type_defaults_when_metadata_is_missing_or_invalid(tmp_path):
 
     # Act
     absent = _package_type(missing)
-    broken = _package_type(invalid)
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        broken = _package_type(invalid)
 
     # Assert
     assert absent == COMMONJS
     assert broken == COMMONJS
+    assert "reading package.json module type" in caplog.text
 
 
 def test_junit_and_xunit_templates_escape_literals(tmp_path):

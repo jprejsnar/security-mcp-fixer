@@ -74,7 +74,7 @@ Run, from the checkout, with `.venv\Scripts\python.exe`:
 -m pytest -q
 ```
 
-Use the warning filters the repository already uses for the suite. One suite at the end of a step, not after every function move.
+Use the warning filters the repository already uses for the suite. This split landed. The suite runs once after the whole change, not after each step or function move.
 
 Update the current-operation text in `README.md` in the same change: the architecture diagram's module names, and the artifact table if a path moves. Write dated release notes in `docs/release-history.md`.
 

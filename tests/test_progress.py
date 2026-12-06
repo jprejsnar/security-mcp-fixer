@@ -82,10 +82,18 @@ def test_progress_snapshot_carries_host_model_usage(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
     )
-    record_model_usage({"input_tokens": 10, "output_tokens": 2, "reasoning_tokens": 1})
+    checkout = tmp_path / "checkout"
+    record_model_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "reasoning_tokens": 1,
+            "cwd": str(checkout),
+        }
+    )
 
     # Act
-    progress.publish(tmp_path / "checkout", "request", "Select fixes", "Opening")
+    progress.publish(checkout, "request", "Select fixes", "Opening")
     snapshot = json.loads(
         (tmp_path / "checkout" / ".security-mcp" / "progress.json").read_text(
             encoding="utf-8"
@@ -95,6 +103,35 @@ def test_progress_snapshot_carries_host_model_usage(tmp_path, monkeypatch):
     # Assert
     assert snapshot["model_usage"]["billed_tokens"] == 12
     assert snapshot["model_usage"]["reasoning_tokens"] == 1
+
+
+def test_another_checkout_usage_stays_off_this_progress(tmp_path, monkeypatch):
+    """Two editors keep their token counts on their own checkouts."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    record_model_usage({"input_tokens": 10, "output_tokens": 1, "cwd": str(first)})
+    record_model_usage({"input_tokens": 50, "output_tokens": 5, "cwd": str(second)})
+
+    # Act
+    progress.publish(first, "request", "Select fixes", "Opening")
+    progress.publish(second, "request", "Select fixes", "Opening")
+    first_snapshot = json.loads(
+        (first / ".security-mcp" / "progress.json").read_text(encoding="utf-8")
+    )
+    second_snapshot = json.loads(
+        (second / ".security-mcp" / "progress.json").read_text(encoding="utf-8")
+    )
+
+    # Assert
+    assert first_snapshot["model_usage"]["billed_tokens"] == 11
+    assert second_snapshot["model_usage"]["billed_tokens"] == 55
+    assert first_snapshot["repo_root"] != second_snapshot["repo_root"]
 
 
 def test_invalid_progress_does_not_replace_valid_coverage(tmp_path):
@@ -259,6 +296,46 @@ def test_expired_progress_mirrors_are_deleted(tmp_path, isolated_progress_mirror
     assert list(isolated_progress_mirror.glob("*.json")) == [
         progress.mirror_path(current)
     ]
+
+
+def test_mirror_prune_waits_for_a_concurrent_publish(
+    tmp_path, isolated_progress_mirror, monkeypatch
+):
+    """A refresh that starts while prune is checking age is still on disk afterward."""
+    # Arrange
+    import threading
+
+    root = tmp_path / "checkout"
+    progress.publish(root, "audit", "Audit", "Reading")
+    mirror = progress.mirror_path(root)
+    expired = time.time() - progress._MIRROR_MAX_AGE_SECONDS - 60
+    os.utime(mirror, (expired, expired))
+    entered = threading.Event()
+    real_stat = progress.Path.stat
+
+    def slow_stat(self, *args, **kwargs):
+        """Hold the prune lock on the mirror age check without slowing other files."""
+        if self == mirror:
+            entered.set()
+            time.sleep(0.3)
+        return real_stat(self, *args, **kwargs)
+
+    def republish() -> None:
+        """Publish again once prune is inside the age check."""
+        assert entered.wait(2)
+        progress.publish(root, "audit", "Audit", "Still reading", status="FINISHED")
+
+    monkeypatch.setattr(progress.Path, "stat", slow_stat)
+    worker = threading.Thread(target=republish)
+
+    # Act
+    worker.start()
+    progress._prune_expired_mirrors()
+    worker.join(5)
+
+    # Assert
+    assert mirror.is_file()
+    assert "Still reading" in mirror.read_text(encoding="utf-8")
 
 
 _DEVICE_CHECKOUT = "\\\\?\\C:\\Repo"

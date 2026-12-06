@@ -14,6 +14,7 @@ from time import monotonic
 from gitlab_security_mcp import __version__
 from gitlab_security_mcp.util import (
     atomic_write_text,
+    cross_process_lock,
     environment_secrets,
     log_unexpected,
     redact,
@@ -40,6 +41,8 @@ _TIMESTAMP_FIELDS = ("updated_at",)
 _LOG_DEFERRED_PROGRESS_WRITE_FAILED = "Deferred editor progress write failed for %s"
 _PROGRESS_MIRROR_LIST = "listing progress mirrors"
 _PROGRESS_MIRROR_DELETE = "deleting an expired progress mirror"
+_PROGRESS_MIRROR_LOCK = "locking the progress mirror directory"
+_MIRROR_LOCK_NAME = ".mirror.lock"
 
 _lock = threading.Lock()
 _tasks: dict[Path, dict[str, dict]] = {}
@@ -166,7 +169,7 @@ def _write_or_defer(root: Path, *, urgent: bool) -> bool:
     last_time, last_body = _written.get(root, (None, None))
     from gitlab_security_mcp.progress.model_usage import latest_model_usage
 
-    usage = latest_model_usage()
+    usage = latest_model_usage(root)
     signature = body if usage is None else body + json.dumps(usage, sort_keys=True)
     if signature == last_body:
         return False
@@ -197,9 +200,7 @@ def _write_or_defer(root: Path, *, urgent: bool) -> bool:
     path = root / ".security-mcp" / "progress.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, text)
-    mirror = mirror_path(root)
-    mirror.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(mirror, text)
+    _write_mirror(mirror_path(root), text)
     _written[root] = (monotonic(), signature)
     return True
 
@@ -242,18 +243,35 @@ def _prune_due() -> bool:
     return True
 
 
+def _write_mirror(mirror: Path, text: str) -> None:
+    """Publish one checkout mirror while another process cannot prune it."""
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    with cross_process_lock(mirror.parent / _MIRROR_LOCK_NAME):
+        atomic_write_text(mirror, text)
+
+
 def _prune_expired_mirrors() -> None:
-    """Delete mirrors the editor already ignores so the poll set cannot grow forever."""
+    """Delete mirrors the editor already ignores so the poll set cannot grow forever.
+
+    The directory lock is the same one a publish holds while replacing a
+    mirror, so a refresh cannot land between the age check and the delete.
+    """
     directory = mirror_directory()
-    try:
-        paths = list(directory.glob("*.json"))
-    except OSError as exc:
-        log_unexpected(exc, _PROGRESS_MIRROR_LIST)
+    if not directory.is_dir():
         return
-    cutoff = datetime.now(UTC).timestamp() - _MIRROR_MAX_AGE_SECONDS
-    for path in paths:
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError as exc:
-            log_unexpected(exc, f"{_PROGRESS_MIRROR_DELETE} {path}")
+    try:
+        with cross_process_lock(directory / _MIRROR_LOCK_NAME):
+            try:
+                paths = list(directory.glob("*.json"))
+            except OSError as exc:
+                log_unexpected(exc, _PROGRESS_MIRROR_LIST)
+                return
+            cutoff = datetime.now(UTC).timestamp() - _MIRROR_MAX_AGE_SECONDS
+            for path in paths:
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError as exc:
+                    log_unexpected(exc, f"{_PROGRESS_MIRROR_DELETE} {path}")
+    except OSError as exc:
+        log_unexpected(exc, _PROGRESS_MIRROR_LOCK)

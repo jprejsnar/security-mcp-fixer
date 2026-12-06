@@ -352,9 +352,13 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    documentation.sources and explain the update strategy in documentation.summary.
    Do not call qualify_package_update before the human selects; it is refused until then.
    After the human selects, the Windows form qualifies, applies, and validates
-   the selected updates itself. Otherwise call qualify_package_update once for
-   each human-selected finding, then select_security_fixes again with repo_root
-   only; the server reuses the stored qualification. Do not invent evidence or approval.
+   the selected updates itself. Do not call qualify_package_update,
+   apply_minimal_fix, or run_validation_matrix for that batch. When the result
+   hands off manual package editing, call qualify_package_update once for each
+   selected finding, apply_minimal_fix for each selected eligible fix with no
+   build between package edits, and run_validation_matrix once for that batch.
+   generate_aaa_test applies only to a selected supported base-image change in
+   the source/config job. Do not invent evidence or approval.
    Release review schema: target:<exact reviewed eligible version or null if none>,
    supported:true,runtime_compatible:true (honest values when target is null),
    sources:[official
@@ -375,12 +379,6 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    reviewed_files:[{path,assessment}]}. Do not send sha256; the server hashes
    each path. Omit ecosystem, package, and target on a qualification review.
    The server copies them from the selected plan. A different value is rejected.
-After the human selects, call qualify_package_update for each selected package
-update, apply_minimal_fix for each selected eligible fix with no build between
-package edits, and run_validation_matrix once for that package batch, only
-when the server has handed off manual package editing. The Windows form runs
-all three steps itself; never call them for that batch. generate_aaa_test applies
-only to a selected supported base-image change in the source/config job.
 Call complete_security_run after each approved batch, even when every finding
     is blocked or no fix is selected. Follow the returned next_tool. Source
     selection follows false-positive review. Audit generation needs human consent.
@@ -533,6 +531,13 @@ _LOG_PROGRESS_CONSOLE_NOT_REAPED = (
 )
 _LOG_PROGRESS_CONSOLE_OPEN_FAILED = (
     "Could not open progress console; stderr and tool transcripts remain available: %s"
+)
+_LOG_PROGRESS_CONSOLE_STDIN_CLOSE_FAILED = (
+    "Progress console stdin close failed pid=%s: %s"
+)
+_LOG_PROGRESS_CONSOLE_KILL_FAILED = "Progress console kill failed pid=%s: %s"
+_LOG_PROGRESS_CONSOLE_PIPE_CLOSE_FAILED = (
+    "Progress console pipe close failed pid=%s: %s"
 )
 # Windows CREATE_NEW_CONSOLE, used when the subprocess module does not expose it.
 _CREATE_NEW_CONSOLE = 0x10

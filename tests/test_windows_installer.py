@@ -194,6 +194,108 @@ def test_installer_stops_when_the_python_floor_is_not_installed(tmp_path):
     assert not install.exists()
 
 
+def _python_314(executable):
+    """Skip when this host cannot build a Python 3.14 environment."""
+    probe = subprocess.run(
+        [executable, "-3.14", "-c", "import sys"],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("Python 3.14 is not installed")
+
+
+def test_installer_whatif_keeps_an_environment_older_than_the_python_floor(tmp_path):
+    """Previewing an upgrade must not delete a Python older than the floor."""
+    # Arrange
+    executable = _shell("pwsh")
+    py = shutil.which("py")
+    if py is None:
+        pytest.skip("py launcher is not installed")
+    _python_314(py)
+    wheel = tmp_path / "gitlab_security_mcp-1.0.2-py3-none-any.whl"
+    wheel.write_bytes(b"Preflight fixture; not installed.")
+    install = tmp_path / "install directory"
+    created = subprocess.run(
+        [py, "-3.14", "-m", "venv", str(install)],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip(created.stderr or "Python 3.14 could not create an environment")
+    python = install / "Scripts" / "python.exe"
+
+    # Act
+    result = subprocess.run(
+        [
+            executable,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(INSTALLER),
+            "-WheelPath",
+            str(wheel),
+            "-InstallDirectory",
+            str(install),
+            "-WhatIf",
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "What if:" in result.stdout
+    assert python.is_file()
+
+
+def test_installer_keeps_an_old_environment_when_the_python_floor_is_missing(
+    tmp_path,
+):
+    """An older environment stays in place when Python 3.15.2 is unavailable."""
+    # Arrange
+    executable = _shell("pwsh")
+    py = shutil.which("py")
+    if py is None:
+        pytest.skip("py launcher is not installed")
+    _python_314(py)
+    wheel = tmp_path / "gitlab_security_mcp-1.0.2-py3-none-any.whl"
+    wheel.write_bytes(b"Preflight fixture; not installed.")
+    install = tmp_path / "install directory"
+    created = subprocess.run(
+        [py, "-3.14", "-m", "venv", str(install)],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip(created.stderr or "Python 3.14 could not create an environment")
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    command = _restricted_command(
+        [str(Path(executable).parent), str(system32)], wheel, install
+    )
+
+    # Act
+    result = _run_restricted(executable, command)
+
+    # Assert
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "Python 3.15.2 or newer is not installed" in combined
+    assert (install / "Scripts" / "python.exe").is_file()
+
+
 def test_installer_stops_when_git_is_not_installed(tmp_path):
     """The Python floor must not create an environment when Git is missing."""
     # Arrange

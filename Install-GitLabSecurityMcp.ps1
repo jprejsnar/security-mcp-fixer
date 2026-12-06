@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$script:RecreateEnvironment = $false
 $wheelItem = Get-Item -LiteralPath $WheelPath
 $wheel = $wheelItem.FullName
 if ($wheelItem.PSIsContainer -or [IO.Path]::GetFileName($wheel) -notmatch '^gitlab_security_mcp-.+\.whl$') {
@@ -64,14 +65,15 @@ function Assert-PythonFloorInstalled {
         'then rerun this installer.')
     if (Test-Path -LiteralPath $ExistingPython -PathType Leaf) {
         $version = Get-PythonVersion -Executable $ExistingPython -PrefixArguments @()
-        if ($null -eq $version -or $version -lt $MinimumPython) {
-            throw "Installation blocked: $ExistingPython is not Python 3.15.2 or newer."
+        if ($null -ne $version -and $version -ge $MinimumPython) {
+            $null = & $ExistingPython -m pip --version
+            if ($LASTEXITCODE -ne 0) {
+                throw "Installation blocked: pip is not available in $ExistingPython."
+            }
+            return
         }
-        $null = & $ExistingPython -m pip --version
-        if ($LASTEXITCODE -ne 0) {
-            throw "Installation blocked: pip is not available in $ExistingPython."
-        }
-        return
+        # An older environment can be replaced once py -3.15 meets the floor.
+        $script:RecreateEnvironment = $true
     }
     $launcher = Get-Command -Name py -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
@@ -140,6 +142,18 @@ if (-not $PSCmdlet.ShouldProcess($installRoot, "Install or repair GitLab securit
     return
 }
 
+if ($script:RecreateEnvironment) {
+    Write-Host "Replacing $installRoot because its Python is older than 3.15.2."
+    try {
+        Remove-Item -LiteralPath $installRoot -Recurse -Force
+    }
+    catch {
+        throw ("Installation blocked: the environment at $installRoot uses Python older than 3.15.2 and could not be replaced. " +
+            "Close ALL instances of VS Code and Cursor, then rerun this installer. " +
+            $_.Exception.Message)
+    }
+}
+
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     & py -3.15 -m venv $installRoot
     if ($LASTEXITCODE -ne 0) {
@@ -184,14 +198,14 @@ if ($leftovers.Count -gt 0) {
 }
 Write-Host 'Installation and dependency checks completed. Reopen VS Code/Cursor and start the MCP server.'
 $extensionVersion = (& $python -c "import gitlab_security_mcp; print(gitlab_security_mcp.__version__)" | Select-Object -Last 1).Trim()
-& $python -c "from gitlab_security_mcp.progress.extension import install_progress_extension; install_progress_extension()"
+& $python -c "from gitlab_security_mcp.progress.extension import install_editor_progress_extensions; install_editor_progress_extensions()"
 if ($LASTEXITCODE -ne 0) {
     Write-Warning 'The progress extension installer did not finish. Use the VSIX path below.'
 }
 $progressVsix = Join-Path $installRoot "gitlab-security-progress-$extensionVersion.vsix"
 & $python -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress.extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $progressVsix -PathType Leaf)) {
-    Write-Host "The installer installs progress extension $extensionVersion into the editor that launched it. Otherwise use Extensions: Install from VSIX with $progressVsix. The MCP server only writes progress.json."
+    Write-Host "The installer installs progress extension $extensionVersion into each detected VS Code and Cursor. Otherwise use Extensions: Install from VSIX with $progressVsix. The MCP server only writes progress.json."
 }
 else {
     Write-Warning 'Writing the progress extension VSIX failed. Review the error above.'

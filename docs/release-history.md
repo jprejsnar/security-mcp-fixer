@@ -2,6 +2,12 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
 
+## 2026-12-06
+
+The session instructions give one package-edit sequence. The Windows form qualifies, applies, and validates a selected batch. A manual handoff is qualify, then apply, then one validation. A package-only remediation does not run the server suite. The design and layout plans no longer tell a host to delete the session procedure or to run the suite after every step.
+
+VS Code and Cursor can run this server at the same time. A second window on the same checkout still gets `RUN_ACTIVE_ELSEWHERE`. Different checkouts proceed together. Shared progress mirrors and editor hook files take an OS lock. The model-usage file keeps a separate receipt per checkout, so one editor's token counts are not shown on another repo. A receipt with no workspace path is not stored. A release catalog handed to a caller is a different object from the one kept in the cache. A malformed package.json, an unreadable Copilot usage line, and a helper or progress-console process that cannot be closed are written to the log. The Windows installer replaces an environment older than Python 3.15.2 when `py -3.15` meets that floor and the launcher is unlocked, and it installs the progress extension into each detected VS Code and Cursor. Alpine shutdown waits for an in-flight registry or release read before it closes the HTTP client. Release-catalog updates stay on the engine lock. A helper that fails or times out is killed, reaped with a timeout, and has its pipes closed.
+
 ## 2026-12-05
 
 Server logs drop email addresses, phone numbers, US Social Security numbers, labeled patient and member identifiers, and the local home-directory account name. Git SSH URLs that start with `git@` stay. The command result kept for the runner still has the original output. A command-log value that crosses a flush boundary is removed with the earlier text, and its tail is not written again.

@@ -1,4 +1,4 @@
-"""Install the progress extension into the editor that launched this server."""
+"""Install the progress extension into VS Code and Cursor."""
 
 from __future__ import annotations
 
@@ -100,6 +100,34 @@ _MAC_EDITOR_BASENAMES = (
     "electron",
     "code",
 )
+# User installs live under %LOCALAPPDATA%\Programs. Machine installs do not.
+_USER_EDITOR_IMAGES = (
+    ("Programs", "cursor", "Cursor.exe"),
+    ("Programs", "Microsoft VS Code", "Code.exe"),
+    ("Programs", "Microsoft VS Code Insiders", "Code - Insiders.exe"),
+)
+_MACHINE_EDITOR_IMAGES = (
+    ("cursor", "Cursor.exe"),
+    ("Microsoft VS Code", "Code.exe"),
+    ("Microsoft VS Code Insiders", "Code - Insiders.exe"),
+)
+_MAC_EDITOR_IMAGES = (
+    ("Cursor.app", "Contents", "MacOS", "Cursor"),
+    ("Visual Studio Code.app", "Contents", "MacOS", "Electron"),
+    ("Visual Studio Code - Insiders.app", "Contents", "MacOS", "Electron"),
+)
+_POSIX_EDITOR_BINARIES = (
+    "/usr/bin/cursor",
+    "/usr/bin/code",
+    "/usr/bin/code-insiders",
+    "/snap/bin/cursor",
+    "/snap/bin/code",
+)
+_MAC_APPLICATIONS = "Applications"
+_MAC_SYSTEM_APPLICATIONS = "/Applications"
+_ENV_LOCAL_APP_DATA = "LOCALAPPDATA"
+_ENV_PROGRAM_FILES = "ProgramFiles"
+_ENV_PROGRAM_FILES_X86 = "ProgramFiles(x86)"
 _PACKAGE_JSON = "package.json"
 _EXTENSION_FILES = (
     _PACKAGE_JSON,
@@ -236,13 +264,102 @@ def leave_owning_editor_directory() -> None:
     leave_editor_directory(Path(command[0]))
 
 
+def install_editor_progress_extensions() -> None:
+    """Install the progress extension into each detected VS Code and Cursor.
+
+    The Windows installer calls this from a standalone shell, so the parent
+    process is not an editor. A portable editor that launched this process is
+    included as well. The MCP server does not call this. A unit test does
+    nothing, and the explicit off switch skips only the install.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if os.environ.get(_INSTALL_SWITCH, "on").lower() in _DISABLED:
+        leave_owning_editor_directory()
+        return
+    commands = _progress_install_commands()
+    if not commands:
+        logger.warning(_NO_EDITOR_CLI_MESSAGE)
+        return
+    for command in commands:
+        leave_editor_directory(Path(command[0]))
+        try:
+            _install_with_command(command)
+        except Exception:
+            logger.warning(_LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION, exc_info=True)
+
+
+def _progress_install_commands() -> list[list[str]]:
+    """Return the owning editor, then every other installed editor CLI."""
+    commands: list[list[str]] = []
+    seen: set[str] = set()
+
+    def add(command: list[str] | None) -> None:
+        """Keep the first command for each editor executable."""
+        if command is None:
+            return
+        key = os.path.normcase(str(Path(command[0])))
+        if key in seen:
+            return
+        seen.add(key)
+        commands.append(command)
+
+    try:
+        add(_owning_editor_command())
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        logger.warning(_LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS, exc_info=True)
+    for command in _editor_commands_for_images(_installed_editor_images()):
+        add(command)
+    return commands
+
+
+def _installed_editor_images() -> list[Path]:
+    """Return Cursor and VS Code executables in the usual install folders."""
+    if sys.platform == "win32":
+        found = []
+        local = os.environ.get(_ENV_LOCAL_APP_DATA)
+        if local:
+            found.extend(_images_under(Path(local), _USER_EDITOR_IMAGES))
+        for name in (_ENV_PROGRAM_FILES, _ENV_PROGRAM_FILES_X86):
+            root = os.environ.get(name)
+            if root:
+                found.extend(_images_under(Path(root), _MACHINE_EDITOR_IMAGES))
+        return found
+    if sys.platform == "darwin":
+        homes = (Path(_MAC_SYSTEM_APPLICATIONS), Path.home() / _MAC_APPLICATIONS)
+        return [
+            image for home in homes for image in _images_under(home, _MAC_EDITOR_IMAGES)
+        ]
+    return [Path(path) for path in _POSIX_EDITOR_BINARIES if Path(path).is_file()]
+
+
+def _images_under(root: Path, relatives: tuple[tuple[str, ...], ...]) -> list[Path]:
+    """Return the editor executables that exist under one install root."""
+    images = []
+    for relative in relatives:
+        image = root.joinpath(*relative)
+        if image.is_file():
+            images.append(image)
+    return images
+
+
+def _editor_commands_for_images(images: list[Path]) -> list[list[str]]:
+    """Pair each editor executable with the CLI beside it."""
+    commands = []
+    for image in images:
+        cli = _editor_cli(image)
+        if cli is not None:
+            commands.append([str(image), str(cli)])
+    return commands
+
+
 def install_progress_extension() -> None:
     """Install the progress extension into the editor that owns this process.
 
-    The Windows installer calls this. The MCP server does not. The process
-    also leaves the editor's installation folder if it was started there, so
-    an editor update can replace that folder. A unit test does nothing, and
-    the explicit off switch skips only the install. Failure is logged.
+    The MCP server does not call this. The process also leaves the editor's
+    installation folder if it was started there, so an editor update can
+    replace that folder. A unit test does nothing, and the explicit off
+    switch skips only the install. Failure is logged.
     """
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
