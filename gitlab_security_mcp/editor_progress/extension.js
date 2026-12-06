@@ -23,10 +23,42 @@ const WINDOWS_UNC_DEVICE_PREFIX = "\\\\?\\UNC\\";
 const WINDOWS_DEVICE_PREFIX = "\\\\?\\";
 const EXTENSION_VERSION = require("./package.json").version;
 const UNKNOWN_VERSION = "unknown";
+const BILLED_LABEL = "billed";
+const REASONING_LABEL = "reasoning";
+const CACHE_READ_LABEL = "cache read";
+const CACHE_WRITE_LABEL = "cache write";
+const USAGE_NOT_REPORTED = "not reported";
+const MODEL_USAGE_FILE = "model-usage.json";
+const USAGE_WATCH_STOPPED = "Model usage watcher stopped and will be attached again";
+const USAGE_DIRECTORY_ABSENT = new Set(["ENOENT", "ENOTDIR"]);
 
-function versionText(serverVersion) {
+function modelUsageFile() {
+  return process.env.GITLAB_SECURITY_MODEL_USAGE ||
+    path.join(os.homedir(), ".cache", "gitlab-security-mcp", MODEL_USAGE_FILE);
+}
+
+function readModelUsage() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(modelUsageFile(), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function usageCount(usage, key) {
+  return Number.isInteger(usage?.[key]) ? String(usage[key]) : USAGE_NOT_REPORTED;
+}
+
+function versionText(serverVersion, usage) {
   const server = typeof serverVersion === "string" && serverVersion ? serverVersion : UNKNOWN_VERSION;
-  return `MCP server v${server} | Progress extension v${EXTENSION_VERSION}`;
+  const versions = `MCP server v${server} | Progress extension v${EXTENSION_VERSION}`;
+  const reported = usage && typeof usage === "object" ? usage : readModelUsage();
+  if (!reported) return versions;
+  const cache = Number.isInteger(reported.cache_read_tokens) || Number.isInteger(reported.cache_write_tokens)
+    ? ` | ${CACHE_READ_LABEL} ${usageCount(reported, "cache_read_tokens")} | ${CACHE_WRITE_LABEL} ${usageCount(reported, "cache_write_tokens")}`
+    : "";
+  return `${versions} | ${BILLED_LABEL} ${usageCount(reported, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(reported, "reasoning_tokens")}${cache}`;
 }
 
 function mirrorDirectory() {
@@ -150,7 +182,7 @@ li { margin-bottom: 12px; }
 .version { margin-top: -12px; color: var(--vscode-descriptionForeground); }
 </style></head><body><main>
 <h1>GitLab Security Progress</h1>
-<p class="version">${escapeHtml(versionText(current?.serverVersion))}</p>
+<p class="version">${escapeHtml(versionText(current?.serverVersion, current?.modelUsage))}</p>
 <h2>${escapeHtml(current?.label || "No task receipts found")}</h2>
 <p role="status">${escapeHtml(state || "Start a GitLab Security run in this workspace.")}</p>
 <progress aria-label="${escapeHtml(current?.unit || "Task progress")}" ${progress}></progress>
@@ -201,6 +233,7 @@ function createPresenter(vscode) {
       ...task,
       workspace: snapshot.repo_root || "",
       serverVersion: snapshot.server_version,
+      modelUsage: snapshot.model_usage,
       label: `${(snapshot.repo_root || "").split(/[\\/]/).pop() || "Repository"} / ${task.label}`
     })));
     const active = tasks.filter(task => activeStates.has(task.status));
@@ -233,7 +266,7 @@ function createPresenter(vscode) {
     const label = current.id === "software-audit" ? current.label :
       workflow && jobNumber != null ? `Job ${jobNumber}/${WORKFLOW_JOB_COUNT}` : current.label;
     bar.text = active.length ? `${stale || current.status !== "RUNNING" ? "$(clock)" : "$(sync~spin)"} Security: ${label}${meter}${counts} | ${state}` : `$(list-unordered) Security: ${current.status}`;
-    bar.tooltip = [versionText(current.serverVersion), ...tasks.map(task => taskText(task))].join("\n");
+    bar.tooltip = [versionText(current.serverVersion, current.modelUsage), ...tasks.map(task => taskText(task))].join("\n");
     bar.show();
     view = { current, workflow: tasks.find(task => task.id === "workflow"), state, stale };
     if (panel) panel.webview.html = progressHtml(view);
@@ -285,6 +318,7 @@ function createPresenter(vscode) {
     update,
     show: () => show(),
     showLog: () => output.show(true),
+    note: (message) => output.appendLine(message),
     dispose: () => { endNotification(); panel?.dispose(); bar.dispose(); output.dispose(); }
   };
 }
@@ -382,7 +416,36 @@ async function activate(context, vscode = require("vscode")) {
     render();
   }
 
+  let usageWatcher;
+  let usageWatchFailure;
+  function watchModelUsage() {
+    if (usageWatcher) return;
+    const directory = path.dirname(modelUsageFile());
+    let watcher;
+    try {
+      watcher = fs.watch(directory, () => render());
+    } catch (error) {
+      if (!USAGE_DIRECTORY_ABSENT.has(error.code)) noteUsageWatch(error);
+      return;
+    }
+    usageWatcher = watcher;
+    usageWatchFailure = undefined;
+    watcher.on("error", (error) => {
+      noteUsageWatch(error);
+      watcher.close();
+      if (usageWatcher === watcher) usageWatcher = undefined;
+    });
+  }
+
+  function noteUsageWatch(error) {
+    const message = `${USAGE_WATCH_STOPPED}: ${error.message}`;
+    if (usageWatchFailure === message) return;
+    usageWatchFailure = message;
+    presenter.note(message);
+  }
+
   async function poll() {
+    watchModelUsage();
     for (const folder of vscode.workspace.workspaceFolders || []) {
       const uri = vscode.Uri.joinPath(folder.uri, ".security-mcp", "progress.json");
       known.set(uri.toString(), uri);
@@ -419,7 +482,11 @@ async function activate(context, vscode = require("vscode")) {
     vscode.commands.registerCommand("gitlabSecurity.showProgressLog", presenter.showLog)
   );
   const timer = setInterval(poll, POLL_INTERVAL_MS);
-  context.subscriptions.push({ dispose: () => clearInterval(timer) });
+  context.subscriptions.push(
+    { dispose: () => clearInterval(timer) },
+    { dispose: () => { usageWatcher?.close(); usageWatcher = undefined; } }
+  );
+  watchModelUsage();
   const existing = await vscode.workspace.findFiles(
     "**/.security-mcp/progress.json",
     "**/{node_modules,.git,.venv,vendor,coverage}/**",

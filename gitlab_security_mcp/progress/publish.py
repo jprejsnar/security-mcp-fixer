@@ -164,7 +164,11 @@ def _write_or_defer(root: Path, *, urgent: bool) -> bool:
         sort_keys=True,
     )
     last_time, last_body = _written.get(root, (None, None))
-    if body == last_body:
+    from gitlab_security_mcp.progress.model_usage import latest_model_usage
+
+    usage = latest_model_usage()
+    signature = body if usage is None else body + json.dumps(usage, sort_keys=True)
+    if signature == last_body:
         return False
     now = monotonic()
     if not urgent and last_time is not None and now - last_time < _MIN_REWRITE_SECONDS:
@@ -180,23 +184,23 @@ def _write_or_defer(root: Path, *, urgent: bool) -> bool:
     if timer is not None:
         timer.cancel()
     stamp = datetime.now(UTC).isoformat()
-    text = json.dumps(
-        {
-            "server_version": __version__,
-            "pid": os.getpid(),
-            "repo_root": editor_repo_root(root),
-            "updated_at": stamp,
-            "tasks": tasks,
-        },
-        ensure_ascii=False,
-    )
+    snapshot = {
+        "server_version": __version__,
+        "pid": os.getpid(),
+        "repo_root": editor_repo_root(root),
+        "updated_at": stamp,
+        "tasks": tasks,
+    }
+    if usage is not None:
+        snapshot["model_usage"] = usage
+    text = json.dumps(snapshot, ensure_ascii=False)
     path = root / ".security-mcp" / "progress.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, text)
     mirror = mirror_path(root)
     mirror.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(mirror, text)
-    _written[root] = (monotonic(), body)
+    _written[root] = (monotonic(), signature)
     return True
 
 

@@ -3701,6 +3701,19 @@ def resolve_interrupted_run(
         }
 
 
+def _prepare_editor_host() -> None:
+    """Leave the editor install folder, then install the model-usage hook.
+
+    Neither step installs the progress extension or delays the MCP handshake.
+    """
+    leave_owning_editor_directory()
+    from gitlab_security_mcp.progress.model_usage import (
+        install_model_usage_hooks_for_this_process,
+    )
+
+    install_model_usage_hooks_for_this_process()
+
+
 def main() -> None:
     """Serve MCP tools over stdio until the client disconnects."""
     _install_host_logging()
@@ -3708,7 +3721,7 @@ def main() -> None:
     # Leave the editor install folder without delaying the MCP handshake.
     # The Windows installer installs the progress extension.
     threading.Thread(
-        target=leave_owning_editor_directory,
+        target=_prepare_editor_host,
         name=_EDITOR_DIRECTORY_THREAD,
         daemon=True,
     ).start()

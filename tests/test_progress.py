@@ -74,6 +74,29 @@ def test_background_activity_is_persisted_after_the_initiating_tool_finishes(tmp
     assert tasks["request"]["status"] == "FINISHED"
 
 
+def test_progress_snapshot_carries_host_model_usage(tmp_path, monkeypatch):
+    """The progress file keeps the host's billed and reasoning counts."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    record_model_usage({"input_tokens": 10, "output_tokens": 2, "reasoning_tokens": 1})
+
+    # Act
+    progress.publish(tmp_path / "checkout", "request", "Select fixes", "Opening")
+    snapshot = json.loads(
+        (tmp_path / "checkout" / ".security-mcp" / "progress.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    # Assert
+    assert snapshot["model_usage"]["billed_tokens"] == 12
+    assert snapshot["model_usage"]["reasoning_tokens"] == 1
+
+
 def test_invalid_progress_does_not_replace_valid_coverage(tmp_path):
     """Refuse impossible percentages without losing the last valid receipt."""
     # Arrange

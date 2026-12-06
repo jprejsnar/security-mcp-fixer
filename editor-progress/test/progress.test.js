@@ -119,13 +119,38 @@ test("ignored progress files are discovered even without search or watcher event
 test("the panel and tooltip show the MCP server and extension versions", () => {
   const ui = harness();
   const extensionVersion = require("../package.json").version;
-  ui.presenter.update([{ ...snapshot(), server_version: "1.0.59" }]);
-  ui.presenter.show();
-  const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion}`;
-  assert.equal(ui.bars[0].tooltip.split("\n")[0], expected);
-  assert.ok(ui.panels[0].webview.html.includes(expected));
-  ui.presenter.update([snapshot({ completed: 3 })]);
-  assert.match(ui.bars[0].tooltip, /^MCP server vunknown/);
+  const previous = process.env.GITLAB_SECURITY_MODEL_USAGE;
+  process.env.GITLAB_SECURITY_MODEL_USAGE = require("path").join(
+    require("os").tmpdir(), "missing-gitlab-security-model-usage.json"
+  );
+  try {
+    ui.presenter.update([{ ...snapshot(), server_version: "1.0.59" }]);
+    ui.presenter.show();
+    const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion}`;
+    assert.equal(ui.bars[0].tooltip.split("\n")[0], expected);
+    assert.ok(ui.panels[0].webview.html.includes(expected));
+    ui.presenter.update([snapshot({ completed: 3 })]);
+    assert.match(ui.bars[0].tooltip, /^MCP server vunknown/);
+  } finally {
+    if (previous === undefined) delete process.env.GITLAB_SECURITY_MODEL_USAGE;
+    else process.env.GITLAB_SECURITY_MODEL_USAGE = previous;
+  }
+  ui.presenter.dispose();
+});
+
+test("the version line shows host billed and reasoning counts", () => {
+  const ui = harness();
+  const usage = {
+    billed_tokens: 1040,
+    reasoning_tokens: 12,
+    cache_read_tokens: 800,
+    cache_write_tokens: 100
+  };
+  ui.presenter.update([{
+    ...snapshot(), server_version: "1.0.91", model_usage: usage
+  }]);
+  const line = ui.bars[0].tooltip.split("\n")[0];
+  assert.match(line, /MCP server v1\.0\.91 \| Progress extension v.+ \| billed 1040 \| reasoning 12 \| cache read 800 \| cache write 100/);
   ui.presenter.dispose();
 });
 

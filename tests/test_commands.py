@@ -1111,12 +1111,18 @@ def test_redact_removes_percent_encoded_secrets():
     assert text.count("[REDACTED]") == 2
 
 
-def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
+def test_ai_token_log_splits_each_task_and_omits_billed_usage(
+    caplog, monkeypatch, tmp_path
+):
     """Estimate host tokens by area without copying text or inventing model usage."""
     # Arrange
     from types import SimpleNamespace
 
     from gitlab_security_mcp.util import log_ai_tokens
+
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "missing-usage.json")
+    )
 
     payload = {
         "status": "AUDIT_IN_PROGRESS",
@@ -1159,7 +1165,8 @@ def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
     assert task["estimate"] == "characters_divided_by_4"
     assert task["billed_tokens"] is None
     assert task["reasoning_tokens"] is None
-    assert "does not receive" in task["reasoning"]
+    assert task["cache_read_tokens"] is None
+    assert "has not been reported" in task["reasoning"]
     assert areas["next_sources"]["characters"] == len("1|secret-line")
     assert areas["next_sources"]["estimated_tokens"] == 4
     assert areas["audit_prompt"]["estimated_tokens"] == 2
@@ -1171,6 +1178,163 @@ def test_ai_token_log_splits_each_task_and_omits_billed_usage(caplog):
     assert records[2]["areas"][0]["area"] == "progress"
     assert "secret-line" not in caplog.text
     assert "secret-checkout" not in caplog.text
+
+
+def test_ai_token_log_uses_host_reported_counts(caplog, monkeypatch, tmp_path):
+    """A hook receipt supplies billed and cache counts and leaves omitted reasoning null."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+    from gitlab_security_mcp.util import log_ai_tokens
+
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    record_model_usage(
+        {
+            "input_tokens": 1000,
+            "output_tokens": 40,
+            "cache_read_tokens": 800,
+            "cache_write_tokens": 100,
+            "prompt": "must not be stored",
+        }
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        log_ai_tokens("run_prechecks", {"status": "OK"})
+    record = json.loads(
+        next(
+            item.message.removeprefix("AI tokens ")
+            for item in caplog.records
+            if item.message.startswith("AI tokens ")
+        )
+    )
+    stored = (tmp_path / "model-usage.json").read_text(encoding="utf-8")
+
+    # Assert
+    assert record["billed_tokens"] == 1040
+    assert record["input_tokens"] == 1000
+    assert record["cache_read_tokens"] == 800
+    assert record["cache_write_tokens"] == 100
+    assert record["reasoning_tokens"] is None
+    assert "input_tokens plus output_tokens" in record["reasoning"]
+    assert "must not be stored" not in stored
+
+
+def test_vscode_stop_reads_billed_cache_and_reasoning_from_the_session_log(
+    monkeypatch, tmp_path
+):
+    """VS Code has no token fields on Stop, so the session log supplies the last turn."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+
+    session = "11111111-2222-3333-4444-555555555555"
+    log = (
+        tmp_path
+        / "globalStorage"
+        / "github.copilot-chat"
+        / "debug-logs"
+        / session
+        / "main.jsonl"
+    )
+    log.parent.mkdir(parents=True)
+    earlier = {
+        "type": "llm_request",
+        "spanId": "old",
+        "attrs": {
+            "inputTokens": 5,
+            "outputTokens": 5,
+            "cachedTokens": 1,
+            "reasoningTokens": 1,
+        },
+    }
+    current = {
+        "type": "llm_request",
+        "spanId": "new",
+        "attrs": {
+            "inputTokens": 1000,
+            "outputTokens": 40,
+            "cachedTokens": 800,
+            "cacheWriteTokens": 20,
+            "reasoningTokens": 12,
+            "userRequest": "secret prompt",
+        },
+    }
+    duplicate = {**current, "attrs": {**current["attrs"], "userRequest": "again"}}
+    thought = {
+        "type": "agent_response",
+        "attrs": {"reasoning": "secret chain of thought"},
+    }
+    log.write_text(
+        "\n".join(
+            json.dumps(item)
+            for item in (
+                earlier,
+                {"type": "user_message", "attrs": {"text": "secret prompt"}},
+                current,
+                duplicate,
+                thought,
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITLAB_SECURITY_COPILOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+
+    # Act
+    recorded = record_model_usage(
+        {"hook_event_name": "Stop", "session_id": session, "cwd": str(tmp_path)}
+    )
+    stored = (tmp_path / "model-usage.json").read_text(encoding="utf-8")
+
+    # Assert
+    assert recorded["billed_tokens"] == 1040
+    assert recorded["input_tokens"] == 1000
+    assert recorded["cache_read_tokens"] == 800
+    assert recorded["cache_write_tokens"] == 20
+    assert recorded["reasoning_tokens"] == 12
+    assert "secret prompt" not in stored
+    assert "secret chain of thought" not in stored
+
+
+def test_model_usage_hook_install_keeps_an_existing_command(tmp_path):
+    """The usage hook is added beside an audit hook and replaces only its own command."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import install_model_usage_hooks
+
+    home = tmp_path / "home"
+    hook = home / ".cursor" / "hooks.json"
+    hook.parent.mkdir(parents=True)
+    hook.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "hooks": {
+                    "stop": [{"command": "python -m gitlab_security_mcp.audit.host"}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Act
+    written = install_model_usage_hooks(home, tmp_path / "python.exe")
+    config = json.loads(hook.read_text(encoding="utf-8"))
+    install_model_usage_hooks(home, tmp_path / "python.exe")
+    again = json.loads(hook.read_text(encoding="utf-8"))
+
+    # Assert
+    commands = [item["command"] for item in config["hooks"]["stop"]]
+    assert hook in written
+    assert any("gitlab_security_mcp.audit.host" in command for command in commands)
+    assert any(
+        "gitlab_security_mcp.progress.model_usage" in command for command in commands
+    )
+    assert [item["command"] for item in again["hooks"]["stop"]] == commands
+    assert "afterAgentResponse" in config["hooks"]
 
 
 def test_lifetime_helper_returns_output_and_enforces_check_and_timeout():

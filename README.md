@@ -85,8 +85,8 @@ Build windows can run different repositories at the same time; see
 Current implementation highlights:
 - Each MCP task logs an estimated host-token breakdown by area, including
   the server instructions, the tool catalog, tool arguments, and the result
-  fields that dominate context. `billed_tokens` and `reasoning_tokens` stay
-  null because this server does not receive the host model's usage.
+  fields that dominate context. `billed_tokens` and `reasoning_tokens` come
+  from the editor's stop hook when it reports them, and stay null until then.
 - Exception logs include the exception message, cause chain, and traceback.
   Task, fan-out, command-reader, and HTTP records do the same. An exception
   line also adds the current CPU, memory, and GC snapshot, plus the latest
@@ -126,7 +126,7 @@ Current implementation highlights:
   nginx, CI, and build fixes may be verified by a command that exercises the
   changed line instead of a unit test.
 - Audit prompt split: the review prompt the host carries through the audit
-  dropped from about 11,100 to 8,700 tokens. The fix-phase rules
+  is about 8,800 tokens. The fix-phase rules
   (`software_audit_fix_rules.md`, about 1,000 tokens) are sent once, as
   `fix_rules`, with the first response that carries the human's selected items.
   The receipt and handoff mechanics the server already repeats in each handoff
@@ -807,9 +807,12 @@ audit prompt, fix rules, numbered source, cited source, progress, reports, and
 the remaining result. A host such as VS Code may run `tools/list` before every
 call; the catalog is charged on the first listing of each distinct catalog, and
 an identical repeat is logged as `tool_catalog_repeat` with zero tokens, so run
-totals reflect new host-facing text. `billed_tokens` and `reasoning_tokens` are null because
-this server does not receive the host model's prompt, completion, cache, or
-reasoning usage. Actual token and
+totals reflect new host-facing text. `billed_tokens` is the editor hook's
+`input_tokens` plus `output_tokens` when both are present. Cache read and cache
+write stay in their own fields and are already included in `input_tokens`.
+`reasoning_tokens` is the hook's reasoning count, or null when the hook omits
+it. This server still does not receive the model's prompt text, completion
+text, or a dollar cost. Actual token and
 cost savings depend on the host, model, caching and workload. Required source
 reads, publisher/security documentation, human selection, compatibility checks,
 validation and complete final report tables have not been shortened or skipped.
@@ -4374,7 +4377,19 @@ For progress **inside** Cursor or VS Code on Windows, macOS, or Linux, the
 Windows installer installs the progress extension into the editor that launched
 it. It asks the editor CLI for its installed extension versions and skips the
 install when the bundled version is already there. The MCP server writes
-`progress.json` and does not install the extension. After an upgrade, an open
+`progress.json` and does not install the extension. Startup does install the
+model-usage hook into the editor's user hooks. For Cursor, that hook records
+input, output, cache read, and cache write from `stop` and `afterAgentResponse`,
+and reasoning when the event includes it. For VS Code, the Stop hook reads the
+Copilot Chat session debug log and records input, output, cache read, cache
+write, and reasoning from the model calls in the turn that just ended. Cache
+read is the logged cached portion of input. That log is written when Copilot
+agent debug file logging is on. Prompt text in the log is not copied into the
+usage receipt.
+The progress view watches that usage directory once it exists. A watcher failure
+is written once to the GitLab Security Progress log, and the next poll attaches
+the watch again. The five-second progress poll still reads the usage file.
+After an upgrade, an open
 window keeps running the previous extension, so the progress view shows a
 one-time **Progress extension updated** row naming the new version and asking
 for **Developer: Reload Window**. A manual
@@ -4383,7 +4398,10 @@ installer is not launched by the editor; the installer writes that file into
 the install directory and prints its path. The progress panel header and the status-bar
 tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
-one). The extension reads the checkout progress file
+one). When the editor hook has reported model usage, that same line continues
+with billed tokens and reasoning tokens. Cache read and cache write follow
+when the hook sent them. Reasoning stays "not reported" when the hook omits
+it. The extension reads the checkout progress file
 and the per-user mirror in `~/.cache/gitlab-security-mcp/progress/`
 (mirrors older than 12 hours are deleted, and a file without a finite
 ISO 8601 `updated_at` is rejected). A window with open folders shows

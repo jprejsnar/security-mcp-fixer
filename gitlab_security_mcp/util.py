@@ -98,10 +98,15 @@ _catalog_lock = threading.Lock()
 _logged_catalogs: set[str] = set()
 _CHARS_PER_ESTIMATED_TOKEN = 4
 _AI_TOKEN_ESTIMATE = "characters_divided_by_4"
-_AI_TOKEN_REASONING = (
-    "Estimated from host-facing text at 4 characters per token. "
-    "billed_tokens and reasoning_tokens are null because this server does not "
-    "receive the host model's prompt, completion, cache, or reasoning usage."
+_AI_TOKEN_REASONING_UNREPORTED = (
+    "Host model usage has not been reported. billed_tokens and reasoning_tokens "
+    "stay null until the editor hook writes input, output, cache, and any "
+    "reasoning counts."
+)
+_AI_TOKEN_REASONING_REPORTED = (
+    "billed_tokens is the host input_tokens plus output_tokens. Cache read and "
+    "cache write are included in input_tokens. reasoning_tokens is the host "
+    "reasoning count, or null when the host omitted it."
 )
 _PROGRESS_TEXT_PREFIX = "## Execution Progress"
 _REASON_INSTRUCTIONS = (
@@ -871,11 +876,11 @@ def log_ai_tokens(
     arguments: object = None,
     areas: list[dict] | None = None,
 ) -> None:
-    """Log estimated host tokens for one task, split by area.
+    """Log estimated host tokens for one task, plus host-reported usage when present.
 
-    The line has counts and fixed reasons only. It does not copy the payload,
-    and it does not claim the host model's billed or reasoning usage. A caller
-    that already classified the payload passes ``areas``.
+    The line has counts and fixed reasons only. It does not copy the payload.
+    Billed and reasoning counts stay null until the editor hook reports them.
+    A caller that already classified the payload passes ``areas``.
     """
     try:
         if areas is None:
@@ -892,13 +897,19 @@ def log_ai_tokens(
         if not areas:
             areas = [_token_area("tool_result", 0, _REASON_REMAINDER)]
         characters = sum(int(area["characters"]) for area in areas)
+        from gitlab_security_mcp.progress.model_usage import host_usage_for_log
+
+        usage = host_usage_for_log()
         record = {
             "event": "ai_tokens",
             "task": task,
             "estimate": _AI_TOKEN_ESTIMATE,
-            "billed_tokens": None,
-            "reasoning_tokens": None,
-            "reasoning": _AI_TOKEN_REASONING,
+            **usage,
+            "reasoning": (
+                _AI_TOKEN_REASONING_REPORTED
+                if any(value is not None for value in usage.values())
+                else _AI_TOKEN_REASONING_UNREPORTED
+            ),
             "areas": areas,
             "characters": characters,
             "estimated_tokens": estimate_tokens(characters),
