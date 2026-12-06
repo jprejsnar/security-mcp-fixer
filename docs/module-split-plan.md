@@ -76,7 +76,7 @@ Run, from the checkout, with `.venv\Scripts\python.exe`:
 
 Use the warning filters the repository already uses for the suite. One suite at the end of a step, not after every function move.
 
-Update the current-operation text in `README.md` in the same change: the architecture diagram's module names, and the artifact table if a path moves. Leave dated release notes as history.
+Update the current-operation text in `README.md` in the same change: the architecture diagram's module names, and the artifact table if a path moves. Write dated release notes in `docs/release-history.md`.
 
 Do not bump `__version__` unless the progress extension bytes change. This split does not change `editor-progress`.
 

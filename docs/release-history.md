@@ -1,0 +1,605 @@
+# Release history
+
+These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
+
+Current implementation highlights:
+- Each MCP task logs an estimated host-token breakdown by area, including
+  the server instructions, the tool catalog, tool arguments, and the result
+  fields that dominate context. Billed, cache, and reasoning counts come from
+  the editor hook described in [What the server does](../README.md#what-the-server-does),
+  and stay unreported until that hook writes them.
+- Exception logs include the exception message, cause chain, and traceback.
+  Task, fan-out, command-reader, and HTTP records do the same. An exception
+  line also adds the current CPU, memory, and GC snapshot, plus the latest
+  HTTP call and its GraphQL operation or errors when one exists. GraphQL
+  errors are stored on that call's timing record. URL credentials are removed
+  from those messages.
+- Software audit batches: `next_files` is a batch of related files from one
+  folder, at most 25 files and about 60 KB, replacing the fixed 20 paths.
+- Software audit source delivery: after the generation preflight, each handoff
+  returns `next_sources`, the batch's numbered source, so the host needs no read
+  call per file. It still opens callers, tests, and templates outside the batch.
+- Generated code exclusion: source is withheld until the host sends
+  `progress.generation_preflight_done=true`, and each batch is rechecked before it
+  is sent. Detection now also covers `.gitattributes` `linguist-generated` paths,
+  more build/cache directories, more generated file names, and more generator
+  header wording.
+- GitLab CI variables: `DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` are read
+  from each `.gitlab-ci.yml` and reported in the coverage appendix. They limit
+  GitLab's scanners only; those paths stay in the audit.
+- Deeper software audit: each file receipt must give every checklist category as
+  `"none"` or exact candidate lines, plus rejected leads and phases; a phase needs
+  receipts that record it or a not-applicable reason; the last handoff returns
+  every candidate as `candidate_notes`. The prompt now says a passing test never
+  disproves a visible defect in any category, lets the host open callers the
+  evidence section requires, applies prompt sections already in context without
+  copying them back, and opens publisher documentation only when a candidate
+  depends on it. The host does not re-read a file already returned in
+  `next_sources`. An audit item reported `fixed` must include the check that
+  failed before the change and passed after it; the server does not fill that
+  validation with the source-job production build. An audit false-positive
+  checkbox does not dismiss a GitLab finding or reopen job 4.
+- Audit prompt consistency: the checklist now defines the `security` and
+  `language_quality` receipt keys and names each item's key; phases are applied
+  per file because batches arrive by folder; config and test files get clear
+  verdict rules; `rejected_leads` must always name a key; the findings tables
+  carry ID and Severity, and Conditional rows use `Conditional`; and Dockerfile,
+  nginx, CI, and build fixes may be verified by a command that exercises the
+  changed line instead of a unit test.
+- Audit prompt split: the review prompt the host carries through the audit
+  is about 8,600 tokens. The session instructions point at that prompt
+  instead of repeating its review procedure. The fix-phase rules
+  (`software_audit_fix_rules.md`, about 1,000 tokens) are sent once, as
+  `fix_rules`, with the first response that carries the human's selected items.
+  The receipt and handoff mechanics the server already repeats in each handoff
+  are condensed into one "Audit protocol" section.
+- Audit depth: the prompt adds a "Risk triage" step (a short threat model, then
+  `risk: "high"` or `"standard"` on every receipt) and worked examples of a
+  confirmed finding, a rejected lead, and a Conditional item. On a high-risk
+  file the server rejects an unexplained `"none"` for security, concurrency,
+  resource lifetime, exception handling, or error handling. ISO 8601 severity now
+  follows impact, and an epoch field that the API contract defines is not a
+  finding. `Dockerfile.*`, `*.dockerfile`, and `Containerfile` variants are now
+  in the audit inventory.
+- Audit enforcement: the server forces `risk: "high"` for trust-boundary,
+  data-access, shared-state, PHI, container, nginx, CI, and SQL paths (tests,
+  mocks, and fixtures are exempt), rejects any cited line or file that does not
+  exist, and requires a high-risk `"none"` to cite its guard. The prompt's
+  examples now use the real table columns and link format, and the Conditional
+  example shows an untraceable caller rather than a proven-absent one.
+- Performance from a real run's logs:
+  - Commands: each command's child process is resumed with one `NtResumeProcess`
+    call instead of scanning every thread on the machine (about 80 ms of CPU per
+    command). The documented Tool Help scan remains the fallback. Children still
+    start suspended and never run outside their Windows job. Pipe polling reuses
+    one `PeekNamedPipe` binding.
+  - Editor progress: an update whose only change is its timestamp is not
+    rewritten, and rapid message-only updates to a running task are coalesced
+    into one write at most every 250 ms. Status changes and final states are
+    written at once, and a pending update is written before archiving and when a
+    checkout closes. This avoids most Windows "Access is denied" replace retries
+    while the editor reads `progress.json`. Expired mirrors are pruned at most
+    every 10 minutes instead of on every update.
+  - Git: `create_security_branch` reuses the prechecks `ls-remote` answer for the
+    same branch from the last 2 minutes, and the second pull starts from the
+    first pull's ending commit instead of asking Git again.
+
+Release 1.0.61 keeps one version source and names the report files:
+- Package reviews: the `PACKAGE_REVIEW_REQUIRED` reason and server instructions
+  no longer tell the AI to call `qualify_package_update` before human selection.
+  That call was refused by the approval gate and caused a retry loop.
+- Audit continuation: an unrelated tool failure no longer pauses the audit, and
+  up to two turns without new receipts are continued before stopping.
+- Progress extension: an already-installed version is not reinstalled, and an
+  upgrade shows a one-time reload notice with the new version.
+- Progress extension: its snapshot size limit, workflow job count, meter width,
+  and poll interval are named constants; behavior is unchanged.
+- One version file: `__version__` in `gitlab_security_mcp/__init__.py` is the only
+  place to change the release number. `pyproject.toml` reads it, and the VSIX
+  build stamps it on the progress extension, so both `package.json` copies keep
+  the placeholder `0.0.0` and never need editing. No versioned VSIX is kept in
+  the checkout; the Windows installer writes
+  `gitlab-security-progress-<version>.vsix` into the install directory from the
+  installed package for manual fallback.
+- Report names start with the GitLab project name and `-`, for example
+  `patient-web-unresolved-remediation.md` and
+  `patient-web-security-remediation-report-<branch>.md`/`.json`. The progress
+  extension opens the newest `*unresolved-remediation.md` in `reports`.
+- Code quality: limits, timeouts, HTTP statuses, Windows API codes, and log and
+  error messages are named module constants; text and behavior are unchanged.
+
+Release 1.0.60 removes manual nudges and shows versions:
+- When the false-positive window opens, the AI makes one waiting
+  `choose_software_audit_action` call that returns the next job's work, including
+  the audit prompt, after the human answers the windows.
+- If the audit prompt is still undelivered, the progress view says
+  **Software audit: send a chat message to start** instead of "waiting for the host AI".
+- The progress panel and status-bar tooltip show the MCP server and progress
+  extension versions (progress extension 1.0.52).
+- A blocked package shows `None eligible (blocked; advisory floor <version>)`
+  instead of the rejected version as its proposed target.
+
+Release 1.0.59 enforces the audit report format once and links unresolved locations:
+- At `report_ready`, a report missing the nine required sections or linked
+  selectable locations gets one restructuring request with `format_issues`;
+  the next `report_ready` proceeds and records any remaining issues.
+- Each location under **Software audit findings not fixed** links to the
+  checkout file and line from the unresolved report's folder.
+
+Release 1.0.58 improves the software audit and its final report:
+- The audit reads the official documentation for the project's exact stack
+  versions first, then applies a per-file checklist to every source file:
+  performance, scalability, concurrency and threading, locking and deadlocks,
+  unbounded CPU/memory growth, resources not closed, exception and error
+  handling, deprecated or unsupported APIs, PHI/PII in logs and errors,
+  non-ISO 8601 date-time values, and general defects. The evidence bar is unchanged.
+- Confirmed audit findings that were not selected for an AI fix are listed in
+  the unresolved report with severity, location, problem, and an audit-report link.
+- A release review that excludes every eligible release is accepted in one call
+  with honest values, instead of forcing contradictory resubmissions.
+
+Release 1.0.57 fixes a missing log ZIP: a `progress.json` or `run-state.json`
+rewrite by background work finishing during job 7 no longer aborts archival.
+Only the checkout logs that archival removes must stay unchanged.
+
+Release 1.0.56 fixes issues found in two more real runs:
+- Container OS packages (for example Ubuntu `libkrb5-3`) skip GitHub and the
+  paced NVD API, and an upstream version range never marks a backported
+  distribution build unaffected.
+- During pre-checks, an out-of-order call names the missing step
+  (`pull_main_twice` or `create_security_branch`).
+- Repeated checkout snapshots reuse unchanged file digests, so parallel
+  Gradle-backed finding checks no longer queue behind full re-hashing.
+- `run-state.json`, the JSON report and the report tool's output record each
+  whole-checkout hash map as a file count and digest instead of every file hash.
+- The unresolved report prints "None reported" instead of an empty table.
+
+Release 1.0.55 fixes issues from a real run:
+- An unchanged Node side library with no lockfile, next to a locked project, is
+  skipped instead of failing `npm ci` and rejecting every package fix.
+- A registry that rejects the advisory audit endpoint is not queried again for
+  that project.
+- `PACKAGE_REVIEW_REQUIRED` lists every missing review piece at once.
+- Windows `progress.json` replacement retries longer, and a retry that succeeds
+  is not a warning.
+- New `-ApproveToolsForRepository` option and `gitlab_security_mcp.host_permissions`
+  module let VS Code Copilot run this server's tools without prompts, as Cursor
+  does. See [Run the tools without approval prompts](../README.md#run-the-tools-without-approval-prompts-like-cursor).
+- The installer no longer asks you to install the VSIX by hand. That release still
+  installed the progress extension when an editor started the server. The MCP
+  server no longer installs the extension; the Windows installer does.
+
+Release 1.0.48 adds a persistent editor tab with a real graphical progress bar,
+counts, percentage, current activity and seven-job checklist. **Show Task
+Progress** and the status-bar click reveal that view; **Show Progress Log**
+opens diagnostic text separately. The graphical view opens automatically for
+an active run even if native notifications are muted. Waiting states use a
+clock rather than claiming the host AI is actively working.
+
+Automatic progress-extension installation supports both legacy editor layouts
+and Windows VS Code's versioned application directories. It reads the owning
+editor's installed CLI launcher to select the active version, without running
+the wrapper or guessing among old version directories. If no supported editor
+CLI is found, the server logs a warning with the manual VSIX installation option.
+
+An unfinished review does not open audit-fix checkboxes. Progress responses
+explicitly return `continue_review`, the remaining file count, next paths and
+remaining phases. The host must continue after delegated reviews, save the
+complete report, and call `report_ready=True`; a partial chat summary is not a
+report. Resume a paused audit in its existing agent conversation. Restarting
+the MCP discards its in-memory review receipts and is not a resume operation.
+
+Release 1.0.47 fixes audit-stage visibility and host timeouts. Native audit
+consent and audit-fix checklists are owned background dialogs, so the opening
+tool returns before the human decides. Repeated/cancelled host waits do not
+reopen or discard the live window; collect its saved handoff with
+`choose_software_audit_action(repo_root=...)`.
+
+During report generation the status bar prioritizes **Software audit** and
+its actual reviewed-file count. A separate five-second heartbeat survives
+returned tool calls. It reports server liveness and time since the last AI
+update, not fictional AI activity or time-based percentages. **Waiting for AI**,
+**Waiting for you**, and **No recent updates** are distinct. A canceled consent
+request is recorded as interrupted, never left claiming that a scan is running.
+Once every selected audit fix has an explicit outcome, including failed fixes,
+the audit becomes terminal, its heartbeat stops, and the saved progress no longer
+claims it is waiting for AI. Failed and unselected findings remain explicit in
+the final report; terminal progress does not mean every finding was fixed.
+
+Release 1.0.46 replaces the earlier automatic audit with explicit human consent.
+Per-file hash/assessment receipts and all five audit review phases are
+required; partial reviews cannot silently finish. A genuinely complete audit
+may still find zero or one defect. Package and source permissions are separate.
+The companion extension displays the current **Job N/7** when the finished-job
+count is known, plus that count, the current finding or activity, and the full
+job checklist. Without a finished-job count it shows the task label. Unknown command
+durations remain indeterminate; job progress is not elapsed-time estimation.
+
+Release 1.0.23 makes the earlier **fix selection** precise: each package option
+shows its name, current version and evidence source, exact proposed version,
+affected files, rationale, major-upgrade risk and production-build acceptance
+requirements. An unknown current version is explicitly marked, never invented.
+Source choices show file/line and the proposed scoped action instead of raw
+dictionaries. Approval binds the displayed package versions and file scope;
+changed findings or proposed targets require fresh consent.
+
+Release 1.0.44 fixes scan-then-select when the audit report does not yet exist.
+The host AI receives an explicit scan/progress/report-ready continuation before
+unchecked audit findings are shown. Background Windows approvals and package
+workers retain a separate progress console with current activity, elapsed time,
+and completed execution-step counts in both Cursor and VS Code. Unknown totals
+remain indeterminate; an ended tool request is not a completed audit.
+
+Release 1.0.43 automatically offers the software-audit choice at completion and
+after Windows false-positive approvals close. Documented no-safe-release outcomes
+continue to reporting instead of repeating package review. Gradle and advisory
+comparisons now recognize Maven's stable Final/RELEASE/GA suffixes.
+
+Release 1.0.42 adds clickable file-and-line links to software audit reports and
+requires reachable-path evidence, ordered review, calibrated severity, and
+separate unfinished-work and rejected-lead sections in the audit prompt.
+Only findings from sections 2 and 3 are selectable for fixes.
+
+Release 1.0.41 ignores withdrawn advisories, fills missing NVD version bounds
+from package-matched CVE CNA records, keeps concise false-positive reasons
+separate from full GitLab audit comments, registers
+`choose_software_audit_action`, and requires explicit text encodings so
+Python 3.11 and 3.15 decode identically.
+
+Release 1.0.40 takes the Alpine release for apk pins from the Docker image itself.
+The `study-config-service` run on 1.0.39 left the KICS busybox finding on manual
+review: one brief `ConnectError` from `dl-cdn.alpinelinux.org` (the three index
+downloads failed within 120 ms) aborted the plan, which had to read every
+supported branch to infer the release from other pins. The server now reads the
+stage image's linux/amd64 metadata from its public registry
+(`mcr.microsoft.com/dotnet/sdk:10.0-alpine` reports `alpine-minirootfs-3.24.4`),
+so the pin is the latest version compatible with that image —
+`busybox=1.37.0-r31` from Alpine v3.24 — even when GitLab supplies no version and
+no other package is pinned. That needs one package index instead of up to six.
+Existing pins remain the fallback for private registries. Transient connection
+errors, timeouts, 429 and 5xx responses are retried four times with backoff, and
+the underlying error text is logged.
+
+Release 1.0.39 fixes approved configuration fixes stalling after the Windows
+selection window. In `study-config-service`, the KICS busybox pin was approved
+(`fix_selection.status = APPROVED`) but nothing was edited: the window starts
+server-owned execution only for package updates, while the host AI had already
+been told to stop. Approved Dockerfile, nginx and GitLab CI line fixes are now
+applied by the server after submission, one at a time, each with a fresh read of
+the required documentation, the source-review hash check, an exact-line match and
+a validation run. The run then saves reports and offers false-positive approvals
+when no other host-led source fixes remain. Approval now binds the exact displayed
+edit (file, lines, replacement and target version), so a re-planned edit cannot
+be applied under earlier consent. Host-form (non-Windows) selections are unchanged.
+
+Release 1.0.38 automatically pins KICS **Unpinned Package Version in Apk Add**
+findings in Dockerfiles to the current Alpine package version, even when no
+version is named in the finding or the file. In `study-config-service`, the
+`mig-build` stage's existing pins (`git=2.54.1-r0`, `icu-libs`/`icu-data-full=78.1-r0`)
+are published only by Alpine v3.24, so `busybox` is planned as
+`busybox=1.37.0-r31`. Previously every Dockerfile KICS line stayed manual review.
+The plan reads the KICS rule, Docker's version-pinning guidance and Alpine's
+release page, plus the Dockerfile reference, before assessment and again before
+the write. Configuration plans can now edit several lines of one instruction,
+all or nothing. See [Safety boundaries](../README.md#safety-boundaries) for the evidence rules.
+
+Release 1.0.37 keeps tracebacks for programming-error types that a handler
+turns into a result. Previously, advisory reads (OSV, GitHub, NVD), report
+retrieval, prechecks, pulls, branch preparation, finding verification, package
+qualification/application, batch validation and isolation, the validation matrix,
+source-review validation and AAA generation saved only the exception message
+(for example `'NoneType' object has no attribute 'get'`), without its file and
+line. A `TypeError`, `AttributeError`, `KeyError` or other unexpected type now
+logs `Converted <type> into a failed result during <context>; traceback follows`
+at WARNING. Expected OSError, ValueError, RuntimeError, subprocess and HTTP
+failures remain recorded in the result only. Saved results, statuses and
+approval behavior are unchanged; a package-validation freshness failure is
+no longer silent.
+
+Release 1.0.36 forwards Windows approval-window diagnostics to the server log.
+Previously, a dialog that opened successfully discarded its PowerShell stderr,
+including the "using the active monitor" placement fallback. That text is now
+logged as a warning with the dialog's process ID. Window start, visibility,
+close action and forced close are logged. Unreadable dialog output reports the
+process ID, byte count and exit code instead of only a JSON parser message.
+Approval semantics are unchanged: nothing is selected or dismissed by logging.
+
+Release 1.0.35 closes approval pipes even when process termination fails, records
+unexpected background approval failures without authorizing edits/dismissals,
+and observes cleanup-task exceptions with checkout/request context. Command
+cleanup no longer silently accepts an unreaped child; spawn/reader failures
+retain diagnostic tracebacks, and failed remote-branch reads no longer mean
+"branch absent." Cancellation is identified in HTTP and parallel-worker spans.
+Stderr records include UTC time and thread names and redact known server
+environment credentials, including encoded values and tracebacks. This is not
+a general-purpose scrubber for arbitrary secrets in application output.
+Reliability lint rules and existing formatting/documentation standards are
+enforced while retaining Python 3.11 support.
+
+Release 1.0.34 fixes transitive Gradle overrides in builds that explicitly use
+`enforcedPlatform(...)`. A strict constraint can conflict with the enforced BOM.
+For these overrides, the reviewed plan instead discloses a coordinate-specific
+`configurations.configureEach { resolutionStrategy.force(...) }`, backed by the
+existing centralized security-version property. The BOM and other coordinates
+are not edited. Comments and quoted examples do not enable this strategy.
+Non-runtime scoped overrides and ordinary non-enforced constraints are unchanged.
+Production builds and exact resolution in the originally observed configurations
+remain mandatory; this is not proof of runtime compatibility with the platform.
+Start a fresh run and review the new plan rather than reusing an older approval.
+
+Failed-batch isolation now groups findings with identical qualified plans and
+policy hashes. One shared dependency update is tested as a unit, avoiding
+redundant builds for duplicate findings while retaining per-finding qualification,
+resolution checks, outcomes and guarded rollback.
+
+Release 1.0.33 processes independently approved false-positive dismissals with at
+most eight workers instead of serializing the entire batch. Each target still
+requires an identity check, a single non-retried mutation and independent
+read-back proof. Concurrent calls for the same target are serialized, and client
+shutdown waits for admitted requests. Pending intents are saved before dispatch;
+completed outcomes are persisted on the calling thread as they arrive, while
+returned results retain selection order. Partial failures remain explicit.
+Reports now distinguish MCP-managed edits/tests from host/developer activity:
+an empty managed-change list does not mean the working tree is unchanged, and
+missing MCP test evidence does not establish whether someone ran tests separately.
+
+Release 1.0.32 positions both Windows checkbox dialogs on the MCP host/editor's
+monitor instead of the default screen. It follows the server's parent processes,
+prefers an active host window, and otherwise uses the nearest ancestor with a
+main window. The dialog is centered and sized to that monitor's working area,
+including monitors to the left/above the primary screen. If the host window
+cannot be found, it uses the active monitor and logs that diagnostic as a server
+warning with the dialog's process ID (1.0.36 and later).
+Selection and submission still require explicit human input.
+
+Release 1.0.31 corrects container assessment reporting. When an advisory supplies
+a fixed package version but the server has no supported automatic container edit,
+the finding requires manual review; it is not listed as having no safe fix.
+The explanation requests a reviewed package/base-image update followed by a
+rebuild and rescan, never an unrelated image tag guessed from a package version.
+NVD false-positive explanations now identify the installed version and affected
+ranges, rather than only naming the fixed-version bound. Existing request
+deduplication, bounded concurrency and NVD rate limiting are unchanged.
+
+Release 1.0.30 adds a version-alignment exception to package qualification.
+Existing in-checkout linked paths to an approved file are treated as the same
+edit, not extra unauthorized changes. Existing AI Markdown/rules documents may
+also synchronize exact reviewed current-to-target versions, without changing
+any other text. Supported locations include `.github/instructions`, skills and
+prompts; Cursor, Claude, Windsurf and `.agents` rules/skills; `AGENTS.md`,
+`CLAUDE.md`, `GEMINI.md`, legacy Cursor/Windsurf rule files and GitHub version/
+Copilot instruction documents. Executable skill files, new/deleted documents,
+unknown or ambiguous package versions and unrelated instruction edits still
+require review. Production/test code and build/check scripts remain protected.
+
+The exception permits existing host/rule-driven synchronization; it does not
+execute repository AI instructions. Start a fresh run so qualification can
+capture the original documents. Accepted version-only edits are recorded in the
+report. If a batch fails, selective rollback restores those edits and replays
+only the documented versions for retained packages; later unrelated edits are
+preserved for manual review. Production builds and exact Gradle resolution remain
+mandatory. This does not bypass enforced-platform conflicts.
+
+Release 1.0.29 adds Gradle security resolution overrides for dependencies outside
+`runtimeClasspath`. After a scoped miss, the server inspects all configurations
+in the owning project with `dependencies`, sharing that report across findings.
+The approval describes the current/target versions and actual affected
+configurations. After approval, Groovy/Kotlin build files receive scoped
+`configurations.named(...).resolutionStrategy.force(...)` rules backed by the
+central security-version property. A production build and exact target resolution
+in **every originally observed configuration** are required; a dependency that
+disappears from one of those configurations fails validation. Existing selective
+rollback retains passing updates. No application tests are run.
+
+Release 1.0.28 clarified unresolved Gradle update descriptions: they identify the
+limited lookup, distinguish it from an unavailable/incompatible version, and
+give the next investigation step. This wording change does not add configuration
+discovery or authorize an unverified dependency edit.
+
+Release 1.0.27 fixes a misleading approval path: packages with `blocked_reason`
+are disabled, not selectable promises of an update. A forged selection of a
+disabled package invalidates the response before any edit. An entirely blocked
+batch returns `PACKAGE_REVIEW_REQUIRED` instead of opening unusable checkboxes.
+
+Non-major upgrades with uncertain transitive caller behavior can now use an
+explicit **BUILD-ONLY TRIAL**. The host must still read current documentation,
+review frameworks and license terms, declare no known incompatibilities, and
+disclose what remains unverified before approval. Production builds, exact Gradle
+version proof and existing selective rollback decide retention; runtime/test
+compatibility is not claimed. Known incompatibilities, required source changes
+and major upgrades cannot use this mode. Separate advisories on the same package
+are assessed independently: a documentation-only fix for one issue must not block
+a real version fix for another, nor be reported as fixing the code-dependent issue.
+
+Release 1.0.26 supersedes earlier test-running policies: remediation performs
+production builds and necessary dependency checks, **not unit or integration
+tests**, including during selective rollback and restored-baseline validation.
+It also removes eager pnpm clean/install and pre-edit informational lint.
+Installation disables Node lifecycle scripts; build scripts are checked for
+known test runners and nested test scripts. An owned Gradle initialization script
+suppresses Gradle `Test` tasks, including integration-test tasks attached to builds.
+Repository build code remains trusted executable code, not a sandbox.
+
+Every Gradle coordinate update requires an observed dependency before planning
+and the **exact target** in the approved configuration(s) after the build.
+The initial configuration is scanner-supplied or defaults to `runtimeClasspath`;
+a miss now triggers an all-configuration report for that same project.
+A literal `force` line alone proves neither presence nor remediation.
+A module absent from that report remains manual review: inspect other subprojects,
+the buildscript classpath or the scanned artifact rather than introducing a
+dependency to make the finding match. Normal runtime/compile transitive floors
+use strict dependency constraints; discovered non-runtime/custom classpaths use
+scoped resolution rules instead of guessing an `implementation` constraint bucket.
+Both approaches use
+a collision-checked `securityMcp.<group>.<artifact>.version` property in
+`gradle.properties`, and the existing `.github/versions.md` pins table when present.
+Existing explicit property/catalog references are preserved; ambiguous mappings
+require review. Constraints do not add dependencies.
+
+An unresolved Gradle update description names the package, initial configuration
+and all-configuration lookup already attempted. It distinguishes missing graph
+evidence from a version-availability or compatibility rejection and explains what
+to investigate next. It explicitly states that no update was applied; the blocker
+is not a false-positive assessment. Resolution rules, like constraints, do not add
+a missing dependency.
+
+Manager-specific current official documentation is mandatory: Gradle constraints,
+resolution, inspection and properties; Microsoft TypeScript and pnpm settings
+plus the selected Node manager; VS Code/Rider NuGet workflows and Microsoft
+PackageReference/central package management. The host review must cite these
+pages and explain the actual strategy; the server independently fetches current
+pages before editing. Fetching pages alone is not an API/compatibility assessment.
+pnpm overrides target root `pnpm-workspace.yaml`, preserving prior pins.
+Modern Yarn recursive lockfile-only refresh is blocked because its documented
+command cannot guarantee suppression of install hooks; supported manifest and
+resolution refresh paths remain available.
+
+Release 1.0.25 introduced validation latency reporting.
+Reports now record approval-execution phase durations and dependency-edit/
+lockfile-refresh durations separately. Pre-edit Checkstyle can compile sources;
+compilation and dependency resolution are not file-writing time.
+Tool-discovery descriptions remain within the existing context budget without
+removing tools, required review fields or human-approval safeguards.
+
+Release 1.0.24 fixes a continuation gap in 1.0.23: checking packages recorded
+approval but did not execute updates until the host received another request.
+The host now supplies exact-target documentation/API/framework/license reviews
+before opening the Windows form. Missing evidence returns
+`PACKAGE_REVIEW_REQUIRED`, not an approval window that cannot proceed. An
+explicit `blocked_reason` can identify an unqualifiable target without inventing
+evidence or preventing other updates; the window labels that choice **BLOCKED**.
+On human submission, the server qualifies and applies only selected eligible
+packages, shares identical dependency edits, and validates the whole batch once.
+Failures use the existing selective rollback path. Reports record execution
+steps and blockers; approval alone is never reported as an applied update.
+The server then offers the separate false-positive approval flow.
+
+On **Windows, both VS Code/Copilot and Cursor** now use a separate unchecked
+fix-selection window with **no human-review timeout**, even without in-chat form
+support. The tool returns `AWAITING_HUMAN` after the window opens; the IDE's timed
+request does not stay open. Read as long as needed, then click **Approve checked
+fixes**. Selected, reviewed package updates now execute automatically; **no second
+"continue" request is needed for packages**. Only selected source-code fixes still
+need the host AI to continue its scoped work. Keep the MCP server running.
+Cancelling/closing before submission authorizes nothing. After submission, shutdown
+signals the owned worker and waits for its in-flight bounded step; interrupted,
+unvalidated edits are not accepted and require review. The native window is closed
+before package commands begin. Duplicate edits, completion and new runs are blocked
+while the owned package batch is queued/running. Other operating
+systems retain the host form, whose IDE-controlled deadline cannot be removed
+by this server. False-positive dismissal still requires separate consent.
+
+On Windows, release 1.0.11 opens a separate local checkbox window and returns
+`AWAITING_HUMAN` as soon as the window is shown. Human review has **no timeout**:
+it does not wait inside Cursor's or VS Code's MCP tool request. Only clicking
+**Dismiss checked items** submits checked findings; Cancel or closing the window
+changes nothing. Keep the MCP server running while reviewing. Saved reports update
+after the window closes; the host must not poll or repeat completion while waiting.
+Server shutdown closes its own approval window without authorizing new dismissals.
+
+Release 1.0.13 wraps the text in both approval columns, **Issue** and **Why this
+is a false positive**. Rows grow to fit their contents and reflow when the window
+is resized; long lists scroll vertically. The duplicate lower description pane
+has been removed. Source explanations still cite the reviewed file/line. Full
+audit comments remain in the saved reports and are retained for GitLab submission.
+
+Release 1.0.14 preserves typed numeric GitLab CWE identifiers, so `601` tagged as
+`cwe` becomes `CWE-601` and its actual record page is checked. Source false positives
+require successful receipts for every named CVE/CWE record URL: missing receipts,
+catalog home pages and references omitted by the bounded fetch limit cannot pass.
+Concurrent approval requests reserve one native window per checkout before startup;
+cancelled startup is recorded explicitly, and stale startup responses cannot replace
+a newer run's receipt. Rejected startup windows are closed and reaped.
+
+Release 1.0.22 introduced batch isolation; its unit-test requirement is superseded
+by 1.0.26. Approved updates are retained after production builds, dependency checks
+and applicable test-free policy checks pass. A failed batch is diagnosed using guarded
+dependency-file restores and reviewed subset reapplication; the final checkout
+retains passing updates and reverts offending updates, without overwriting later
+user edits. If the restored baseline also fails, the run remains blocked.
+Known fixed transitive Java dependencies can now receive a coordinate-specific
+Gradle strict constraint or Maven dependency-management entry, subject to documentation,
+license and resolved-version verification. BOM versions and application/test
+source stay unchanged. No commits, pushes or unrelated GitLab writes are added.
+
+Release 1.0.21 independently reads GitLab after each approved dismissal and
+requires persisted `DISMISSED` state with `FALSE_POSITIVE` reason before reporting
+success. Already-dismissed findings can be confirmed without another mutation.
+Legacy acknowledgement-only receipts remain unverified. Per-selection progress,
+confirmation counts, timing and safe GraphQL operation names make partial failures
+visible; uncertain writes are never automatically retried. Direct API requests
+reject unrelated mutations, including project tags, notes, labels and remote
+branches. The approved dismissal still records its reason in vulnerability activity.
+See [dismissal verification](../README.md#dismissal-verification-and-troubleshooting) before
+interpreting scanner flags or historical pipeline reports as human dismissal state.
+
+Release 1.0.20 fixes nested Gradle and Maven validation. Build, dependency and
+corporate checks use the owning Java component or reactor, including Gradle
+version-catalog edits. The nearest wrapper inside the checkout is preferred.
+Declared Maven modules and Gradle settings-based subprojects build together,
+while independent builds are still checked separately. JDK 17+ is accepted;
+the actual wrapper, compiler and project toolchain must still build successfully.
+That release used `assemble` and Maven `clean package -Dmaven.test.skip=true`
+without unit tests; **1.0.26 again uses build-only validation**.
+Java source false-positive review retains
+the same cited-source evidence and human-dismissal approval requirements.
+
+Release 1.0.19 fixes NuGet lockfile refreshes in split repositories such as
+`frontend/` (Node.js) and `backend/` (.NET 10/C#). Restore runs in the owning
+backend project's directory, including nested projects, rather than assuming a
+project at the checkout root. Package discovery, builds and source-backed
+false-positive review support both components in one run. Configure `REPO_ROOT`
+to the common Git checkout root, not either component directory. GitLab
+false-positive dismissal still requires human approval.
+
+Historically, release 1.0.18 disabled application unit-test execution during security remediation.
+**Release 1.0.26 restores the following no-test execution policy.**
+Production builds and non-test checks remain required. Reports explicitly state
+**Test compatibility was not verified**; a green build is not a tested-compatibility
+claim. This also applies to batch isolation, restored-baseline checks and host-led
+source fixes. Missing Node test scripts no longer block package qualification.
+If an independently configured corporate policy requires unit tests or a lifecycle
+that runs them, remediation reports a blocker: it neither runs nor silently
+waives those checks. Only the policy owner may resolve that conflict.
+Plugin developer regression tests remain separate; wheel installation does not
+run them or application tests.
+
+Release 1.0.17 removes unused helper inputs, throwaway validation objects,
+unsupported pre-3.11 TOML fallbacks and obsolete sampling test scaffolding.
+All fifteen MCP tool schemas and workflow instructions are unchanged. Cleanup
+validation completed with **880 passed, 3 skipped**, with native Windows tests
+enabled and strict lifecycle warnings; lint and formatting passed.
+
+Release 1.0.16 supports code-fix selection on modern MCP hosts without a
+server-request back-channel. MCP 2026-07-28 and newer use `input_required` and
+the client's form/retry flow; older hosts retain `elicitation/create`. All
+checkboxes remain unchecked, and no AI approval arguments are added. Retried
+answers must match the original live question and candidate snapshot; changed
+findings, a replaced question or a fresh run cannot inherit old approval.
+
+Read-only source assessments now share a bounded 128-entry documentation-receipt
+cache within the current live run. Concurrent assessments do not refetch the
+same successful pages, and cache hits do not create HTTP worker tasks. Reused
+receipts are marked `reused`; no response bodies or finding verdicts are cached.
+Failed required pages and named CVE/CWE records remain retryable. Unavailable
+informational catalog pages are retained honestly instead of being requested
+for every finding. A new run cannot reuse an old run's receipts, and actual
+pre-edit publisher/rule reads still bypass this cache entirely.
+
+An offline replay of 157 archived Java finding-reference sets required
+**24 transfers for 24 URLs**. The supplied run had 2,762 documentation transfers,
+including repeat assessments, and 159 informational NSA HTTP 403 responses;
+the replay required one NSA attempt. This measures duplicate-request removal,
+not total AI reasoning time or a promised wall-clock speedup. No application
+verdicts were reassessed by that replay.
+
+The legacy `generate_local_report` MCP tool also routes through
+the same saved-report and human-approval flow. Neither finishing tool silently
+leaves eligible dismissals without a form attempt. Cancellation is still respected.
+The running server version is recorded in `get_run_status`, run snapshots and reports.
+
+Start with [installation](../README.md#installing-the-local-mcp-server), choose your
+[host configuration](../README.md#mcp-configuration), then follow the
+[VS Code/Copilot run guide](../README.md#running-within-vs-code-and-github-copilot) or
+[Cursor run guide](../README.md#running-within-cursor). Existing users should follow
+[the upgrade guide](../README.md#updating-the-mcp-server-in-vs-code-and-cursor).

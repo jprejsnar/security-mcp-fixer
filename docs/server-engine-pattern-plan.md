@@ -109,7 +109,7 @@ Run once, from the checkout, with `.venv\Scripts\python.exe`:
 -m pytest -q
 ```
 
-Use the warning filters the repository already uses. Update the current-operation diagram in `README.md` in the same change that adds a module. Leave dated release notes as history. Do not bump `__version__`. These steps do not change `editor-progress`.
+Use the warning filters the repository already uses. Update the current-operation diagram in `README.md` in the same change that adds a module. Write dated release notes in `docs/release-history.md`. Do not bump `__version__`. These steps do not change `editor-progress`.
 
 ## Leave in place
 

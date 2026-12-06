@@ -50,7 +50,7 @@ Keep the seven jobs, the command table, the resolver map, and the server re-expo
 
 4. On the three early refusals in `session/prechecks.py` and `session/findings.py`, set `next_tool` to `run_prechecks` when status is still `NOT_STARTED`, to `pull_main_twice` when the refusal is "Pulls not succeeded" after precheck has passed, and leave a later job's `JOB_ORDER_REQUIRED` path as it is.
 
-5. Update the current-operation sentences in `README.md`: the out-of-order paragraph near the job-1 handoff, the approval-window paragraph that already names `choose_software_audit_action`, and the source-review paragraph plus the `SOURCE_REVIEW_REQUIRED` table row. Leave dated release notes as history.
+5. Update the current-operation sentences in `README.md`: the out-of-order paragraph near the job-1 handoff, the approval-window paragraph that already names `choose_software_audit_action`, and the source-review paragraph plus the `SOURCE_REVIEW_REQUIRED` table row. Write dated release notes in `docs/release-history.md`.
 
 6. Update `tests/test_fix_selection.py` line 1349 to expect `choose_software_audit_action`. Add assertions that an approved package id returns `qualify_package_update`, an approved source id has no `next_tool`, a pre-run list returns `next_tool` `run_prechecks`, and the verify reason names the window rather than the whole file.
 
