@@ -126,7 +126,8 @@ Current implementation highlights:
   nginx, CI, and build fixes may be verified by a command that exercises the
   changed line instead of a unit test.
 - Audit prompt split: the review prompt the host carries through the audit
-  is about 8,800 tokens. The fix-phase rules
+  is about 8,600 tokens. The session instructions point at that prompt
+  instead of repeating its review procedure. The fix-phase rules
   (`software_audit_fix_rules.md`, about 1,000 tokens) are sent once, as
   `fix_rules`, with the first response that carries the human's selected items.
   The receipt and handoff mechanics the server already repeats in each handoff

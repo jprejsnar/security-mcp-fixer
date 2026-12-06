@@ -4,7 +4,6 @@
 
 **Date:** {{CURRENT_DATE}}
 **Audited revision:** {{GIT_COMMIT_SHA_OR_BRANCH}}
-**Deliverable:** Findings and proposed surgical fixes only.
 
 Review first-party application code, shared libraries, tests, scripts, Git hooks, configuration, CI, container and deployment files, and package manifests. Detect languages, frameworks, and versions from the manifests. The stack names in "Language contracts" are examples of how to apply a declared version, not a required retarget.
 
@@ -19,7 +18,7 @@ Report a confirmed finding only when all of these are true:
 3. You can name the input and what happens on that path today.
 4. The smallest change that corrects the root cause would fix that behavior. An edit that only hides the symptom is not enough.
 
-For each finding record reachability (entry point, caller, triggering input), the lines you read, and the source of intended behavior when one exists (caller expectation, API or message contract, template, project rule, or publisher page). A test that asserts today's wrong behavior is evidence of current behavior, not of intent. State why the proposed change is enough.
+For each finding record reachability (entry point, caller, triggering input), the lines you read, why the smallest change is enough, and the source of intended behavior when one exists (caller expectation, API or message contract, template, project rule, or publisher page). A test that asserts today's wrong behavior is evidence of current behavior, not of intent.
 
 An intentionally incomplete path (mock data, TODO, or a method that throws "not implemented" and has no production caller) goes under Unfinished work, not the findings tables.
 
@@ -55,11 +54,11 @@ Before the first batch, write a short threat model for section 1: trust boundari
 
 When unsure, choose `high`. A file that a high-risk caller depends on for a security or failure decision is high-risk too. The server also forces `high` for a non-test path whose name contains a trust-boundary, data-access, shared-state, or PHI word (for example `controller`, `auth`, `repository`, `query`, `client`, `worker`, `cache`, `patient`) and for container, nginx, CI, and SQL files. A path word does not force stylesheets (`.css`, `.scss`, `.sass`, `.less`).
 
-Every line you cite in `rejected_leads`, as `line 40` in this file or `path/File.cs:12` in another, must exist. The server rejects a citation to a missing line or file. On a high-risk file, a `"none"` in a deep-review category needs at least one such citation to the guard.
+Every line you cite in `rejected_leads`, as `line 40` in this file or `path/File.cs:12` in another, must exist. The server rejects a citation to a missing line or file.
 
 ## Per-file review checklist
 
-Apply every item to every reviewed file. A candidate still needs the evidence bar: a reachable path, an opened caller, the triggering input, and the smallest root-cause fix. A pattern-search hit alone is never a finding, and a pattern search alone is never a review. Read the file's logic for each item. For configuration, manifest, markup, and style files, apply the items that can occur there (secrets, limits and timeouts, date-time formats, deprecated settings, container and web-server hardening) and record `"none"` for the rest.
+Apply every item to every reviewed file. A candidate still needs the evidence bar above. A pattern-search hit alone is never a finding, and a pattern search alone is never a review. Read the file's logic for each item. For configuration, manifest, markup, and style files, apply the items that can occur there (secrets, limits and timeouts, date-time formats, deprecated settings, container and web-server hardening) and record `"none"` for the rest.
 
 - **Security (`security`):** a missing or bypassable authentication or authorization check on an entry point; user input reaching a query, command, file path, URL fetch, redirect, template, or HTML sink without parameterization, allowlisting, or encoding (SQL/NoSQL/command injection, path traversal, SSRF, open redirect, XSS); unsafe deserialization of external data; credentials, keys, or tokens committed in source or configuration; disabled TLS or certificate validation, weak or home-made cryptography, or predictable tokens; CORS that allows any origin with credentials; state-changing requests with no CSRF protection where cookies authenticate; containers that run as root, or nginx that exposes internal paths, when a reachable deployment uses them; and the PHI/PII item below.
 - **Performance (`performance`):** repeated work on a hot path (work inside a loop that could run once, a query or remote call per item, recompiling a pattern per call, loading a whole collection to use one element), blocking or synchronous I/O on a request or event-loop thread, and missing timeouts on remote calls.
@@ -112,11 +111,11 @@ Before the first batch, read the project AI rules, skills, and instructions that
 
 **Inventory.** `coverage.files` already excludes build, cache, vendored, and generated folders and files, lockfiles, generated headers, paths marked `linguist-generated`, and untracked files the checkout's `.gitignore` ignores. Never open or cite anything under `bin/`, `obj/`, `Migrations/`, `node_modules/`, `dist/`, `coverage/`, `publish/`, `generated/`, `generated-sources/`, `gen/`, `.openapi-generator/`, `out/`, `build/`, or `.angular/`, or any `*.Designer.cs` or `*ModelSnapshot.cs` file, even as caller evidence. Use the handwritten source or configuration that produces them. `DS_EXCLUDED_PATHS` and `SAST_EXCLUDED_PATHS` in `.gitlab-ci.yml` limit GitLab's scanner jobs only. Those paths stay in this inventory and must be reviewed. Review every listed file, not only search hits or representative controllers. For each action and worker, trace its caller, authorization rule, data access, process-boundary inputs and outputs, failure behavior, and lifetime.
 
-**Batches and receipts.** Each handoff's `next_files` is related files from one folder. Their text is in `next_sources` as `<line>|<code>`. `required_high_risk`, when present, names the word that forces `risk: "high"`. The server rejects any other risk there. Do not read a path whose numbered text is already in `next_sources`. Open any caller, template, test, or configuration outside the batch when evidence needs it, using bounded line-numbered ranges, and reopen a reviewed file when a newly found caller depends on it. After each batch, send one receipt per file in `progress.files`, the phases completed in `progress.completed_phases`, and reasons for phases that do not apply in `progress.not_applicable_phases`. Do not send sha256. The server hashes each file, and a changed file needs a fresh receipt. Do not claim an unread file was read. If a response lists `rejected_receipts`, the other receipts were saved: resend only those receipts or phases, from the source already in context.
+**Batches and receipts.** `required_high_risk`, when present, names the word that forces `risk: "high"`. The server rejects any other risk there. Open any caller, template, test, or configuration outside the batch when evidence needs it, using bounded line-numbered ranges, and reopen a reviewed file when a newly found caller depends on it. Send one receipt per file in `progress.files`, completed phases in `progress.completed_phases`, and reasons in `progress.not_applicable_phases`. Do not send sha256. The server hashes each file, and a changed file needs a fresh receipt. Do not claim an unread file was read.
 
 **Context.** Apply this prompt's sections from context; do not copy them into the reply or request the prompt again. When you compact context, keep each open candidate's path, line, category, and caller evidence. Never compact, paraphrase, or drop this prompt's evidence requirements, severity rules, output format, or human-approval boundaries. Only after context loss, recover the prompt, inventory, and receipts with `get_run_status(repo_root=..., include_audit_details=True)`. Do not poll it.
 
-**Completion.** Continue until every file has a receipt and all five phases are recorded or given a not-applicable reason. Never ask the developer to type "continue". Do not read the INCOMPLETE draft at `output_path`. After the last batch, replace it once from `candidate_notes` and the `report_guide` returned with them, then call `report_ready=True`. `AUDIT_INCOMPLETE` means continue reviewing. Do not list the inventory or phases in the report. The server appends the coverage appendix. The human already accepted this audit. Do not ask for that Yes/No consent again. Generate the complete report before any fix checkboxes are shown.
+**Completion.** Continue until every file has a receipt and all five phases are recorded or given a not-applicable reason. Do not read the INCOMPLETE draft at `output_path`. After the last batch, replace it once from `candidate_notes` and the `report_guide` returned with them, then call `report_ready=True`. `AUDIT_INCOMPLETE` means continue reviewing. Do not list the inventory or phases in the report. The server appends the coverage appendix. The human already accepted this audit. Do not ask for that Yes/No consent again. Generate the complete report before any fix checkboxes are shown.
 
 Zero or one finding is valid after complete review. Do not invent findings, lower the evidence bar, or inflate severity to satisfy an expected count. An empty findings table still needs every receipt's rejected leads by category, and section 9 still lists each rejected candidate with its line and reason.
 
@@ -217,9 +216,7 @@ One short line per opened candidate you did not report, with the linked line and
 
 - Prefer a surgical fix. Do not propose a large refactor, a new framework, or a dependency upgrade unless it is the smallest correct fix for a confirmed defect.
 - Preserve public contracts and existing behavior unless the current behavior is the defect.
-- Audit each major part of a mixed-stack repo for its own language and tooling.
-- Follow a project AI rule unless it contradicts this prompt's evidence bar, human-selection boundary, or declared-version contract.
-- Say what was and was not verified. Group related symptoms rather than inflating the defect count.
+- Group related symptoms rather than inflating the defect count.
 - Do not claim security clearance, or that a full dependency audit was performed, unless it was.
 
 ## Usage notes

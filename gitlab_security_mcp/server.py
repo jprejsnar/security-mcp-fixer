@@ -389,20 +389,11 @@ If you cannot complete package review and no selection exists, call
     complete_security_run with defer_package_updates=true. Report the package
     blockers and continue to job 4; reading false-positive candidates does not
     open the human form or finish the run.
-If the human accepts the audit, generate the complete report BEFORE its fixes.
-   Never reuse a previous run's report or skip unreviewed application areas.
-   Follow audit_prompt: review every inventory file from its next_sources text,
-   do not read those paths again, and open a caller, template, test, or contract
-   outside the batch when the evidence section requires it. Submit the prompt's
-   per-file receipt. Do not send sha256. AUDIT_INCOMPLETE means continue the
-   read-only review. Do not read the draft. Write the report once from
-   candidate_notes and report_guide, then choose_software_audit_action(report_ready=True).
-   Fix only checked items. Do not choose for the human. Do not commit, push,
-   or open a merge request. GENERATE_AUDIT_REPORT and AUDIT_IN_PROGRESS require
-   the host AI to scan repo_root now; the server cannot run that AI scan itself.
-   Send progress.generation_preflight_done=true with generated_exclusions before
-   review; never open generated code. Do not stop at a generation request or
-   skip that continuation.
+If the human accepts the audit, the host scans the checkout; the server does
+   not. Follow the audit_prompt in that response and each later handoff. It is
+   the evidence bar, checklist, and report shape. Generate the complete report
+   before its fixes. Do not reuse a previous run's report or skip unreviewed
+   files. Do not stop at a generation request or skip that continuation.
 If select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, do not
 edit or poll. Call choose_software_audit_action with repo_root only: it waits for
 the owned background work and returns its audit handoff to this active AI turn.
