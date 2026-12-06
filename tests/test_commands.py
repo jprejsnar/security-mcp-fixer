@@ -14,6 +14,13 @@ from gitlab_security_mcp.commands import CommandRunner, _child_env, assert_allow
 from gitlab_security_mcp.git_ops import branch_name_for, meaningful_status
 
 DOCKER_BUILD_CHECK = ["docker", "build", "--check", "-f", "Dockerfile", "."]
+# These tests time real child processes; one xdist worker runs them in order so
+# parallel workers cannot starve their startup and cleanup deadlines.
+pytestmark = pytest.mark.xdist_group("real_process_timing")
+_FORCED_TIMEOUT_SECONDS = 5
+_CHILD_RUN_TIMEOUT_SECONDS = 10
+_SHORT_CPU_INTERVAL_DIVISOR = 100
+_WINDOWS_CPU_TICK_SECONDS = 0.015625
 
 
 def test_git_blob_storage_is_allowlisted_without_a_path(tmp_path):
@@ -363,7 +370,11 @@ def test_command_cleanup_stops_inherited_pipe_descendants(
         else:
             result = runner.run(
                 ["git", "rev-parse", "HEAD"],
-                timeout=1 if outcome == "timeout" else 10,
+                timeout=(
+                    _FORCED_TIMEOUT_SECONDS
+                    if outcome == "timeout"
+                    else _CHILD_RUN_TIMEOUT_SECONDS
+                ),
                 check=False,
             )
             assert result.exit_code == (124 if outcome == "timeout" else 0)
@@ -1660,7 +1671,9 @@ def test_task_performance_logs_cpu_memory_time_and_gc(caplog):
     assert record["task"] == "sample-task"
     assert record["duration_ms"] >= 0
     assert record["cpu_seconds"] >= 0
-    assert record["cpu_percent"] >= 0
+    assert (
+        record["cpu_percent"] is None and record["cpu_percent_unavailable_reason"]
+    ) or record["cpu_percent"] >= 0
     assert isinstance(record["memory_bytes"], int)
     assert isinstance(record["memory_delta_bytes"], int)
     assert sum(record["gc_collections"]) >= 1
@@ -1669,6 +1682,46 @@ def test_task_performance_logs_cpu_memory_time_and_gc(caplog):
     assert record["thread"]
     assert record["worker"] == record["thread"]
     assert record["error"] is None
+
+
+@pytest.mark.parametrize("short_interval", [True, False])
+def test_short_cpu_intervals_do_not_report_clock_quantization_as_runaway_cpu(
+    short_interval,
+):
+    """A tiny task retains CPU counts but cannot publish a reliable percentage."""
+    # Arrange
+    from gitlab_security_mcp import util
+
+    before = {
+        "cpu": 0.0,
+        "memory_bytes": 100,
+        "gc_collections": [0, 0, 0],
+        "gc_collected": [0, 0, 0],
+        "gc_uncollectable": [0, 0, 0],
+    }
+    cpu_tick = _WINDOWS_CPU_TICK_SECONDS
+    after = {**before, "cpu": cpu_tick}
+    wall = (
+        util._MIN_CPU_SAMPLE_SECONDS / _SHORT_CPU_INTERVAL_DIVISOR
+        if short_interval
+        else util._MIN_CPU_SAMPLE_SECONDS
+    )
+
+    # Act
+    record = util._resource_interval(before, after, wall)
+
+    # Assert
+    assert record["cpu_seconds"] == cpu_tick
+    assert record["child_resource_scope"] == util._CHILD_RESOURCES_UNMEASURED
+    if short_interval:
+        assert record["cpu_percent"] is None
+        assert record["cpu_percent_unavailable_reason"] == util._CPU_SAMPLE_TOO_SHORT
+    else:
+        assert record["cpu_percent"] == round(
+            cpu_tick / wall * util._CPU_PERCENT_SCALE,
+            util._CPU_PERCENT_DECIMAL_PLACES,
+        )
+        assert record["cpu_percent_unavailable_reason"] is None
 
 
 def test_task_performance_keeps_the_original_exception(caplog, monkeypatch):

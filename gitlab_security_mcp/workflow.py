@@ -109,6 +109,10 @@ _NEXT_JOB_MESSAGE = "Starting next job."
 _LOG_OUT_OF_ORDER_WORKFLOW_CALL_CURRENT_JOB = (
     "Out-of-order workflow call: current job %s, expected %s"
 )
+_LOG_RUN_CONTEXT = "Run context %s"
+_RUN_CONTEXT_EVENT = "run_context"
+_RUN_RESOURCE_SCOPE = "process"
+_RUN_CHILD_RESOURCES_UNMEASURED = "not_measured"
 _LOG_COULD_NOT_PUBLISH_WORKFLOW_PROGRESS = "Could not publish workflow progress"
 _AUDIT_REVIEW_STATUSES = {
     "GENERATE_AUDIT_REPORT",
@@ -315,6 +319,20 @@ def claim_run(
             else:
                 _owned[root] = (handle, path)
                 mark_server_log_start(root)
+                logger.info(
+                    _LOG_RUN_CONTEXT,
+                    json.dumps(
+                        {
+                            "event": _RUN_CONTEXT_EVENT,
+                            "server_version": __version__,
+                            "python_version": sys.version.split()[0],
+                            "pid": os.getpid(),
+                            "repo_root": str(root),
+                            "resource_scope": _RUN_RESOURCE_SCOPE,
+                            "child_resource_scope": _RUN_CHILD_RESOURCES_UNMEASURED,
+                        }
+                    ),
+                )
                 logger.info(_LOG_OWNER_LOCK_ACQUIRED, root, path, os.getpid())
     except GIT_OPERATION_FAILURES as exc:
         _log_lock_failure(operation, root, path, exc)

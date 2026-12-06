@@ -1,6 +1,7 @@
 """Verify that a run cut off by an IDE shutdown or crash can be resumed or aborted."""
 
 import errno
+import json
 import logging
 import os
 from pathlib import Path
@@ -19,6 +20,37 @@ OFFICE_OWNER_FILE = "~$Report.xlsx"
 OWNER_LOCK_FILENAME = "gitlab-security-mcp.owner.lock"
 LEGACY_OWNER_LOCK_FILENAME = "owner.lock"
 ERRNO_LOG_FIELD = "errno="
+_RUN_CONTEXT_LOG_PREFIX = "Run context "
+_PRECHECK_FAILED_STATUS = "PRECHECK_FAILED"
+_WORKFLOW_BLOCKER_LOG_PREFIX = "Workflow blocked "
+_DIRTY_CHECKOUT_BLOCKER = "Working tree not clean."
+
+
+def test_claim_logs_runtime_context_once_inside_the_run_boundary(repo, caplog):
+    """The archived run has its own version and resource scope, not only startup logs."""
+    # Arrange
+    from gitlab_security_mcp import __version__
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        first = workflow.claim_run(repo)
+        repeated = workflow.claim_run(repo)
+    workflow.release_run(repo)
+    contexts = [
+        json.loads(record.message.removeprefix(_RUN_CONTEXT_LOG_PREFIX))
+        for record in caplog.records
+        if record.message.startswith(_RUN_CONTEXT_LOG_PREFIX)
+    ]
+
+    # Assert
+    assert first is repeated is None
+    assert len(contexts) == 1
+    assert contexts[0]["server_version"] == __version__
+    assert contexts[0]["python_version"]
+    assert contexts[0]["repo_root"] == str(repo.resolve())
+    assert (
+        contexts[0]["child_resource_scope"] == workflow._RUN_CHILD_RESOURCES_UNMEASURED
+    )
 
 
 @pytest.fixture
@@ -152,6 +184,37 @@ def test_a_run_owned_by_another_live_server_is_not_offered(interrupted, legacy, 
     assert found["lock_path"] == str(lock_path)
     assert str(lock_path) in caplog.text
     assert ERRNO_LOG_FIELD in caplog.text
+
+
+def test_precheck_blocker_logs_the_reason_before_retry_replaces_state(
+    repo, monkeypatch, caplog
+):
+    """A dirty checkout refusal must explain the archived PRECHECK_FAILED receipt."""
+    # Arrange
+    engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setattr(engine.git, "branch_exists_on_origin", Mock(return_value=False))
+    (repo / "dirty.txt").write_text("uncommitted data\n", encoding="utf-8")
+
+    # Act
+    try:
+        result = server.run_prechecks(str(repo))
+    finally:
+        engine.close()
+    blockers = [
+        record.message
+        for record in caplog.records
+        if record.message.startswith(_WORKFLOW_BLOCKER_LOG_PREFIX)
+    ]
+
+    # Assert
+    assert result["status"] == _PRECHECK_FAILED_STATUS
+    assert result["no_changes_attempted"] is True
+    assert len(blockers) == 1
+    assert result["reason"] == _DIRTY_CHECKOUT_BLOCKER
+    assert result["reason"] in blockers[0]
+    assert str(repo) in blockers[0]
+    assert engine.state.workflow["blocked"] == result["reason"]
 
 
 def test_prechecks_do_not_replace_state_if_lock_fails(repo, monkeypatch, caplog):

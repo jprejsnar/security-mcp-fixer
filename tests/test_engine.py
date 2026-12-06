@@ -24,6 +24,11 @@ from gitlab_security_mcp.review.advisory import AdvisoryLookup
 
 _PROGRESS_MANUAL_REVIEW = "MANUAL_REVIEW"
 _NO_LOCAL_IMAGE_BUILD_DETAIL = "without building locally"
+_PROGRESS_PRECHECK_PASSED = "PRECHECK_PASSED"
+_PROGRESS_PRECHECK_FAILED = "PRECHECK_FAILED"
+_PROGRESS_FAILED_STATE = "FAILED"
+_ROUTINE_PROGRESS_TOOL = "run_prechecks"
+_TOOLS_CALL_METHOD = "tools/call"
 
 
 def test_corporate_dns_failure_blocks_prechecks_without_work(tmp_path, corporate_dns):
@@ -469,6 +474,8 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
 
     session_timeout_seconds = 20
     kill_wait_seconds = 5
+    # The server runs from tmp_path, so import this checkout, not an installed copy.
+    checkout_root = Path(__file__).resolve().parents[1]
     clients = (
         ("cursor", "2025-11-25"),
         ("vscode-copilot", "2025-03-26"),
@@ -504,7 +511,11 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={**os.environ, "PROGRESS_CONSOLE": "off"},
+            env={
+                **os.environ,
+                "PROGRESS_CONSOLE": "off",
+                "PYTHONPATH": str(checkout_root),
+            },
             cwd=tmp_path,
         ) as process:
             stderr_lines: list[str] = []
@@ -526,7 +537,9 @@ def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
                         break
                 process.stdin.close()
                 received.extend(process.stdout)
-                assert process.wait(timeout=session_timeout_seconds) == 0
+                exit_code = process.wait(timeout=session_timeout_seconds)
+                drain.join(timeout=kill_wait_seconds)
+                assert exit_code == 0, "".join(stderr_lines)
             finally:
                 deadline.cancel()
                 if process.poll() is None:
@@ -1742,6 +1755,69 @@ def test_package_selection_compacts_completed_verification_only(scenario, compac
         "\n".join(expected) + "\n```"
     )
     assert result.content[-1].text == "Result"
+
+
+@pytest.mark.parametrize(
+    "status", [_PROGRESS_PRECHECK_PASSED, _PROGRESS_PRECHECK_FAILED]
+)
+def test_routine_progress_summary_preserves_live_updates_and_failed_diagnostics(
+    tmp_path, monkeypatch, status
+):
+    """Successful prechecks return a summary; failed ones retain evidence and fail the UI task."""
+    # Arrange
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mcp.types import CallToolResult, TextContent
+
+    from gitlab_security_mcp import server
+    from gitlab_security_mcp.commands import progress_sink
+
+    messages = ["Checking DNS", "Inspecting checkout", "Finished prechecks"]
+    delivered = []
+    payload = {"status": status, "reason": "Checkout inspection result."}
+    failed = status == _PROGRESS_PRECHECK_FAILED
+    root = tmp_path.resolve()
+    engine = Engine(root, gitlab=Mock(), advisory=Mock())
+    published = Mock()
+    monkeypatch.setattr(server, "_editor_progress", published)
+    monkeypatch.setattr(server, "_publish_audit_activity", lambda engine: True)
+    monkeypatch.setattr(server, "_engines", {root: engine})
+
+    async def report(progress, total, message):
+        """Capture all live notifications, independent of returned summaries."""
+        delivered.append(message)
+
+    async def call_next(context):
+        """Return unchanged structured evidence after several progress messages."""
+        for message in messages:
+            progress_sink.get()(message)
+        return CallToolResult(
+            content=[TextContent(text=json.dumps(payload))],
+            structuredContent=deepcopy(payload),
+        )
+
+    context = SimpleNamespace(
+        method=_TOOLS_CALL_METHOD,
+        params={"name": _ROUTINE_PROGRESS_TOOL, "arguments": {"repo_root": str(root)}},
+        session=SimpleNamespace(report_progress=report),
+    )
+
+    # Act
+    result = asyncio.run(server._progress_middleware(context, call_next))
+
+    # Assert
+    assert delivered == messages
+    assert result.structured_content["progress_output"] == (
+        messages if failed else messages[-1:]
+    )
+    assert json.loads(result.content[-1].text) == payload
+    assert result.is_error is failed
+    assert published.call_args.kwargs["status"] == (
+        _PROGRESS_FAILED_STATE if failed else server._PROGRESS_FINISHED
+    )
+    engine.close()
 
 
 def test_returned_progress_skips_repeats_and_clips_long_lines():

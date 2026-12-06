@@ -33,6 +33,8 @@ _AFTER_LIST = "list_result"
 _AFTER_PULL_FAILURE = "pull_failure"
 _STATUS_PRECHECK_PASSED = "PRECHECK_PASSED"
 _STATUS_FAILED_SUFFIX = "_FAILED"
+_FAILED_RESULT_STATUSES = {"ERROR", "FAILED"}
+_LOG_WORKFLOW_BLOCKED = "Workflow blocked status=%s checkout=%s reason=%s"
 _STAGE_CONFIGURATION = "configuration"
 _NO_CHANGES_ATTEMPTED = "no_changes_attempted"
 _TOOL_CREATE_SECURITY_BRANCH = "create_security_branch"
@@ -192,14 +194,22 @@ def _block(mcp_server: Any, selected: Any, result: dict[str, Any]) -> None:
     selected.state.workflow["blocked"] = (
         result.get("reason") or result.get("error") or result["status"]
     )
+    mcp_server.logger.warning(
+        _LOG_WORKFLOW_BLOCKED,
+        result["status"],
+        selected.repo_root,
+        selected.state.workflow["blocked"],
+    )
     selected._remember()
     mcp_server._log_run_receipt(result["status"], selected.state.workflow)
 
 
 def _failed(result: dict[str, Any]) -> bool:
     """Report whether this tool result is the error the workflow records."""
-    status = result["status"]
-    return status == "ERROR" or status.endswith(_STATUS_FAILED_SUFFIX)
+    status = result.get("status")
+    return isinstance(status, str) and (
+        status in _FAILED_RESULT_STATUSES or status.endswith(_STATUS_FAILED_SUFFIX)
+    )
 
 
 def _precheck_window(mcp_server: Any, selected: Any, args: tuple[Any, ...]):
@@ -262,14 +272,10 @@ def _precheck_start(mcp_server: Any, selected: Any, result: dict[str, Any]):
         return result
     _workflow().start(selected)
     if result["status"] != _STATUS_PRECHECK_PASSED:
-        selected.state.workflow["blocked"] = (
-            result.get("reason") or result.get("error") or result["status"]
-        )
-        selected._remember()
+        _block(mcp_server, selected, result)
         _workflow().activity(
             selected, selected.state.workflow["blocked"], status="FAILED"
         )
-        mcp_server._log_run_receipt(result["status"], selected.state.workflow)
     return result
 
 

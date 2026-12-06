@@ -45,6 +45,13 @@ from gitlab_security_mcp.review.source_findings import (
 from tests.conftest import documentation_client
 
 GID = "gid://gitlab/Vulnerability/123"
+_NO_FALSE_POSITIVES_STATUS = "NO_FALSE_POSITIVES"
+_ASSESSMENT_REQUIRED_STATUS = "ASSESSMENT_REQUIRED"
+_FINDINGS_LISTED_STATUS = "FINDINGS_LISTED"
+_BRANCH_CREATED_STATUS = "BRANCH_CREATED"
+_NOT_FALSE_POSITIVE_STATUS = "NOT_FALSE_POSITIVE"
+_EMPTY_FINDINGS_MESSAGE_PREFIX = "GitLab returned no security findings."
+_TRUNCATED_FINDINGS_MESSAGE_PREFIX = "GitLab findings download is incomplete."
 
 
 @pytest.fixture(autouse=True)
@@ -1181,6 +1188,46 @@ def test_repeat_review_explains_previously_confirmed_dismissals(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
+    ("downloaded", "truncated"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_empty_findings_review_distinguishes_download_from_missing_data(
+    tmp_path, monkeypatch, downloaded, truncated
+):
+    """An empty completed download needs no assessment; absent or partial data does."""
+    # Arrange
+    engine = _engine(tmp_path)
+    engine.state.findings.clear()
+    engine.state.status = (
+        _FINDINGS_LISTED_STATUS if downloaded else _BRANCH_CREATED_STATUS
+    )
+    engine.state.findings_truncated = truncated
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    ctx = _context()
+
+    # Act
+    try:
+        result = asyncio.run(server.review_false_positives(ctx, str(tmp_path)))
+    finally:
+        engine.close()
+
+    # Assert
+    assert result["status"] == (
+        _NO_FALSE_POSITIVES_STATUS
+        if downloaded and not truncated
+        else _ASSESSMENT_REQUIRED_STATUS
+    )
+    assert result["results"] == []
+    assert result["excluded"] == []
+    if downloaded and not truncated:
+        assert result["message"].startswith(_EMPTY_FINDINGS_MESSAGE_PREFIX)
+    elif truncated:
+        assert result["message"].startswith(_TRUNCATED_FINDINGS_MESSAGE_PREFIX)
+    ctx.elicit.assert_not_called()
+    engine.gitlab.dismiss_false_positive.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "blocker",
     ["assessment", "global_id", "reason", "empty", "change_required", "manual_review"],
 )
@@ -1203,7 +1250,7 @@ def test_empty_approval_reports_blockers_without_writing(
         expected = "INVALID_REASON"
     elif blocker in {"change_required", "manual_review"}:
         engine.state.decisions["finding-1"]["decision"] = blocker.upper()
-        expected = "NOT_FALSE_POSITIVE"
+        expected = _NOT_FALSE_POSITIVE_STATUS
     else:
         engine.state.findings.clear()
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
@@ -1214,9 +1261,9 @@ def test_empty_approval_reports_blockers_without_writing(
 
     # Assert
     assert result["status"] == (
-        "NO_FALSE_POSITIVES"
-        if expected == "NOT_FALSE_POSITIVE"
-        else "ASSESSMENT_REQUIRED"
+        _NO_FALSE_POSITIVES_STATUS
+        if expected in {None, _NOT_FALSE_POSITIVE_STATUS}
+        else _ASSESSMENT_REQUIRED_STATUS
     )
     assert result["repo_root"] == str(tmp_path)
     if expected:
@@ -1224,7 +1271,7 @@ def test_empty_approval_reports_blockers_without_writing(
         assert result["excluded"][0]["action"]
     else:
         assert result["excluded"] == []
-        assert "No findings are loaded" in result["message"]
+        assert result["message"].startswith(_EMPTY_FINDINGS_MESSAGE_PREFIX)
     ctx.elicit.assert_not_called()
     engine.gitlab.dismiss_false_positive.assert_not_called()
 

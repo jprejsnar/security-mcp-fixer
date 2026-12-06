@@ -14,6 +14,23 @@ from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
+_SUMMARY_PROGRESS_BY_TOOL = {
+    "run_prechecks": {"PRECHECK_PASSED"},
+    "pull_main_twice": {"PULLS_SUCCEEDED"},
+    "create_security_branch": {"BRANCH_CREATED"},
+    "list_security_findings": {"OK"},
+    "select_security_fixes": {"SKIPPED"},
+    "complete_security_run": {
+        "PACKAGE_SELECTION_REQUIRED",
+        "SOURCE_SELECTION_REQUIRED",
+        "AWAITING_HUMAN",
+        "WORKFLOW_COMPLETE",
+    },
+}
+_COMPLETED_WORKFLOW_STATUS = "WORKFLOW_COMPLETE"
+_FINAL_TOOL_ARCHIVE_ERROR = "Final tool log archival failed: {}"
+_FAILED_PROGRESS_STATUS = "FAILED"
+
 
 class _ProgressConsole:
     """Own an isolated Windows console without inheriting MCP's stdio handles."""
@@ -209,6 +226,7 @@ async def _progress_middleware(
 ) -> HandlerResult:
     """Deliver live text bars to the active MCP request without crossing checkouts."""
     from gitlab_security_mcp import server as mcp_server
+    from gitlab_security_mcp.tool_commands import _failed
 
     if context.method == "tools/list":
         listed = await call_next(context)
@@ -352,7 +370,7 @@ async def _progress_middleware(
 
     ticker = mcp_server.asyncio.create_task(pulse())
     terminal = True
-    tool_outcome = "FAILED"
+    tool_outcome = _FAILED_PROGRESS_STATUS
     result = None
     try:
         result = await call_next(context)
@@ -370,21 +388,21 @@ async def _progress_middleware(
             else result
         )
         status = payload.get("status", "") if isinstance(payload, dict) else ""
+        failed_result = isinstance(payload, dict) and _failed(payload)
         if (
             isinstance(result, mcp_server.CallToolResult)
-            and status == mcp_server._STATUS_ERROR
+            and failed_result
             and not result.is_error
         ):
-            # The model reads is_error. A structured ERROR without that flag
-            # looks like a successful tool call. Keep the structured fields.
+            # Structured failures must not look successful to the model.
             result.is_error = True
         ownership_blocked = status in (
             mcp_server.workflow.RUN_ACTIVE_ELSEWHERE,
             mcp_server.workflow.RUN_OWNER_LOCK_ERROR,
         )
         tool_outcome = (
-            "FAILED"
-            if status == mcp_server._STATUS_ERROR
+            _FAILED_PROGRESS_STATUS
+            if failed_result
             or ownership_blocked
             or (isinstance(result, mcp_server.CallToolResult) and result.is_error)
             else mcp_server._PROGRESS_FINISHED
@@ -466,6 +484,10 @@ async def _progress_middleware(
                 and payload.get("decision")
             )
             or completed_package_selection
+            or (
+                isinstance(status, str)
+                and status in _SUMMARY_PROGRESS_BY_TOOL.get(name, ())
+            )
         ) and tool_outcome == mcp_server._PROGRESS_FINISHED:
             output = [transcript[-1]]
         else:
@@ -486,4 +508,27 @@ async def _progress_middleware(
     if result is not None:
         arguments = (getattr(context, "params", None) or {}).get("arguments")
         mcp_server.log_ai_tokens(str(name or "tools/call"), result, arguments=arguments)
+        archive = payload.get("log_archive") if isinstance(payload, dict) else None
+        if (
+            status == _COMPLETED_WORKFLOW_STATUS
+            and isinstance(archive, dict)
+            and archive.get("status") == mcp_server._ARCHIVED_LOG_STATUS
+        ):
+            refreshed = await mcp_server.asyncio.to_thread(
+                mcp_server._refresh_final_tool_archive,
+                arguments.get("repo_root") if isinstance(arguments, dict) else None,
+                archive,
+            )
+            payload["log_archive"] = refreshed
+            if refreshed.get("status") == mcp_server._STATUS_ERROR:
+                editor_update(latest, _FAILED_PROGRESS_STATUS)
+                if isinstance(result, mcp_server.CallToolResult):
+                    result.is_error = True
+                    result.content.append(
+                        mcp_server.TextContent(
+                            text=_FINAL_TOOL_ARCHIVE_ERROR.format(
+                                refreshed.get("error")
+                            )
+                        )
+                    )
     return result

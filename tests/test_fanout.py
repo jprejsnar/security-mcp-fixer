@@ -832,16 +832,24 @@ def test_http_log_write_failure_preserves_request_result(tmp_path, caplog):
     assert "timings.jsonl" in caplog.text
 
 
+_OVERLAP_PEERS = 2
+# Upper bound for the second read to arrive; a serial reader fails after this wait.
+_OVERLAP_WAIT_SECONDS = 10.0
+
+
 def _overlap_handler(state: dict, lock: threading.Lock, body: str):
     """Count requests that are in flight at the same time."""
+    overlapped = threading.Event()
 
     def handler(_request: httpx.Request) -> httpx.Response:
-        """Hold the request open long enough for another worker to enter."""
+        """Hold the request open until another worker enters."""
         with lock:
             state["inflight"] += 1
             state["max"] = max(state["max"], state["inflight"])
+            if state["inflight"] >= _OVERLAP_PEERS:
+                overlapped.set()
         try:
-            time.sleep(0.05)
+            overlapped.wait(_OVERLAP_WAIT_SECONDS)
             return httpx.Response(200, text=body)
         finally:
             with lock:

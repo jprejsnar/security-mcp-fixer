@@ -258,6 +258,8 @@ _RAISE_UNVERIFIED_CONTAINER_ONLY = (
     "{} can use applied_unverified only for an approved container-package fix."
 )
 _CODE_FIX_FIXED = "fixed"
+_CODE_FIX_FAILED = "failed"
+_VALIDATION_COMPLETE_STATUS = "VALIDATION_COMPLETE"
 _CONTAINER_UNVERIFIED_NOTICE = (
     "Recipe update applied; the built image and vulnerability status remain "
     "unverified. A separate image build and scan are still needed."
@@ -276,13 +278,51 @@ _CONTAINER_RESULT_GUIDANCE = (
 )
 _SOURCE_FIX_HANDOFF_MESSAGE = (
     "Implement only these human-selected GitLab source fixes. Leave unchecked "
-    "issues unchanged. Report the current finding with "
-    "complete_security_run(progress={id,message}). Validate, then call "
-    "complete_security_run(code_results=[{id,status:fixed|failed,reason,validation}]) "
-    "for every selected host fix. For an applied container-package recipe update, "
+    "issues unchanged. Reuse the source and review already returned by "
+    "verify_security_finding; open callers or changed code when needed. Report "
+    "the current finding with complete_security_run(progress={id,message}). Call "
+    "complete_security_run(code_results=[{id,status:fixed|failed,reason}]) "
+    "for every selected host fix. Leave validation empty: the server runs and "
+    "records the production build even if a host supplies validation text. "
+    "Do not run that build or paste its log. For an applied container-package recipe update, "
     "use status=applied_unverified and describe recipe validation; never build "
     "an image locally. This offers audit "
     "consent, not an automatic scan. Do not commit or push."
+)
+_SOURCE_HANDOFF_FINDING_KEYS = (
+    "id",
+    "title",
+    "severity",
+    "category",
+    "location",
+    "component",
+    "installedVersion",
+    "proposedFix",
+    "solution",
+)
+_SOURCE_BUILD_PREFIX = "Server production build; unit tests were not run. "
+_SOURCE_BUILD_FAILED = " Server production build did not pass."
+_SOURCE_FIX_FALLBACK_REASON = "Source fix"
+_SOURCE_BUILD_EVIDENCE = "Host-reported edits; production build verified by MCP"
+_HOST_CODE_EVIDENCE = "Host-reported; not independently verified by MCP"
+_STATUS_BRANCH_CREATED = "BRANCH_CREATED"
+_STATUS_NO_FALSE_POSITIVES = "NO_FALSE_POSITIVES"
+_EMPTY_FINDINGS_APPROVAL_MESSAGE = (
+    "GitLab returned no security findings. No false-positive assessment or "
+    "approval is required. No GitLab changes were made by this call."
+)
+_MISSING_FINDINGS_APPROVAL_MESSAGE = (
+    "No findings are loaded. List and verify findings in this process "
+    "before requesting approval. No GitLab changes were made by this call."
+)
+_TRUNCATED_FINDINGS_APPROVAL_MESSAGE = (
+    "GitLab findings download is incomplete. Retrieve complete findings before "
+    "requesting false-positive approval. No GitLab changes were made by this call."
+)
+_ARCHIVED_LOG_STATUS = "ARCHIVED"
+_LOG_FINAL_TOOL_ARCHIVE_FAILED = "Could not archive the final tool's token record"
+_LOG_FINAL_TOOL_ARCHIVE_STALE = (
+    "Skipped final tool log archival because the checkout run changed: %s"
 )
 _RAISE_THE_REFRESHED_REPORT_DID_NOT_RETURN_STRUCTURED_REPORT = (
     "The refreshed report did not return structured report data"
@@ -1968,12 +2008,19 @@ async def review_false_positives(
             item["reason"] in {"ALREADY_DISMISSED", NOT_FALSE_POSITIVE}
             for item in excluded
         ):
-            status = "NO_FALSE_POSITIVES"
+            status = _STATUS_NO_FALSE_POSITIVES
             message = (
                 "The remaining findings already have non-false-positive assessments. "
                 "Continue their remediation or manual review; do not repeat verification "
                 "solely to request dismissal. No GitLab changes were made by this call."
             )
+        elif (
+            not excluded
+            and selected.state.status != _STATUS_BRANCH_CREATED
+            and not selected.state.findings_truncated
+        ):
+            status = _STATUS_NO_FALSE_POSITIVES
+            message = _EMPTY_FINDINGS_APPROVAL_MESSAGE
         else:
             status = "ASSESSMENT_REQUIRED"
             message = (
@@ -1984,8 +2031,9 @@ async def review_false_positives(
             )
             if not excluded:
                 message = (
-                    "No findings are loaded. List and verify findings in this process "
-                    "before requesting approval. No GitLab changes were made by this call."
+                    _TRUNCATED_FINDINGS_APPROVAL_MESSAGE
+                    if selected.state.findings_truncated
+                    else _MISSING_FINDINGS_APPROVAL_MESSAGE
                 )
         return {
             "status": status,
@@ -2347,6 +2395,9 @@ def _server_source_validation(engine: Engine) -> tuple[str, bool]:
         shutil.which,
         timeout=engine.validation_timeout,
     )
+    engine.state.validation_status = outcome.get("status")
+    engine.state.validation_results.extend(deepcopy(outcome.get("results") or []))
+    engine._remember()
     parts = []
     for row in outcome.get("results") or []:
         command = row.get("command")
@@ -2356,14 +2407,16 @@ def _server_source_validation(engine: Engine) -> tuple[str, bool]:
         parts.append(
             f"{row.get('status')}: {command or 'no command'}: {detail}".strip(": ")
         )
-    text = "Server production build; unit tests were not run. " + " | ".join(parts)
-    return text[:_MAX_PROGRESS_TEXT], outcome.get("status") == "VALIDATION_COMPLETE"
+    text = _SOURCE_BUILD_PREFIX + " | ".join(parts)
+    return text[:_MAX_PROGRESS_TEXT], outcome.get(
+        "status"
+    ) == _VALIDATION_COMPLETE_STATUS
 
 
 async def _fill_source_validation(
     engine: Engine, results: list[dict] | None
 ) -> list[dict] | None:
-    """Record the server build for a fixed outcome that has no pasted log."""
+    """Build approved source fixes once per batch, never trusting pasted validation."""
     if not results:
         return results
     needs = [
@@ -2371,7 +2424,7 @@ async def _fill_source_validation(
         for item in results
         if isinstance(item, dict)
         and item.get("status") == _CODE_FIX_FIXED
-        and not str(item.get("validation") or "").strip()
+        and item.get("id") in _workflow_source_ids(engine.state.fix_selection)
         and CONTAINER_PACKAGE_IDENTITY
         not in (engine.state.fix_selection.get("approved_findings") or {}).get(
             item.get("id"), {}
@@ -2387,9 +2440,9 @@ async def _fill_source_validation(
             continue
         updated = {**item, "validation": summary}
         if not passed:
-            updated["status"] = "failed"
-            reason = str(updated.get("reason") or "Source fix").rstrip()
-            updated["reason"] = f"{reason} Server production build did not pass."
+            updated["status"] = _CODE_FIX_FAILED
+            reason = str(updated.get("reason") or _SOURCE_FIX_FALLBACK_REASON).rstrip()
+            updated["reason"] = reason + _SOURCE_BUILD_FAILED
         filled.append(updated)
     return filled
 
@@ -2420,7 +2473,7 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
             fixed = (
                 change.get("status") == "APPLIED"
                 and not change.get("validation_pending")
-                and state.validation_status == "VALIDATION_COMPLETE"
+                and state.validation_status == _VALIDATION_COMPLETE_STATUS
             )
             stored[f"gitlab:{finding_id}"] = {
                 "id": finding_id,
@@ -2484,7 +2537,14 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
             "status": status,
             "reason": reason,
             "origin": prefix,
-            "evidence": "Host-reported; not independently verified by MCP",
+            "evidence": (
+                _SOURCE_BUILD_EVIDENCE
+                if not audit
+                and not container
+                and state.validation_status == _VALIDATION_COMPLETE_STATUS
+                and item.validation.startswith(_SOURCE_BUILD_PREFIX)
+                else _HOST_CODE_EVIDENCE
+            ),
         }
     selected._remember()
     missing = [item for item in ids if f"{prefix}:{item}" not in stored]
@@ -2783,6 +2843,52 @@ async def _continue_workflow(
         state.workflow["final_result"] = result
         return result
     raise RuntimeError(_RAISE_UNEXPECTED_WORKFLOW_JOB)
+
+
+def _refresh_final_tool_archive(repo_root: str | None, archive: dict) -> dict:
+    """Include middleware diagnostics in this same completed run's archive."""
+    selected: Engine | None = None
+    try:
+        selected = _engine_for(repo_root)
+        with selected._lock:
+            state = selected.state
+            cached = state.workflow.get("final_result") or {}
+            if (
+                state.workflow.get("current") != JOB_REPORT
+                or (cached.get("log_archive") or {}).get("path") != archive.get("path")
+                or not state.workflow.get("log_archive_at")
+            ):
+                logger.warning(_LOG_FINAL_TOOL_ARCHIVE_STALE, selected.repo_root)
+                return archive
+            options: dict[str, Any] = {
+                "reports": current_report_names(selected.repo_root, state)
+            }
+            audit_report = state.software_audit.get("output_path")
+            if audit_report:
+                options["audit_report"] = Path(audit_report)
+            updated = archive_run_logs(
+                selected.repo_root,
+                project_file_name(state.gitlab_project_path, selected.repo_root.name),
+                datetime.fromisoformat(state.workflow["log_archive_at"]),
+                **options,
+            )
+            cached["log_archive"] = updated
+            selected._remember()
+            return updated
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+        logger.warning(_LOG_FINAL_TOOL_ARCHIVE_FAILED, exc_info=True)
+        failure = {
+            "status": _STATUS_ERROR,
+            "path": archive.get("path"),
+            "error": str(exc),
+        }
+        if selected is not None:
+            with selected._lock:
+                cached = selected.state.workflow.get("final_result") or {}
+                if (cached.get("log_archive") or {}).get("path") == archive.get("path"):
+                    cached["log_archive"] = failure
+                    selected._remember()
+        return failure
 
 
 async def _complete_legacy(
@@ -3189,7 +3295,13 @@ def _selected_source_handoff(selected: Engine) -> dict[str, Any] | None:
         "status": "SOURCE_FIXES_REQUIRED",
         "selected_ids": ids,
         "findings": [
-            deepcopy(item) for item in selected.state.findings if item["id"] in ids
+            {
+                key: deepcopy(item[key])
+                for key in _SOURCE_HANDOFF_FINDING_KEYS
+                if key in item
+            }
+            for item in selected.state.findings
+            if item["id"] in ids
         ],
         "message": _SOURCE_FIX_HANDOFF_MESSAGE,
     }

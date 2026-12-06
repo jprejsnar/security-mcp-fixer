@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["anyio>=4.16.0,<5", "pytest>=9.2.0", "ruff>=0.17.6,<1"]
+dev = ["anyio>=4.16.0,<5", "pytest>=9.2.0", "pytest-xdist>=3.8.0,<4", "ruff>=0.17.6,<1"]
 
 [project.scripts]
 gitlab-security-mcp = "gitlab_security_mcp.server:main"
@@ -39,6 +39,9 @@ gitlab_security_mcp = ["editor_progress/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Run on every CPU core through pytest-xdist; pass -n 0 for a serial run.
+# loadgroup keeps each xdist_group mark on one worker.
+addopts = "-n auto --dist loadgroup"
 
 [tool.ruff]
 target-version = "py315"

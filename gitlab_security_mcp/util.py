@@ -39,6 +39,11 @@ _HTTP_LOG_LOCK = threading.Lock()
 _LOG_PROCESS_MEMORY_UNAVAILABLE = "Could not read process memory: %s"
 _LOG_HTTP_TIMING_WRITE = "Could not write HTTP timing log %s: %s"
 _RESOURCE_SCOPE = "process"
+_MIN_CPU_SAMPLE_SECONDS = 0.1
+_CPU_PERCENT_SCALE = 100
+_CPU_PERCENT_DECIMAL_PLACES = 2
+_CPU_SAMPLE_TOO_SHORT = "Interval is too short for a reliable process CPU percentage"
+_CHILD_RESOURCES_UNMEASURED = "not_measured"
 _LOG_CONVERTED_FAILURE = (
     "Converted %s into a failed result during %s: %s; cause: %s; traceback follows"
 )
@@ -448,14 +453,25 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
 
     Process CPU can exceed one core when several threads run. Overlapping
     intervals share that process total, so their deltas must not be added.
+    Short intervals cannot resolve Windows' coarse process CPU clock reliably.
     """
     cpu = after["cpu"] - before["cpu"]
     memory = after["memory_bytes"]
     previous = before["memory_bytes"]
     return {
         "resource_scope": _RESOURCE_SCOPE,
+        "child_resource_scope": _CHILD_RESOURCES_UNMEASURED,
         "cpu_seconds": round(cpu, 6),
-        "cpu_percent": round((cpu / wall_seconds) * 100, 2) if wall_seconds else 0.0,
+        "cpu_percent": (
+            round(
+                (cpu / wall_seconds) * _CPU_PERCENT_SCALE, _CPU_PERCENT_DECIMAL_PLACES
+            )
+            if wall_seconds >= _MIN_CPU_SAMPLE_SECONDS
+            else None
+        ),
+        "cpu_percent_unavailable_reason": (
+            _CPU_SAMPLE_TOO_SHORT if wall_seconds < _MIN_CPU_SAMPLE_SECONDS else None
+        ),
         "memory_bytes": memory,
         "memory_delta_bytes": (
             None if memory is None or previous is None else memory - previous

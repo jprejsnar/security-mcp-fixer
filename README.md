@@ -26,7 +26,12 @@ there; `<version>` below means that value. See
 run gitlab-security on this repo
 ```
 
-This is one chat request, not a terminal command. The workflow runs these
+**Reload after a progress extension update:** In VS Code or Cursor, press
+**Ctrl+Shift+P** and select **Developer: Reload Window**. Repeat for each open
+editor window to activate the latest progress monitor and status bar. Installing
+the update alone does not replace the extension already running in an open window.
+
+The command above is one chat request, not a terminal command. The workflow runs these
 **seven separate jobs, one at a time**:
 
 1. **Pre-checks**, including safe preparation of `main` or today's `security-fixes-YYYY-MM-DD` branch.
@@ -778,9 +783,13 @@ do not include `sha256`. It returns the cited line and a surrounding window in
 the verification result. The host opens the cited file when the caller, the
 rest of the enclosing function, or the input is outside that window. A package qualification stored by
 `qualify_package_update` is reused by the fix form; the host does not paste that
-review or re-read its pages. A GitLab source fix reported as `fixed` with an empty
-`validation` field is checked by the server's production build, and the host
-does not run that build or paste its log. An audit fix reported as `fixed`
+review or re-read its pages. Source-fix selection returns compact ids, locations,
+and fix targets, not repeated scanner descriptions, source workflows, or review
+bodies. The full records remain on the server. Every approved GitLab source fix
+reported as `fixed` is checked by the server's production build, even when the
+host supplied a `validation` string. The server replaces that claim with its
+build receipt, retains earlier package checks, and records failed builds as
+failed source outcomes. The host does not run that build or paste its log. An audit fix reported as `fixed`
 must already include, in `validation`, the check that failed before the change
 and passed after it. The server does not replace that check with a production
 build. The accepted audit report gets a
@@ -1349,7 +1358,7 @@ checkout is active.
 | `run_validation_matrix(repo_root=None)` | Validate the human-authorized batch once; skip remediation checks when code fixes were declined. Only on failure, isolate grouped subsets, revert incompatible updates and prove the retained checkout green. Unchanged successful validation is reused. |
 | `review_false_positives(repo_root=None)` | List eligible assessments for verification. Returns immediately and dismisses nothing. |
 | `submit_false_positive_approvals(repo_root=None)` | Open human approval checkboxes, automatically invoked by completion or explicitly requested to reopen. Only selected findings are dismissed; no AI approval argument is accepted. |
-| `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected GitLab source outcome as `{id,status:"fixed" or "failed",reason}` and leave `validation` empty. The server runs the production build for that source outcome, records that log, and changes it to `failed` when the build does not pass. A validation string already supplied is kept. An audit fix instead includes `validation`: the check that failed before the change and passed after it. The server does not substitute a production build for that check. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
+| `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected GitLab source outcome as `{id,status:"fixed" or "failed",reason}` and leave `validation` empty. The server runs the production build once for each reported batch of approved source fixes, records that log, and changes outcomes to `failed` when the build does not pass. A host validation string cannot bypass the build and is replaced by the server receipt. Earlier package-check results are retained. An audit fix instead includes `validation`: the check that failed before the change and passed after it. The server does not substitute a production build for that check. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
 | `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
 | `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
 | `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
@@ -1829,6 +1838,10 @@ Decline/cancel or an unsupported/failed host form writes
 nothing remotely. Do not separately call the review or report tool in the
 standard workflow, and do not reopen a declined form automatically.
 Standalone review/report tools remain available for explicit follow-up requests.
+After a complete GitLab download returns zero findings, false-positive review
+reports `NO_FALSE_POSITIVES`; no assessment or approval is needed. Empty results
+before download, or from an incomplete download, still return `ASSESSMENT_REQUIRED`
+instead of treating missing data as proof that no findings exist.
 Reports expose
 `false_positive_approval` separately from source `review_status`: `COMPLETE`
 means the source-review queue is empty, not that GitLab findings were dismissed.
@@ -2413,7 +2426,7 @@ installed separately.
   Linux wheel installs do not use this script and do not require PowerShell.
 - Runtime floors: `mcp[cli]>=2.3.0,<3`, `httpx>=0.29.0`, `packaging>=26.4`,
   `pydantic>=2.14.4,<3`, and `ruamel.yaml>=0.19.1,<0.20`. Development floors are
-  `anyio>=4.16.0,<5`, `pytest>=9.2.0` and `ruff>=0.17.6,<1`.
+  `anyio>=4.16.0,<5`, `pytest>=9.2.0`, `pytest-xdist>=3.8.0,<4` and `ruff>=0.17.6,<1`.
   Isolated wheel builds use `setuptools>=84.2.1` through the declared PEP 517
   backend. Pydantic and AnyIO are explicit dependencies because production and
   test code import them directly, respectively. These lines are minimums.
@@ -3954,6 +3967,14 @@ and stack frames that name the file and line without copying source text.
 Resource intervals label their scope as `process`. Overlapping requests and
 workers share these counters: do not sum their CPU or GC deltas or attribute
 working-set changes to a single request. Use the enclosing batch for aggregate cost.
+Intervals shorter than 100 ms retain CPU seconds but set `cpu_percent` to null
+with `cpu_percent_unavailable_reason`; coarse clock ticks must not look like
+runaway CPU on sub-millisecond tasks. `child_resource_scope=not_measured`
+explicitly excludes build, editor, and approval-helper CPU/memory/GC. Each new
+run writes a `run_context` line after its archive boundary with the server and
+Python versions, process id, checkout, and resource scopes, even when startup
+messages precede that boundary. Missing host token counts remain null; an
+estimated payload size is not billed usage.
 Each network call, including every GraphQL page inside a fan-out, writes the
 same interval plus the request and response byte counts, and on failure the
 same exception message, cause, and stack. A named GraphQL operation, such as
@@ -3981,6 +4002,11 @@ are zipped to
 `~/softwareSecurityAuditReports/<GitLab project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip`.
 Only checkout log copies are then deleted. The spool stays until process exit so a
 later checkout archived by the same process still receives the process log.
+After middleware writes the final tool's token record, it refreshes that same
+ZIP once without replaying the workflow. A failed refresh is logged and returned
+as an archive error, not cached as successful archival. Precheck, pull, branch,
+and download blockers log their status, checkout and reason before a retry can
+replace the run state.
 The server snapshots a flushed byte boundary, then copies the spool in at most 64 KiB chunks,
 without loading the complete process history into memory or chasing concurrent
 appends. An unreadable or truncated spool fails archival and preserves checkout
@@ -4075,7 +4101,12 @@ exposes current-process task receipts, not resumable authorizations. Audit
 progress and continuation are also saved in the run snapshot. This is separate
 from the product-command timeout and does not change validation success.
 
-Every tool call that emits progress also returns its most recent 64 messages
+Successful prechecks, pulls, branch preparation and finding downloads, empty
+fix selections, and routine completion handoffs return only the last progress
+message. Every live notification and console update is still sent. Failed
+results, including `PRECHECK_FAILED` and `VALIDATION_FAILED`, retain their
+bounded transcript and set the MCP error flag and editor task to failed.
+Other tool calls that emit progress return their most recent 64 messages
 in `progress_output`, with each message capped at 2,000 characters. MCP text
 results include an **Execution Progress** block before their ordinary result.
 This completion-time transcript is a fallback, not a claim that the host showed
@@ -4259,7 +4290,7 @@ checkout folder name when no project is known.
 | `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks, with the same personal and health identifiers removed. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
-| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Each line includes the source file and line of the logging call. Secrets and the personal and health identifiers named above are removed, including from tracebacks. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Each line includes the source file and line of the logging call. Secrets and the personal and health identifiers named above are removed, including from tracebacks. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`, including its `run_context` version/resource-scope record. The spool is not a home file and is removed when the process exits. |
 | `.security-mcp/lint-issues.json` | Informational lint baseline and completeness; qualification normally records an empty baseline without running pre-edit lint. A separate supported path can capture best-effort diagnostics. Never gates security fixes. |
 | `.security-mcp/lint-rules.json` | Rule inventory derived from the informational lint baseline, which can be empty. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |
@@ -4519,6 +4550,13 @@ Run development commands from this MCP project's root. Use the equivalent
 .\.venv\Scripts\python.exe -m ruff format --check gitlab_security_mcp server.py tests
 .\.venv\Scripts\python.exe -W error::DeprecationWarning -W error::ResourceWarning -m pytest -q -W error::pytest.PytestUnraisableExceptionWarning -W error::pytest.PytestUnhandledThreadExceptionWarning
 ```
+
+pytest runs on every CPU core through `pytest-xdist`. `pyproject.toml` sets
+`addopts = "-n auto --dist loadgroup"`, so the commands above, CI, and a single
+test file all run in parallel without extra flags. Tests that time real child
+processes, in `tests/test_commands.py`, share one `xdist_group` and therefore run
+in order on a single worker. Add `-n 0` for a serial run, for example while
+debugging one test.
 
 GitHub Actions runs that check on Python 3.15.2 from
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The workflow grants

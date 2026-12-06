@@ -17,6 +17,20 @@ from gitlab_security_mcp.report import render
 from gitlab_security_mcp.state import RunState
 
 DOCKERFILE_NAME = "Dockerfile"
+_HOST_VALIDATION_CLAIM = "Host says the focused tests passed."
+_BUILD_COMPLETE_STATUS = "VALIDATION_COMPLETE"
+_BUILD_FAILED_STATUS = "VALIDATION_FAILED"
+_BUILD_CHECK_PASSED = "PASSED"
+_BUILD_CHECK_FAILED = "FAILED"
+_SOURCE_BUILD_COMMAND = ["pnpm", "run", "build"]
+_SOURCE_HANDOFF_MAX_FRACTION = 0.2
+_REPEATED_SCANNER_TEXT_SIZE = 2000
+_COMPLETION_TOOL_NAME = "complete_security_run"
+_AI_TOKEN_LOG_EVENT = "ai_tokens"
+_TOOLS_CALL_METHOD = "tools/call"
+_LOG_ARCHIVE_GLOB = "*.zip"
+_ARCHIVED_SERVER_LOG = "server.log"
+_FAILED_EDITOR_STATUS = "FAILED"
 
 
 def _ordered_engine(tmp_path, monkeypatch, job=3):
@@ -749,28 +763,111 @@ def test_failed_source_outcome_and_declined_audit_still_display_final_report(
     assert (task["completed"], task["total"], task["unit"]) == (7, 7, "jobs finished")
 
 
-def test_source_fixed_outcome_uses_the_server_build(tmp_path, monkeypatch):
-    """A fixed source outcome leaves validation empty and the server records the build."""
+@pytest.mark.parametrize(
+    "validation,passed",
+    [("", True), (_HOST_VALIDATION_CLAIM, True), (_HOST_VALIDATION_CLAIM, False)],
+)
+def test_source_fixed_outcome_uses_the_server_build(
+    tmp_path, monkeypatch, validation, passed
+):
+    """A host validation claim cannot bypass the server's recorded production build."""
     # Arrange
     engine = _ordered_engine(tmp_path, monkeypatch, job=5)
     engine.record_fix_selection(
         engine.fix_selection_candidates()["candidates"], ["source"], "APPROVED"
     )
+    from gitlab_security_mcp.dependencies import validate
+
+    build_result = {
+        "status": _BUILD_COMPLETE_STATUS if passed else _BUILD_FAILED_STATUS,
+        "results": [
+            {
+                "status": _BUILD_CHECK_PASSED if passed else _BUILD_CHECK_FAILED,
+                "command": _SOURCE_BUILD_COMMAND,
+                "detail": "Build finished." if passed else "Compiler error.",
+            }
+        ],
+    }
+    build = Mock(return_value=build_result)
+    monkeypatch.setattr(validate, "run_validation", build)
+    prior_validation = {
+        "status": _BUILD_CHECK_PASSED,
+        "detail": "Earlier package check.",
+    }
+    engine.state.validation_results = [prior_validation]
     # Act
     result = asyncio.run(
         server.complete_security_run(
             _context(),
             str(tmp_path),
             code_results=[
-                {"id": "source", "status": "fixed", "reason": "Changed caller."}
+                {
+                    "id": "source",
+                    "status": server._CODE_FIX_FIXED,
+                    "reason": "Changed caller.",
+                    "validation": validation,
+                }
             ],
         )
     )
     # Assert
     stored = engine.state.workflow["code_results"]["gitlab:source"]
-    assert stored["validation"].startswith("Server production build")
+    build.assert_called_once()
+    assert stored["validation"].startswith(server._SOURCE_BUILD_PREFIX)
     assert "unit tests were not run" in stored["validation"]
+    assert _HOST_VALIDATION_CLAIM not in stored["validation"]
+    assert stored["status"] == (
+        server._CODE_FIX_FIXED if passed else server._CODE_FIX_FAILED
+    )
+    assert stored["evidence"] == (
+        server._SOURCE_BUILD_EVIDENCE if passed else server._HOST_CODE_EVIDENCE
+    )
+    assert engine.state.validation_status == build_result["status"]
+    assert engine.state.validation_results == [
+        prior_validation,
+        *build_result["results"],
+    ]
     assert result.structured_content["status"] != "ERROR"
+
+
+def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies(
+    tmp_path, monkeypatch
+):
+    """Selection returns compact targets without replaying review instructions or source."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=5)
+    engine.record_fix_selection(
+        engine.fix_selection_candidates()["candidates"], ["source"], "APPROVED"
+    )
+    finding = next(item for item in engine.state.findings if item["id"] == "source")
+    repeated = "x" * _REPEATED_SCANNER_TEXT_SIZE
+    finding.update(
+        description=repeated,
+        sourceWorkflow={"steps": repeated},
+        sourceReview={"reason": repeated},
+        assessment={"reason": repeated},
+        evidence={"source": repeated},
+    )
+    original = deepcopy(finding)
+
+    # Act
+    result = server._selected_source_handoff(engine)
+
+    # Assert
+    assert result["selected_ids"] == ["source"]
+    assert result["findings"] == [
+        {
+            "id": "source",
+            "title": original["title"],
+            "severity": original["severity"],
+            "category": original["category"],
+            "location": original["location"],
+        }
+    ]
+    assert len(json.dumps(result)) < (
+        len(json.dumps(original)) * _SOURCE_HANDOFF_MAX_FRACTION
+    )
+    assert finding == original
 
 
 @pytest.mark.parametrize("interruption", [1, 2])
@@ -834,6 +931,93 @@ def test_final_archive_retry_and_late_logs_reuse_one_zip(
     assert not first_log.exists()
     assert not late_log.exists()
     assert engine.state.workflow["final_result"]["log_archive"] == third["log_archive"]
+
+
+def test_final_tool_token_record_is_included_in_the_same_archive(
+    tmp_path, monkeypatch, isolated_log_archives
+):
+    """Middleware diagnostics emitted after completion must not fall outside the zip."""
+    # Arrange
+    import zipfile
+
+    engine = _ordered_engine(tmp_path, monkeypatch, job=7)
+    monkeypatch.setattr(engine, "generate_local_report", Mock(return_value={}))
+    context = SimpleNamespace(
+        method=_TOOLS_CALL_METHOD,
+        params={
+            "name": _COMPLETION_TOOL_NAME,
+            "arguments": {"repo_root": str(tmp_path)},
+        },
+        session=SimpleNamespace(report_progress=AsyncMock()),
+    )
+
+    async def complete(request):
+        """Use the real completion archiver before middleware adds its final record."""
+        return await server.complete_security_run(_context(), str(tmp_path))
+
+    # Act
+    result = asyncio.run(server._progress_middleware(context, complete))
+
+    # Assert
+    archive = result.structured_content["log_archive"]
+    assert archive["status"] == server._ARCHIVED_LOG_STATUS
+    assert len(list(isolated_log_archives.glob(_LOG_ARCHIVE_GLOB))) == 1
+    with zipfile.ZipFile(archive["path"]) as zipped:
+        lines = zipped.read(_ARCHIVED_SERVER_LOG).decode("utf-8").splitlines()
+    assert any(
+        '"event": "' + _AI_TOKEN_LOG_EVENT + '"' in line
+        and '"task": "' + _COMPLETION_TOOL_NAME + '"' in line
+        for line in lines
+    )
+
+
+def test_final_tool_archive_failure_is_reported_and_not_cached_as_success(
+    tmp_path, monkeypatch, isolated_log_archives, caplog
+):
+    """A failed footer refresh keeps the prior zip but reports the missing diagnostics."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=7)
+    monkeypatch.setattr(engine, "generate_local_report", Mock(return_value={}))
+    initial = asyncio.run(server.complete_security_run(_context(), str(tmp_path)))
+    archive = initial.structured_content["log_archive"]
+    editor = Mock()
+    monkeypatch.setattr(server, "_engines", {engine.repo_root: engine})
+    monkeypatch.setattr(server, "_editor_progress", editor)
+    monkeypatch.setattr(server, "_publish_audit_activity", Mock(return_value=True))
+    context = SimpleNamespace(
+        method=_TOOLS_CALL_METHOD,
+        params={
+            "name": _COMPLETION_TOOL_NAME,
+            "arguments": {"repo_root": str(tmp_path)},
+        },
+        session=SimpleNamespace(report_progress=AsyncMock()),
+    )
+
+    async def complete(request):
+        """Return the already-completed workflow before middleware archives its footer."""
+        return initial
+
+    def denied(*args, **kwargs):
+        """Model a zip replacement denied by the filesystem."""
+        raise OSError("archive replacement denied")
+
+    monkeypatch.setattr(server, "archive_run_logs", denied)
+
+    # Act
+    result = asyncio.run(server._progress_middleware(context, complete))
+    failed = result.structured_content["log_archive"]
+
+    # Assert
+    assert failed["status"] == server._STATUS_ERROR
+    assert result.is_error is True
+    assert editor.call_args_list[-1].kwargs["status"] == _FAILED_EDITOR_STATUS
+    assert failed["path"] == archive["path"]
+    assert engine.state.workflow["final_result"]["log_archive"] == failed
+    assert any(
+        record.message == server._LOG_FINAL_TOOL_ARCHIVE_FAILED and record.exc_info
+        for record in caplog.records
+    )
+    assert len(list(isolated_log_archives.glob(_LOG_ARCHIVE_GLOB))) == 1
 
 
 _REAL_AUDIT_OFFER = server._offer_software_audit

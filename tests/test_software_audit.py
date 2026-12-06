@@ -115,6 +115,8 @@ def _record_human_audit(engine, choice="generate_report"):
 
 _HEARTBEAT_OBSERVATION_SECONDS = 2.0
 _HEARTBEAT_POLL_SECONDS = 0.01
+# Upper bound for server calls that should finish; a loaded parallel run needs headroom.
+_SERVER_CALL_TIMEOUT_SECONDS = 10.0
 
 
 def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_alive(
@@ -145,7 +147,8 @@ def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_aliv
         opened = AsyncMock(return_value=dialog)
         monkeypatch.setattr(server.desktop_approval, "open_choice", opened)
         result = await asyncio.wait_for(
-            server.complete_security_run(_context(), str(engine.repo_root)), 1
+            server.complete_security_run(_context(), str(engine.repo_root)),
+            _SERVER_CALL_TIMEOUT_SECONDS,
         )
         assert result.structured_content["status"] == "AWAITING_HUMAN"
         request_id = result.structured_content["request_id"]
@@ -163,7 +166,8 @@ def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_aliv
         opened.assert_awaited_once()
         release.set()
         audit = await asyncio.wait_for(
-            server.choose_software_audit_action(_context(), str(engine.repo_root)), 1
+            server.choose_software_audit_action(_context(), str(engine.repo_root)),
+            _SERVER_CALL_TIMEOUT_SECONDS,
         )
         assert audit["status"] == "GENERATE_AUDIT_REPORT"
         assert audit["coverage"]["files"] == ["app.java"]
@@ -383,7 +387,8 @@ def test_native_audit_fix_checklist_hands_back_checked_items_without_reopening(
         assert opened.call_args.args[1]["finding_0"]["default"] is False
         release.set()
         selected = await asyncio.wait_for(
-            server.choose_software_audit_action(_context(), str(engine.repo_root)), 1
+            server.choose_software_audit_action(_context(), str(engine.repo_root)),
+            _SERVER_CALL_TIMEOUT_SECONDS,
         )
         repeated = await server.choose_software_audit_action(
             _context(), str(engine.repo_root)
@@ -531,7 +536,7 @@ def test_terminal_audit_stops_its_heartbeat_and_replaces_waiting_progress(
         server._keep_audit_visible(engine)
         heartbeat = server._audit_activity_tasks[engine.repo_root][1]
         engine.state.software_audit["status"] = status
-        await asyncio.wait_for(heartbeat, timeout=1)
+        await asyncio.wait_for(heartbeat, timeout=_SERVER_CALL_TIMEOUT_SECONDS)
         assert engine.repo_root not in server._audit_activity_tasks
 
     # Act
@@ -2433,10 +2438,10 @@ def test_background_handoff_stays_visible_after_the_starting_request(
         handoff = asyncio.create_task(
             server.choose_software_audit_action(_context(), str(engine.repo_root))
         )
-        await asyncio.wait_for(waiting.wait(), 1)
+        await asyncio.wait_for(waiting.wait(), _SERVER_CALL_TIMEOUT_SECONDS)
         assert not handoff.done()
         release.set()
-        result = await asyncio.wait_for(handoff, 2)
+        result = await asyncio.wait_for(handoff, _SERVER_CALL_TIMEOUT_SECONDS)
         console.close.assert_not_called()
         await asyncio.to_thread(
             Path(result["output_path"]).write_text,
