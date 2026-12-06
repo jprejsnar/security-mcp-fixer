@@ -26,6 +26,7 @@ from gitlab_security_mcp.gitlab.client import (
     DISMISS_FALSE_POSITIVE,
     DISMISSAL_CONFIRMATION_QUERY,
     DISMISSAL_TARGET_QUERY,
+    FetchResult,
     GitLabClient,
     normalize_finding,
 )
@@ -1957,6 +1958,51 @@ def test_duplicate_gitlab_target_cannot_mutate_concurrently_or_twice():
     assert all(item["status"] == "DISMISSED" for item in results)
     assert remote["writes"] == 1
     assert sum(bool(item.get("already_dismissed")) for item in results) == 1
+
+
+def test_gitlab_fetch_releases_the_client_lock_and_close_waits_for_the_read():
+    """A report download leaves the client lock free, and shutdown waits for that read."""
+    # Arrange
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+    http = Mock()
+    client = GitLabClient("fixture-token", http=http)
+    client._owns_http = True
+
+    def fetch_body(project_id):
+        """Hold the read until shutdown has been observed waiting."""
+        entered.set()
+        assert client._lock.acquire(timeout=1)
+        client._lock.release()
+        assert release.wait(5)
+        http.close.assert_not_called()
+        return FetchResult(ok=True, project_path=project_id)
+
+    client._fetch = fetch_body
+
+    # Act
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reading = pool.submit(client.fetch, "group/app")
+        assert entered.wait(3)
+        closing = pool.submit(client.close)
+        try:
+            with client._idle:
+                assert client._idle.wait_for(lambda: client._closing, timeout=1)
+            assert not closing.done()
+            http.close.assert_not_called()
+        finally:
+            release.set()
+        result = reading.result(timeout=3)
+        closing.result(timeout=3)
+
+    # Assert
+    assert result.ok is True
+    assert result.project_path == "group/app"
+    http.close.assert_called_once()
+    assert client._closed
+    assert client._active_reads == 0
 
 
 def test_gitlab_close_waits_for_admitted_dismissals_and_rejects_new_ones():

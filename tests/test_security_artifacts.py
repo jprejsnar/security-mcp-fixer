@@ -1,10 +1,15 @@
 """Verify error-aware cleanup never deletes evidence, policies or tracked files."""
 
 import json
+import logging
+from pathlib import Path
 
 import pytest
 
-from gitlab_security_mcp.gitlab.artifacts import review_security_artifacts
+from gitlab_security_mcp.gitlab.artifacts import (
+    _ordinary_file,
+    review_security_artifacts,
+)
 
 
 @pytest.fixture
@@ -57,6 +62,79 @@ def test_prior_runtime_errors_preserve_all_generated_files(
     assert not result["cleanup_performed"]
     assert result["deleted_files"] == []
     assert {path: path.read_bytes() for path in before} == before
+
+
+def test_unreadable_artifacts_keep_the_exception_in_the_result_and_log(
+    tmp_path, caplog
+):
+    """A parse failure names the exception, and one log file logs one traceback."""
+    # Arrange
+    root = tmp_path / ".security-mcp"
+    root.mkdir()
+    (root / "run-state.json").write_text("{", encoding="utf-8")
+    (root / "audit.jsonl").write_text("{broken\n{broken\n", encoding="utf-8")
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        result = review_security_artifacts(tmp_path)
+
+    # Assert
+    reasons = [item["reason"] for item in result["errors"]]
+    assert any(
+        reason.startswith(
+            "Prior run state is malformed or unreadable (JSONDecodeError:"
+        )
+        for reason in reasons
+    )
+    assert any(
+        reason.startswith("Log entry is malformed or unreadable (JSONDecodeError:")
+        for reason in reasons
+    )
+    logged = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and record.exc_info[0] is json.JSONDecodeError
+    ]
+    assert any("reading prior run state" in record.message for record in logged)
+    assert sum("reading security log" in record.message for record in logged) == 1
+
+
+def test_a_missing_archive_file_is_not_logged(tmp_path, caplog):
+    """A file that is not there is an ordinary check, not a failure."""
+    # Arrange
+    missing = tmp_path / "missing.zip"
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        absent = _ordinary_file(missing)
+
+    # Assert
+    assert absent is False
+    assert caplog.records == []
+
+
+def test_a_permission_error_while_checking_a_file_is_logged(
+    tmp_path, monkeypatch, caplog
+):
+    """A locked archive keeps the permission error and its traceback."""
+
+    # Arrange
+    def denied(self):
+        """Raise the OS error a locked archive can produce."""
+        raise PermissionError(13, "denied", str(self))
+
+    monkeypatch.setattr(Path, "lstat", denied)
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        blocked = _ordinary_file(tmp_path / "archive.zip")
+
+    # Assert
+    assert blocked is False
+    assert any(
+        record.exc_info is not None and record.exc_info[0] is PermissionError
+        for record in caplog.records
+    )
 
 
 def test_error_free_cleanup_removes_only_owned_untracked_outputs(tmp_path):

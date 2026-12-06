@@ -16,6 +16,7 @@ from gitlab_security_mcp.progress.publish import flush_pending
 from gitlab_security_mcp.report import REMEDIATION_REPORT_STEM, UNRESOLVED_REPORT_NAME
 from gitlab_security_mcp.util import (
     checkout_file_id,
+    log_unexpected,
     server_log_snapshot,
     server_log_start,
 )
@@ -45,6 +46,22 @@ _RAISE_ARCHIVE_TIMESTAMP_IS_NOT_ISO_8601 = (
 
 logger = logging.getLogger("gitlab_security_mcp")
 _LOG_ARTIFACT_CLEANUP = "Security log review/cleanup could not complete: %s"
+_MALFORMED_RUN_STATE = "Prior run state is malformed or unreadable ({})"
+_MALFORMED_LOG_ENTRY = "Log entry is malformed or unreadable ({})"
+_MAX_PARSE_FAILURE_CHARS = 200
+_OPERATION_PRIOR_RUN_STATE = "reading prior run state {}"
+_OPERATION_SECURITY_LOG_ENTRY = "reading security log {} line {}"
+_OPERATION_ORDINARY_FILE = "checking whether {} is an ordinary file"
+
+
+def _parse_failure(exc: BaseException) -> str:
+    """Return a capped exception identity for a recorded artifact diagnostic."""
+    text = f"{type(exc).__name__}: {exc}"
+    if len(text) <= _MAX_PARSE_FAILURE_CHARS:
+        return text
+    return text[:_MAX_PARSE_FAILURE_CHARS]
+
+
 _SERVER_LOG_MEMBER = "server.log"
 _SERVER_LOG_COPY_BYTES = 64 * 1024
 _HTTP_NOT_FOUND = 404
@@ -225,12 +242,14 @@ def review_security_artifacts(
                             0,
                             "Prior run has an unsuccessful or uncertain GitLab dismissal",
                         )
-                except UnicodeError, ValueError, TypeError:
-                    record(path, 0, "Prior run state is malformed or unreadable")
+                except (UnicodeError, ValueError, TypeError) as exc:
+                    record(path, 0, _MALFORMED_RUN_STATE.format(_parse_failure(exc)))
+                    log_unexpected(exc, _OPERATION_PRIOR_RUN_STATE.format(path.name))
                 continue
             if path.suffix.lower() not in {".log", ".jsonl"}:
                 continue
             logs_scanned += 1
+            logged_entry = False
             with path.open("rb") as stream:
                 number = 0
                 while raw := stream.readline(_MAX_LOG_LINE_BYTES + 1):
@@ -253,8 +272,18 @@ def review_security_artifacts(
                             )
                         if failure:
                             record(path, number, failure)
-                    except UnicodeError, ValueError:
-                        record(path, number, "Log entry is malformed or unreadable")
+                    except (UnicodeError, ValueError) as exc:
+                        record(
+                            path,
+                            number,
+                            _MALFORMED_LOG_ENTRY.format(_parse_failure(exc)),
+                        )
+                        if not logged_entry:
+                            log_unexpected(
+                                exc,
+                                _OPERATION_SECURITY_LOG_ENTRY.format(path.name, number),
+                            )
+                            logged_entry = True
         if _snapshot(root) != snapshot:
             raise ValueError(
                 _RAISE_SECURITY_ARTIFACTS_CHANGED_DURING_LOG_REVIEW_RETRY_WHEN
@@ -331,7 +360,10 @@ def _ordinary_file(path: Path) -> bool:
     """Return whether a path is a regular file, not a link or reparse point."""
     try:
         info = path.lstat()
-    except OSError:
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        log_unexpected(exc, _OPERATION_ORDINARY_FILE.format(path))
         return False
     return (
         path.is_file()

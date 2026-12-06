@@ -563,7 +563,10 @@ _LOG_AUDIT_BATCH_UNSIZED = (
 _MAX_DETAIL_MESSAGE = 500
 _PROGRESS_CONSOLE_REAP_TIMEOUT_SECONDS = 2
 _UNKNOWN_EXCEPTION_TYPE = "unknown"
-_LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s]: %(message)s"
+_LOG_FORMAT = (
+    "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] "
+    "%(filename)s:%(lineno)d: %(message)s"
+)
 _LOG_UNCAUGHT_THREAD = "Uncaught thread exception %s"
 _LOG_EDITOR_PROGRESS_FAILED = "Could not publish editor progress for %s"
 _LOG_BACKGROUND_EVENT = "Background repo=%s task=%s: %s"
@@ -734,7 +737,7 @@ def _install_host_logging() -> None:
     """Prepare stderr, then attach handlers that write to that stream."""
     failure = _prepare_stderr()
     _configure_logging()
-    if isinstance(failure, (OSError, ValueError)):
+    if failure is not None:
         logger.warning(_STDERR_PREPARE_FAILED, failure, exc_info=failure)
 
 

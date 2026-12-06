@@ -1674,7 +1674,7 @@ def test_command_start_failure_has_diagnostic_context(tmp_path, monkeypatch, cap
 
 
 def test_stderr_formatter_adds_context_and_redacts_tracebacks(monkeypatch):
-    """Preserve UTC/thread context without leaking credential values or encodings."""
+    """Preserve UTC, thread, and source-line context without leaking credentials."""
     # Arrange
     import sys
 
@@ -1704,6 +1704,7 @@ def test_stderr_formatter_adds_context_and_redacts_tracebacks(monkeypatch):
     # Assert
     assert formatted.startswith("1970-01-01T00:00:00Z ERROR")
     assert record.threadName in formatted
+    assert f"{record.filename}:{record.lineno}:" in formatted
     assert "ValueError" in formatted
     assert secret not in formatted
     assert "fixture%2Ftoken" not in formatted

@@ -440,6 +440,26 @@ def test_host_logging_prepares_stderr_before_handlers(monkeypatch):
     assert order == ["prepare", "configure"]
 
 
+def test_stderr_setup_records_an_attribute_error(monkeypatch, caplog):
+    """A stderr object without reconfigure is logged with its traceback."""
+    # Arrange
+    from gitlab_security_mcp import server
+
+    failure = AttributeError("reconfigure refused")
+    monkeypatch.setattr(server, "_prepare_stderr", lambda: failure)
+    monkeypatch.setattr(server, "_configure_logging", lambda: None)
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+        server._install_host_logging()
+
+    # Assert
+    assert any(
+        record.exc_info is not None and record.exc_info[1] is failure
+        for record in caplog.records
+    )
+
+
 def test_stdio_server_logs_for_cursor_and_copilot(tmp_path):
     """Answer initialize from Cursor and VS Code Copilot and log on stderr."""
     # Arrange

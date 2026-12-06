@@ -2236,7 +2236,10 @@ findings and sets `truncated`. A success body over 8 MiB is rejected. Read
 requests retry transport failures and HTTP 429, 500, 502, 503, and 504 at most
 four times, waiting 1, 2, then 4 seconds. A `Retry-After` longer than 4 seconds
 fails on the first response. The false-positive dismissal is one request and is
-not retried. Pagination and per-finding pipeline provenance are retained.
+not retried. Report retrieval counts as an in-flight read and does not hold
+the client lock across those GitLab calls. Shutdown waits for in-flight reads
+and admitted dismissals before it closes an owned HTTP pool. Pagination and
+per-finding pipeline provenance are retained.
 Inspect `truncated` before treating a retrieval as complete; omitted findings
 were not verified or resolved.
 
@@ -4733,7 +4736,7 @@ checkout folder name when no project is known.
 | `.security-mcp/command-logs/*.stdout.log` / `*.stderr.log` | Full output for every allowed non-Git command, including Gradle `assemble` and runtime-version checks. In-memory previews retain the beginning and final summary; clipping a successful build preview does not fail validation. Job 7 zips these files and deletes checkout log copies. |
 | `.security-mcp/reports/<project>-unresolved-remediation.md` | Final unresolved table, including explicit rollback causes and build/test status, and every confirmed software-audit finding not selected for an AI fix (severity, location, problem, audit-report link). A blocked package shows `None eligible (blocked; advisory floor <version>)` as its target, never the rejected version. Archived and retained in the checkout. |
 | `~/softwareSecurityAuditReports/<project>_YYYY-MM-DDTHHMMSSZ_<checkout>.zip` | One ZIP per finished run containing every checkout `.log`/`.jsonl`, generated reports/state/progress/lint/helper files, any optional software-audit report, and redacted `server.log`. User policies and unknown files are excluded. Retries merge into the same ZIP, preserving earlier members. Stable checkout log copies are deleted only after archival succeeds; non-log copies remain. A log that changes while the ZIP is written aborts archival and keeps every checkout log; a `progress.json` or `run-state.json` rewrite by finishing background work does not, because those copies stay in the checkout. The temp spool stays until process exit. Tests use disposable destinations. The checkout token separates repositories with the same project name. |
-| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
+| Server stderr | Process log at INFO and above. Plain text on the MCP server's stderr, and the same redacted text in a process temp spool. Each line includes the source file and line of the logging call. Job 7 copies the spool lines written since that checkout's run claimed its owner lock into the run zip as `server.log`. The spool is not a home file and is removed when the process exits. |
 | `.security-mcp/lint-issues.json` | Informational lint baseline and completeness; qualification normally records an empty baseline without running pre-edit lint. A separate supported path can capture best-effort diagnostics. Never gates security fixes. |
 | `.security-mcp/lint-rules.json` | Rule inventory derived from the informational lint baseline, which can be empty. Not a configuration file or an acceptance gate. |
 | `.security-mcp/reports/<project>-security-remediation-report-*.md` | Human-readable findings, changes, validation and review evidence. |

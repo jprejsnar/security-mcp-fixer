@@ -284,8 +284,10 @@ class GitLabClient:
 
     The client keeps one HTTP connection pool for the life of the process.
     Call ``close`` when the server shuts down. An injected ``http`` client
-    is left for its owner to close. Approved dismissals can overlap across
-    distinct targets; the same target and client shutdown remain coordinated.
+    is left for its owner to close. Report retrieval and approved dismissals
+    do not hold the client lock across GitLab calls. Distinct dismissal
+    targets can overlap. Shutdown waits until in-flight reads and admitted
+    dismissals finish before it closes an owned HTTP pool.
     """
 
     def __init__(
@@ -311,6 +313,7 @@ class GitLabClient:
         self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
         self._active_dismissals = 0
+        self._active_reads = 0
         self._dismissal_locks: dict[str, tuple[threading.Lock, int]] = {}
 
     def close(self) -> None:
@@ -322,7 +325,9 @@ class GitLabClient:
                 self._idle.wait_for(lambda: self._closed)
                 return
             self._closing = True
-            self._idle.wait_for(lambda: self._active_dismissals == 0)
+            self._idle.wait_for(
+                lambda: self._active_dismissals == 0 and self._active_reads == 0
+            )
             try:
                 if self._owns_http:
                     self.http.close()
@@ -372,8 +377,14 @@ class GitLabClient:
         """
         with self._lock:
             if self._closed or self._closing:
-                return FetchResult(ok=False, error="GitLab client is closed")
+                return FetchResult(ok=False, error=_RAISE_GITLAB_CLIENT_IS_CLOSED)
+            self._active_reads += 1
+        try:
             return self._fetch(project_id)
+        finally:
+            with self._lock:
+                self._active_reads -= 1
+                self._idle.notify_all()
 
     def _fetch(self, project_id: str) -> FetchResult:
         """Validate inputs and contain request or normalization failures."""
