@@ -205,11 +205,10 @@ def _assess_fuzzing(finding, evidence, category):
         "Apply reviewed source and regression-test edits through the host only in "
         "the approved checkout, separately from dependency updates. This server's "
         "apply_minimal_fix cannot apply arbitrary application-code patches.",
-        "Rerun the identical reproduction and boundary/valid-input cases, lint, "
-        "production builds and dependency resolution. Do not execute unit/integration tests; "
-        "isolate and revert only offending package updates. Retain before/after evidence. "
+        "Rerun the identical reproduction, the new regression test, and the "
+        "boundary and valid-input cases. Retain before/after evidence. "
         "Keep the finding unresolved until those checks have passed; do not "
-        "fabricate evidence, dismiss GitLab findings, commit or push.",
+        "fabricate evidence, dismiss GitLab findings, commit, or push.",
     ]
     finding["fuzzingWorkflow"] = {
         "status": "REPRODUCTION_REQUIRED",

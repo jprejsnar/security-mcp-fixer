@@ -48,6 +48,11 @@ _RAISE_RECEIPT_CANDIDATE = (
     "Audit receipt for {} has an invalid {} candidate: each needs a line from 1 to "
     "{} and a note naming the behavior."
 )
+_RAISE_CANDIDATE_NEEDS_CALLER = (
+    "Audit receipt for {} has a {} candidate at line {} whose note does not cite "
+    "a caller. Name the reachable path, the input, and one caller as path:line "
+    "or as line N in this file."
+)
 _RAISE_RECEIPT_REJECTED_LEADS = (
     "Audit receipt for {} needs rejected_leads naming at least one checklist "
     "category and why its lead was rejected, or why none applied."
@@ -147,6 +152,34 @@ _SQL_SUFFIX = ".sql"
 # Stylesheets hold no input, I/O, or shared state, so a path word such as a
 # "patient-*" feature folder does not make them high risk ("Risk triage").
 _STYLE_SUFFIXES = (".css", ".scss", ".sass", ".less")
+# Build and generator manifests the preflight sends as numbered text.
+_GENERATOR_CONFIG_FILE_NAMES = frozenset(
+    {
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "libs.versions.toml",
+        "package.json",
+        "global.json",
+        "pyproject.toml",
+        "buf.yaml",
+        "buf.gen.yaml",
+        "buf.gen.yml",
+        "nswag.json",
+        "directory.build.props",
+        "directory.packages.props",
+        "directory.build.targets",
+        "openapi.yaml",
+        "openapi.yml",
+        "openapi.json",
+        "schema.graphql",
+        "schema.graphqls",
+    }
+)
+_GENERATOR_CONFIG_SUFFIXES = (".csproj", ".proto", ".graphql", ".graphqls")
+_GENERATOR_CONFIG_NAME_PREFIXES = ("openapi.", "openapi-")
 _NGINX = "nginx"
 _CONF_SUFFIX = ".conf"
 _LINE_CITATION = re.compile(r"\blines? (\d+)\b", re.IGNORECASE)
@@ -946,6 +979,10 @@ def _validate_receipt(
                 raise ValueError(
                     _RAISE_RECEIPT_CANDIDATE.format(name, category, line_count)
                 )
+            if not _check_citations(root, name, line_count, note, inventory):
+                raise ValueError(
+                    _RAISE_CANDIDATE_NEEDS_CALLER.format(name, category, line)
+                )
     rejected = str(review.get("rejected_leads") or "").lower()
     if not any(
         category in rejected or category.replace("_", " ") in rejected
@@ -1097,6 +1134,29 @@ def audit_candidate_notes(coverage: dict) -> list[dict]:
         if isinstance((review.get("checklist") or {}).get(category), list)
         for candidate in review["checklist"][category]
     ]
+
+
+def audit_rejected_leads(coverage: dict) -> list[dict]:
+    """Return each file's rejected leads so section 9 is not rebuilt from memory."""
+    return [
+        {"path": path, "rejected_leads": review["rejected_leads"]}
+        for path, review in sorted((coverage.get("reviews") or {}).items())
+        if str(review.get("rejected_leads") or "").strip()
+    ]
+
+
+def generator_config_paths(paths: list[str]) -> list[str]:
+    """Return inventory paths whose names are build or generator configuration."""
+    selected = []
+    for relative in paths:
+        name = relative.rsplit("/", 1)[-1].lower()
+        if (
+            name in _GENERATOR_CONFIG_FILE_NAMES
+            or name.endswith(_GENERATOR_CONFIG_SUFFIXES)
+            or name.startswith(_GENERATOR_CONFIG_NAME_PREFIXES)
+        ):
+            selected.append(relative)
+    return selected
 
 
 def audit_coverage_gaps(root: Path, coverage: dict) -> dict:

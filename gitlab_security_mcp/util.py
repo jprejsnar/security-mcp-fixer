@@ -170,6 +170,13 @@ _AI_TOKEN_AREA_REASONS = {
     "next_files": "Paths for the current batch.",
     "cited_source": "Cited source returned so the host does not reopen that file.",
     "candidate_notes": "Candidates collected for the audit report.",
+    "rejected_leads": (
+        "Rejected leads collected for the audit report. Sent with candidate_notes."
+    ),
+    "generator_sources": (
+        "Numbered generator-configuration text for the preflight. The host should "
+        "not open those files again."
+    ),
     "report_guide": (
         "Report-writing prompt sections, sent once with candidate_notes so the "
         "host does not recover the whole prompt."

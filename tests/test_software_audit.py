@@ -16,6 +16,7 @@ import pytest
 from mcp.types import ClientCapabilities
 
 from gitlab_security_mcp import server, workflow
+from gitlab_security_mcp.audit.delivery import remember_audit_sources
 from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
     REQUIRED_REPORT_SECTIONS,
@@ -1042,8 +1043,46 @@ def test_audit_batch_source_waits_for_preflight_and_skips_generated_files(tmp_pa
     # Assert
     assert "next_sources" not in before
     assert "generation_preflight_done=true" in before["generation_preflight"]
+    assert "generator_sources" not in before
     assert after["next_files"] == ["app.py"]
     assert after["next_sources"] == {"app.py": "1|x = 1"}
+
+
+def test_preflight_sends_generator_configuration_and_does_not_resend_it(tmp_path):
+    """Generator configuration arrives as numbered text, then is reused."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    root = engine.repo_root
+    (root / "package.json").write_text(
+        '{"scripts":{"gen":"openapi"}}\n', encoding="utf-8"
+    )
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    report = "report.md"
+    paths = ["app.py", "package.json"]
+
+    # Act
+    preflight = server._audit_batch_handoff(root, paths, preflight_done=False)
+    remembered = remember_audit_sources(
+        engine,
+        {**preflight, "output_path": report, "next_action": "preflight"},
+        allow_reuse=False,
+    )
+    review = server._audit_batch_handoff(root, paths, preflight_done=True)
+    reused = remember_audit_sources(
+        engine,
+        {**review, "output_path": report, "next_action": "review"},
+        allow_reuse=True,
+    )
+
+    # Assert
+    assert "next_sources" not in remembered
+    assert remembered["generator_sources"] == {
+        "package.json": '1|{"scripts":{"gen":"openapi"}}'
+    }
+    assert "app.py" not in remembered["generator_sources"]
+    assert reused["reuse_sources"] == ["package.json"]
+    assert "package.json" not in reused["next_sources"]
+    assert reused["next_sources"]["app.py"] == "1|x = 1"
 
 
 def test_audit_batch_names_forced_high_risk_files_before_the_receipt(tmp_path):
@@ -1669,6 +1708,10 @@ def test_audit_receipt_hash_is_computed_by_the_server(tmp_path):
             {"checklist_extra": {"locking": [{"line": 1, "note": " "}]}},
             "invalid locking candidate",
         ),
+        (
+            {"checklist_extra": {"locking": [{"line": 1, "note": "held across I/O"}]}},
+            "does not cite a caller",
+        ),
         ({"rejected_leads": "Looked fine."}, "rejected_leads"),
         ({"risk": None}, 'needs risk "high" or "standard"'),
         (
@@ -1710,7 +1753,7 @@ def test_high_risk_receipt_accepts_explained_none_or_candidates(tmp_path):
         ),
     )
     receipt["checklist"]["resource_lifetime"] = [
-        {"line": 2, "note": "file opened without a with block."}
+        {"line": 2, "note": "file opened without a with block; caller app.py:1"}
     ]
 
     # Act
@@ -1921,7 +1964,10 @@ def test_last_handoff_returns_every_candidate_line(tmp_path):
     coverage = audit_inventory(tmp_path)
     receipt = _receipt("app.py")
     receipt["checklist"]["iso8601_datetime"] = [
-        {"line": 2, "note": "startFrom uses a space-separated timestamp."}
+        {
+            "line": 2,
+            "note": "startFrom uses a space-separated timestamp; caller app.py:1",
+        }
     ]
     coverage = record_audit_coverage(tmp_path, coverage, [receipt], [])
 
@@ -1937,7 +1983,13 @@ def test_last_handoff_returns_every_candidate_line(tmp_path):
             "path": "app.py",
             "category": "iso8601_datetime",
             "line": 2,
-            "note": "startFrom uses a space-separated timestamp.",
+            "note": "startFrom uses a space-separated timestamp; caller app.py:1",
+        }
+    ]
+    assert handoff["rejected_leads"] == [
+        {
+            "path": "app.py",
+            "rejected_leads": "security: no external input reaches a sink in this file.",
         }
     ]
 
@@ -1999,7 +2051,9 @@ def test_audit_recovery_returns_candidate_notes_instead_of_every_receipt(
     engine = _engine(tmp_path / "checkout")
     (engine.repo_root / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
     receipt = _receipt("app.py")
-    receipt["checklist"]["general_defect"] = [{"line": 2, "note": "y is unused."}]
+    receipt["checklist"]["general_defect"] = [
+        {"line": 2, "note": "y is unused; caller app.py:1"}
+    ]
     coverage = record_audit_coverage(
         engine.repo_root, audit_inventory(engine.repo_root), [receipt], []
     )
@@ -2026,7 +2080,13 @@ def test_audit_recovery_returns_candidate_notes_instead_of_every_receipt(
             "path": "app.py",
             "category": "general_defect",
             "line": 2,
-            "note": "y is unused.",
+            "note": "y is unused; caller app.py:1",
+        }
+    ]
+    assert recovered["coverage"]["rejected_leads"] == [
+        {
+            "path": "app.py",
+            "rejected_leads": "security: no external input reaches a sink in this file.",
         }
     ]
     assert "reviews" in engine.state.software_audit["coverage"]
@@ -2151,7 +2211,9 @@ def test_report_guide_is_sent_once_and_notes_only_when_changed(tmp_path, monkeyp
         )
 
     changed = _receipt("app.py")
-    changed["checklist"]["general_defect"] = [{"line": 2, "note": "y is unused."}]
+    changed["checklist"]["general_defect"] = [
+        {"line": 2, "note": "y is unused; caller app.py:1"}
+    ]
 
     # Act
     final = progress(_receipt("app.py"))
@@ -2169,7 +2231,14 @@ def test_report_guide_is_sent_once_and_notes_only_when_changed(tmp_path, monkeyp
             "path": "app.py",
             "category": "general_defect",
             "line": 2,
-            "note": "y is unused.",
+            "note": "y is unused; caller app.py:1",
+        }
+    ]
+    assert "rejected_leads" not in resumed
+    assert updated["rejected_leads"] == [
+        {
+            "path": "app.py",
+            "rejected_leads": "security: no external input reaches a sink in this file.",
         }
     ]
 

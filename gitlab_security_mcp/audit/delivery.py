@@ -23,6 +23,7 @@ from gitlab_security_mcp.audit.software_audit import (
     audit_report_path,
     forced_high_risk,
     generated_paths,
+    generator_config_paths,
     persist_audit_draft,
     render_audit_prompt,
 )
@@ -52,7 +53,10 @@ _AUDIT_DELIVERY_KEYS = (
     _CANDIDATE_NOTES_SHA256,
 )
 _NEXT_SOURCES = "next_sources"
+_GENERATOR_SOURCES = "generator_sources"
+_READ_GENERATOR_LOCALLY = "read_generator_locally"
 _REUSE_SOURCES = "reuse_sources"
+_REPORT_NOTE_KEYS = ("candidate_notes", "rejected_leads")
 _READ_SOURCE_LOCALLY = "read_source_locally"
 _BLOCKED_SOURCE_PATHS = "blocked_source_paths"
 _REUSE_SOURCE_ACTION = "Use the unchanged numbered source in context for reuse_sources."
@@ -76,7 +80,13 @@ class AuditCandidateLine(BaseModel):
     """One candidate defect line the host found for a checklist category."""
 
     line: int = Field(ge=1, strict=True)
-    note: str = Field(min_length=1)
+    note: str = Field(
+        min_length=1,
+        description=(
+            "What happens on this line, for which input, and one caller cited as "
+            "path:line or line N."
+        ),
+    )
 
 
 class AuditFileReceipt(AuditReviewedFile):
@@ -310,14 +320,17 @@ def _deliver_report_notes_once(
             omitted = True
         else:
             saved[_REPORT_GUIDE_DELIVERED] = True
-    if "candidate_notes" in response:
+    if any(key in response for key in _REPORT_NOTE_KEYS):
+        payload = {key: response.get(key, []) for key in _REPORT_NOTE_KEYS}
         digest = hashlib.sha256(
-            mcp_server.json.dumps(response["candidate_notes"], sort_keys=True).encode(
-                "utf-8"
-            )
+            mcp_server.json.dumps(payload, sort_keys=True).encode("utf-8")
         ).hexdigest()
         if saved.get(_CANDIDATE_NOTES_SHA256) == digest:
-            response = {k: v for k, v in response.items() if k != "candidate_notes"}
+            response = {
+                key: value
+                for key, value in response.items()
+                if key not in _REPORT_NOTE_KEYS
+            }
             omitted = True
         else:
             saved[_CANDIDATE_NOTES_SHA256] = digest
@@ -518,10 +531,21 @@ def _audit_batch_handoff(
             break
     batch = _audit_batch(root, candidates)
     if not preflight_done:
-        return {
+        configs = generator_config_paths(remaining)
+        sources, blocked = _audit_sources(root, configs)
+        handoff: dict[str, Any] = {
             "next_files": batch,
             "generation_preflight": mcp_server._AUDIT_PREFLIGHT_REQUIRED,
         }
+        if sources:
+            handoff[_GENERATOR_SOURCES] = sources
+        if local := [
+            name for name in configs if name not in sources and name not in blocked
+        ]:
+            handoff[_READ_GENERATOR_LOCALLY] = local
+        if blocked:
+            handoff[_BLOCKED_SOURCE_PATHS] = blocked
+        return handoff
     sources, blocked = _audit_sources(root, batch)
     handoff: dict[str, Any] = {
         "next_files": batch,
@@ -546,19 +570,24 @@ def remember_audit_sources(
 ) -> dict[str, Any]:
     """Replace unchanged overlap with paths except during recovery."""
     sources = handoff.get(_NEXT_SOURCES)
-    if sources is None:
+    generator = handoff.get(_GENERATOR_SOURCES) or {}
+    if sources is None and not generator:
         return handoff
     destination = handoff.get("output_path")
     previous_destination, previous = engine._audit_inline_source_digests
     digests = {
         name: hashlib.sha256(text.encode("utf-8")).hexdigest()
-        for name, text in sources.items()
+        for name, text in {**(sources or {}), **generator}.items()
     }
-    engine._audit_inline_source_digests = (destination, digests)
+    stored = {**previous, **digests} if destination == previous_destination else digests
+    engine._audit_inline_source_digests = (destination, stored)
+    if sources is None:
+        return handoff
     reused = [
         name
         for name, digest in digests.items()
-        if allow_reuse
+        if name in sources
+        and allow_reuse
         and destination == previous_destination
         and previous.get(name) == digest
     ]
@@ -681,7 +710,10 @@ def _audit_review_handoff(
         **{key: value for key, value in handoff.items() if key != "next_files"},
         # Durable per-file notes: the report is written from these, not from memory.
         **(
-            {"candidate_notes": mcp_server.audit_candidate_notes(coverage)}
+            {
+                "candidate_notes": mcp_server.audit_candidate_notes(coverage),
+                "rejected_leads": mcp_server.audit_rejected_leads(coverage),
+            }
             if finished
             else {}
         ),
@@ -732,13 +764,11 @@ def _software_audit_result(
             "message": (
                 "Write the software audit markdown to output_path and nowhere else. "
                 "Follow audit_prompt exactly, including its selectable-findings section. "
-                "Do not change application code, tests, dependencies, CI, or GitLab. "
                 "Do not commit or push. "
-                "Do not read the output_path draft. Send "
-                "progress.generation_preflight_done=true before numbered source arrives, "
-                "and never open generated code. Review next_files from next_sources and "
-                "do not read those paths again. After the last batch, write output_path "
-                "once from candidate_notes and call "
+                "Send progress.generation_preflight_done=true before numbered source "
+                "arrives. Review next_files from next_sources and do not read those "
+                "paths again. After the last batch, write output_path once from "
+                "candidate_notes and call "
                 "choose_software_audit_action(repo_root=..., report_ready=True)."
             ),
         }
@@ -754,14 +784,20 @@ def _software_audit_result(
         _mark_prompt_delivered(engine)
     if result["status"] == "GENERATE_AUDIT_REPORT":
         # The batch source is returned, never saved in run state.
-        return {
-            **recorded,
-            "next_tool": _AUDIT_REVIEW_TOOL,
-            "next_action": mcp_server._AUDIT_START_PREFLIGHT,
-            **_audit_batch_handoff(
-                engine.repo_root, result["coverage"]["files"], preflight_done=False
-            ),
-        }
+        return remember_audit_sources(
+            engine,
+            {
+                **recorded,
+                "next_tool": _AUDIT_REVIEW_TOOL,
+                "next_action": mcp_server._AUDIT_START_PREFLIGHT,
+                **_audit_batch_handoff(
+                    engine.repo_root,
+                    result["coverage"]["files"],
+                    preflight_done=False,
+                ),
+            },
+            allow_reuse=False,
+        )
     return recorded
 
 

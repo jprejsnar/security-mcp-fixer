@@ -46,6 +46,7 @@ from gitlab_security_mcp.audit.software_audit import (
     audit_candidate_notes,
     audit_coverage_gaps,
     audit_inventory,
+    audit_rejected_leads,
     choice_labels,
     normalize_choice,
     project_file_name,
@@ -129,6 +130,7 @@ _SERVER_BRIDGE = (
     _workspace_checkout,
     asyncio,
     audit_candidate_notes,
+    audit_rejected_leads,
     audit_inventory,
     choice_labels,
     contain_for_lifetime,
@@ -361,7 +363,7 @@ Do not start a later job before it, combine package and source selections, or
 overlap jobs. Source-fix code_results leave validation empty. The server runs
 the production build and records it. Do not run that build or paste its log.
 A container-package recipe update uses status=applied_unverified and describes
-recipe validation. Never build container images locally. Failed attempts need
+recipe validation. Failed attempts need
 the real blocker. Empty validation is only for that source job.
 A fixed audit item's code_results include validation: the check that failed
 before the change and passed after it. Do not leave that validation empty, and
@@ -438,26 +440,24 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    each path. Only the standalone qualify_package_update tool may omit ecosystem,
    package, and target; it fills them from the selected plan.
 Call complete_security_run after each approved batch, even when every finding
-    is blocked or no fix is selected. Follow the returned next_tool. Source
-    selection follows false-positive review. Audit generation needs human consent.
+    is blocked or no fix is selected. Source selection follows false-positive
+    review. Audit generation needs human consent.
 If you cannot complete package review and no selection exists, call
     complete_security_run with defer_package_updates=true. Report the package
     blockers and continue to job 4; reading false-positive candidates does not
     open the human form or finish the run.
 If the human accepts the audit, the host scans the checkout; the server does
-   not. Follow the audit_prompt in that response and each later handoff. It is
-   the evidence bar, checklist, and report shape. Generate the complete report
-   before its fixes. Do not reuse a previous run's report or skip unreviewed
-   files. Do not stop at a generation request or skip that continuation.
+   not. Follow the audit_prompt from that response, including on later handoffs.
+   Generate the complete report before its fixes. Do not reuse a previous run's
+   report, skip unreviewed files, or stop before that continuation.
 If select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, do not
 edit or poll. Call choose_software_audit_action with repo_root only: it waits for
 the owned background work and returns its audit handoff to this active AI turn.
 Follow that result; otherwise a background choice cannot start a host AI scan.
-The Windows windows have no review deadline. In job 3 the server qualifies,
-applies and production-build validates selected package updates, then offers
-separate false-positive approvals. In job 5 it can apply selected documented
-Dockerfile, nginx or GitLab CI line fixes. Other source fixes are host-led.
-Never duplicate server-owned work while that handoff call waits.
+The Windows windows have no review deadline. After the selected package updates
+are validated, the server offers separate false-positive approvals. Job 5 can apply selected
+documented Dockerfile, nginx, or GitLab CI line fixes. Other source fixes are
+host-led. Do not repeat that server-owned work while the handoff waits.
 SOURCE_FIXES_REQUIRED returns only human-selected GitLab source findings.
 The host AI must implement those scoped code fixes, validate and call
 complete_security_run with outcomes before offering the general audit. Never treat a completed
@@ -471,7 +471,8 @@ policy checks pass. Never run unit/integration tests for package-only remediatio
 If a batch fails, isolate
 and revert offending updates while retaining passing updates. Missing tools are not success;
 an already-failing baseline requires explicit investigation, not a green claim.
-Do not modify source, unit tests or check scripts to make a package update pass.
+Do not modify source, unit tests, or check scripts, and do not weaken code or
+tests, to make an update pass.
 For Node, Gradle, and .NET edits, compare the approved versions with the final
 manifest, central version docs, resolved versions, and any applicable lockfile.
 Keep comments tied to the actual pin: cite the advisory and documented fixed
@@ -553,8 +554,7 @@ or open a merge request. When a response names a single waiting call as
 next_tool (for example after the false-positive window opens), make that one
 call and wait for it; it is not polling. Only the human form may dismiss a finding. Unknown
 reachability is not a false positive, and a missing CVE does not prove safety.
-Do not invent a version, a corporate approval, or a source patch. Do not weaken
-code or tests to make an update pass. Missing advisory data does not block a
+Do not invent a version, a corporate approval, or a source patch. Missing advisory data does not block a
 concrete GitLab package recommendation; failed validation rejects that fix.
 Fuzzing needs local reproduction and must not be replayed against the remote
 host. Copy final_summary_markdown once. Completed source review is not a
@@ -3253,12 +3253,21 @@ _AUDIT_START_PREFLIGHT = (
     "repo_root and the preflight result in progress; do not end the turn or "
     "call a report tool before review is complete."
 )
+_AUDIT_REVIEW_CONTRACT = (
+    "A candidate note names the reachable path, the input, and one caller as "
+    'path:line or line N. A high-risk "none" in a deep-review category cites '
+    "a real line in rejected_leads that rules it out."
+)
 _AUDIT_PREFLIGHT_REQUIRED = (
     "Source is withheld until the generation preflight is done, so generated code "
-    "never enters the prompt. Read each project's generator configuration, then call "
-    "choose_software_audit_action with progress.generation_preflight_done=true and "
-    "every generated output in progress.generated_exclusions. The next handoff "
-    "returns next_sources without generated files."
+    "never enters the prompt. Read generator configuration from generator_sources "
+    "(numbered <line>|<code>). Read each read_generator_locally path in bounded "
+    "sections. Do not open a file whose text is already there, and do not walk the "
+    "tree. Then call choose_software_audit_action with "
+    "progress.generation_preflight_done=true and every generated output in "
+    "progress.generated_exclusions. The next handoff returns next_sources without "
+    "generated files. A file already sent in generator_sources is listed in "
+    "reuse_sources instead of being sent again."
 )
 _LOG_AUDIT_SOURCES_UNREADABLE = (
     "Audit batch could not read %d inventory file(s) under %s as UTF-8; "
@@ -3267,10 +3276,15 @@ _LOG_AUDIT_SOURCES_UNREADABLE = (
 _AUDIT_HANDOFF_ACTION = (
     "Continue the read-only audit now; do not end the turn or ask the developer to "
     "type continue. Review next_files from next_sources (<line>|<code>) where supplied "
-    "and do not read those paths again. Open a caller, template, test, or contract outside the "
-    "batch when evidence needs it, and reopen a reviewed file when a new caller "
-    "depends on it. Submit one receipt per file in one call, using the audit prompt's "
-    "checklist, risk, rejected_leads, and phases. Checklist keys are not phases. "
+    "and do not read those paths again. Those paths are the next_files whose text "
+    "is already in next_sources. Open a caller, template, test, or contract outside "
+    "that text when evidence needs it, and reopen a reviewed file when a new caller "
+    "depends on it. "
+    + _AUDIT_REVIEW_CONTRACT
+    + " When a later caller depends on a reviewed file for a security or failure "
+    "decision, replace that file's receipt with the revised risk. Submit one "
+    "receipt per file in one call, using the audit prompt's checklist, risk, "
+    "rejected_leads, and phases. Checklist keys are not phases. "
     "Cite source lines for rejected deep-review leads on high-risk files. "
     "{reread}. The server returns "
     "candidate_notes and report_guide when remaining_file_count is zero. Complete a "
@@ -3284,8 +3298,12 @@ _AUDIT_HANDOFF_ACTION = (
 # first source batch, every resume, and the final handoff.
 _AUDIT_ROUTINE_ACTION = (
     "Continue now; do not end the turn. Review next_files under the audit rules and use next_tool "
-    "to submit all batch receipts together. After context loss, recover the prompt "
-    "with get_run_status(include_audit_details=True), then call next_tool with repo_root only."
+    "to submit all batch receipts together. "
+    + _AUDIT_REVIEW_CONTRACT
+    + " When a later caller depends on a reviewed file for a security or failure "
+    "decision, replace that file's receipt with the revised risk. After context "
+    "loss, recover the prompt with get_run_status(include_audit_details=True), then "
+    "call next_tool with repo_root only."
 )
 _AUDIT_RECEIPTS_REJECTED = (
     "The other receipts in this call were saved. Fix and resend only "
@@ -3302,8 +3320,8 @@ _AUDIT_REPORT_GUIDE_END = "## Guidelines for the auditor"
 
 
 _REPORT_NOTES_ALREADY_SENT = (
-    "Use the report_guide and candidate_notes already in context; they were sent "
-    "earlier and have not changed. Only after context loss call "
+    "Use the report_guide, candidate_notes, and rejected_leads already in context; "
+    "they were sent earlier and have not changed. Only after context loss call "
     "get_run_status(repo_root=..., include_audit_details=True)."
 )
 
@@ -3645,7 +3663,8 @@ async def choose_software_audit_action(
                     and not _prompt_pending(selected.state.software_audit),
                     audit_prompt=previous.get("audit_prompt"),
                 ),
-                allow_reuse=bool(details.files),
+                allow_reuse=bool(details.files)
+                or bool(details.generation_preflight_done),
             ),
         )
     if report_ready:
@@ -3832,8 +3851,10 @@ def _recovered_audit(audit: dict[str, Any]) -> dict[str, Any]:
     coverage = recovered.get("coverage")
     if isinstance(coverage, dict) and "reviews" in coverage:
         notes = audit_candidate_notes(coverage)
+        rejected = audit_rejected_leads(coverage)
         coverage["reviewed_file_count"] = len(coverage.pop("reviews"))
         coverage["candidate_notes"] = notes
+        coverage["rejected_leads"] = rejected
     return recovered
 
 

@@ -34,6 +34,10 @@ The con-dev-forms archive showed repeated documentation reads for linked finding
 
 The patient-web archive completed cleanly before Cursor supplied its turn token totals. Progress now explains when final counts arrive and does not display receipts timestamped before the workflow started. Cursor did not supply a reasoning count for this run.
 
+## 2026-12-07
+
+Session instructions state each package, container, and audit handoff rule once. The audit reads project AI rules that are not already in the conversation. A fuzzing reproduction reruns its regression test; it does not apply the package-update rollback rules. The software audit uses `coverage.files` and `next_sources` for manifests and container files instead of walking the tree again, and it still opens a caller that the batch text does not include. Every audit handoff repeats the same review contract: a candidate note cites one caller, and a high-risk `"none"` cites a real line. The report is written from `candidate_notes` and `rejected_leads`. The preflight sends generator-configuration text, and the threat model is written from the entry-point batch. The README opens with how the process is constructed, which frameworks it uses, and how it is installed and run. Dated release measurements stay in this file.
+
 ## 2026-12-06
 
 Eligible major package updates remain selectable with a severe warning to rebuild production and unit-test projects and rerun the full existing unit suite before keeping the update. Automated package validation and qualification remain unchanged.
