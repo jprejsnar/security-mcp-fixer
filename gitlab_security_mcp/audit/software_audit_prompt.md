@@ -97,7 +97,7 @@ The server serves batches folder by folder, not in phase order. Apply every phas
 4. `bounded_work`: subscriptions, transactions, HTTP clients, timers, retries, queues, caches, and growing collections. Trace cancellation and teardown, and concrete inputs that can cause repeated, multiplicative, or unbounded work or retention. A subscription tied to destroy, or an HTTP observable that completes, is not a leak. Static evidence can establish an unbounded path. Do not claim measured runaway CPU or memory, or its absence, without runtime evidence.
 5. `ui_siblings`: when UI behavior already has a sibling implementation, read that sibling before calling the other one wrong.
 
-A phase with no matching file is completed with a reason in `not_applicable_phases`. Phase names are not checklist keys: `bounded_work` goes in `phases`, and `resource_lifetime` goes in `checklist`.
+A phase with no matching file is completed with a reason in the `not_applicable_phases` object (phase name to reason). Omit that field when there are no exceptions. Phase names are not checklist keys: `bounded_work` goes in `phases`, and `resource_lifetime` goes in `checklist`.
 
 Stop tracing a path when it is unimplemented, and list it under Unfinished work. Do not stop the audit after the first implemented path.
 

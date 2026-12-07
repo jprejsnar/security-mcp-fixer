@@ -198,6 +198,49 @@ def test_native_audit_consent_survives_cancelled_host_wait_and_keeps_editor_aliv
     assert engine.state.software_audit["status"] == "GENERATE_AUDIT_REPORT"
 
 
+def test_live_audit_status_routes_to_preflight_and_shows_unresolved_finding(
+    tmp_path, monkeypatch
+):
+    """A status check after consent exposes the open finding and next action."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    workflow.start(engine)
+    while engine.state.workflow["current"] < workflow.JOB_AUDIT:
+        workflow.advance(engine)
+    (engine.repo_root / "app.py").write_text("value = 1\n", encoding="utf-8")
+    _record_human_audit(engine)
+    finding_id = "blocked-dependency"
+    reason = "No verified fixed release."
+    engine.state.findings = [
+        {"id": finding_id, "severity": "medium", "component": "example"}
+    ]
+    engine.state.no_solution = [{"id": finding_id, "reason": reason}]
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+
+    # Act
+    status = server.get_run_status(str(engine.repo_root))
+    deferral = asyncio.run(
+        server.complete_security_run(
+            _context(), str(engine.repo_root), defer_package_updates=True
+        )
+    ).structured_content
+
+    # Assert
+    assert status["next_tool"] == "choose_software_audit_action"
+    assert deferral["status"] == "PACKAGE_DEFERRAL_UNAVAILABLE"
+    assert deferral["next_tool"] == status["next_tool"]
+    assert "repo_root only" in status["next_action"]
+    assert "audit_prompt" not in status["software_audit"]
+    assert status["unresolved_gitlab"]["count"] == 1
+    (finding,) = status["unresolved_gitlab"]["findings"]
+    assert (finding["id"], finding["severity"], finding["reason"]) == (
+        finding_id,
+        "medium",
+        reason,
+    )
+    assert "progress" not in engine.state.software_audit
+
+
 def test_undelivered_audit_prompt_tells_the_developer_how_to_resume(tmp_path):
     """An approval that finished after the AI's turn ended asks for a chat message."""
     # Arrange
@@ -224,7 +267,7 @@ def test_undelivered_audit_prompt_tells_the_developer_how_to_resume(tmp_path):
     assert active is True
     assert task["status"] == "WAITING_FOR_HUMAN"
     assert "continue the gitlab-security run" in task["message"]
-    assert "complete_security_run" in task["message"]
+    assert "choose_software_audit_action" in task["message"]
 
 
 def test_interrupted_host_audit_consent_records_no_scan_instead_of_running(
@@ -825,6 +868,7 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
             for index, path in enumerate(paths[:140])
         },
         "completed_phases": ["entry_points"],
+        "generation_preflight_done": True,
         "generated_exclusions": [],
         "truncated": False,
     }
@@ -1018,6 +1062,7 @@ def test_audit_batch_names_forced_high_risk_files_before_the_receipt(tmp_path):
 
     # Assert
     assert forced["required_high_risk"] == {"src/proxy.conf.json": "proxy"}
+    assert "path:line" in forced["high_risk_receipt_guidance"]
     assert "required_high_risk" not in plain
 
 
@@ -1372,6 +1417,9 @@ def test_first_audit_response_keeps_the_prompt_and_later_reads_omit_it(
     assert first["coverage"]["files"] == ["app.java"]
     assert "audit_prompt" not in again and "coverage" not in again
     assert again["next_files"] == ["app.java"]
+    assert again["next_tool"] == first["next_tool"] == "choose_software_audit_action"
+    assert "generation_preflight" in again["next_action"]
+    assert "next_sources" not in again["next_action"] and "next_sources" not in again
     assert "audit_prompt" not in audit and "coverage" not in audit
     assert "already delivered" in audit["message"]
     assert recovered["audit_prompt"] == first["audit_prompt"]
@@ -1411,7 +1459,7 @@ def test_status_poll_does_not_consume_the_first_prompt_delivery(tmp_path, monkey
     pending_after_poll = engine.state.software_audit.get("prompt_delivered")
     first = asyncio.run(server.complete_security_run(_context(), str(engine.repo_root)))
     second = asyncio.run(
-        server.complete_security_run(_context(), str(engine.repo_root))
+        server.generate_local_report(_context(), str(engine.repo_root))
     )
 
     # Assert
@@ -1426,6 +1474,8 @@ def test_status_poll_does_not_consume_the_first_prompt_delivery(tmp_path, monkey
     assert "Follow audit_prompt exactly" in first.structured_content["message"]
     assert engine.state.software_audit["prompt_delivered"] is True
     assert "audit_prompt" not in second.structured_content
+    assert second.structured_content["next_tool"] == "choose_software_audit_action"
+    assert "repo_root only" in second.structured_content["next_action"]
 
 
 def test_failed_prompt_delivery_save_can_be_retried(tmp_path, monkeypatch):
@@ -1761,6 +1811,64 @@ def test_guard_citations_in_other_files_and_host_ports_are_accepted(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("name", "cited"),
+    [
+        (".gitlab-ci.yml", ".gitlab-ci.yml"),
+        (".gitlab-ci.yml", "./.gitlab-ci.yml"),
+        ("frontend/.docker/Dockerfile", "frontend/.docker/Dockerfile"),
+    ],
+)
+def test_high_risk_receipts_accept_ci_and_dockerfile_path_citations(
+    tmp_path, name, cited
+):
+    """Accept a real line in a dotfile or extensionless Dockerfile, not a fake one."""
+    # Arrange
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# Work limit\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    leads = (
+        "security, concurrency, resource_lifetime, exception_handling, "
+        "error_handling: guard at "
+    )
+    receipt = _receipt(name, risk="high", rejected_leads=f"{leads}{cited}:1")
+
+    # Act
+    accepted = record_audit_coverage(tmp_path, coverage, [receipt], [])
+    receipt["rejected_leads"] = f"{leads}{cited}:2"
+    with pytest.raises(ValueError, match="not a line"):
+        record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert name in accepted["reviews"]
+
+
+def test_empty_high_risk_file_requires_citation_from_a_real_caller(tmp_path):
+    """Reject a fabricated line in an empty file and accept a real reference."""
+    # Arrange
+    name = "proxy.conf.json"
+    (tmp_path / name).touch()
+    (tmp_path / "config.json").write_text(
+        '{"proxyConfig": "proxy.conf.json"}\n', encoding="utf-8"
+    )
+    coverage = audit_inventory(tmp_path)
+    leads = (
+        "security, concurrency, resource_lifetime, exception_handling, "
+        "error_handling: empty proxy configuration referenced at "
+    )
+    receipt = _receipt(name, risk="high", rejected_leads=leads + "line 1.")
+
+    # Act
+    with pytest.raises(ValueError, match="file has no lines"):
+        record_audit_coverage(tmp_path, coverage, [receipt], [])
+    receipt["rejected_leads"] = leads + "config.json:1."
+    result = record_audit_coverage(tmp_path, coverage, [receipt], [])
+
+    # Assert
+    assert name in result["reviews"]
+
+
+@pytest.mark.parametrize(
     ("name", "kept"),
     [
         ("Dockerfile", True),
@@ -1850,6 +1958,7 @@ def test_routine_handoff_is_short_and_last_handoff_carries_the_report_guide(
         tmp_path, deepcopy(coverage), [_receipt("b.py")], []
     )
     coverage["generated_exclusions"] = [exclusion]
+    coverage["generation_preflight_done"] = True
     status = {"status": "AUDIT_IN_PROGRESS"}
 
     # Act
@@ -2157,6 +2266,7 @@ def test_progress_draft_is_persisted_but_cannot_be_accepted_as_a_finished_report
                     )
                 ],
                 "completed_phases": sorted(REVIEW_PHASES),
+                "not_applicable_phases": [],
             },
         )
     )
@@ -2260,6 +2370,7 @@ def test_scan_progress_then_report_ready_opens_the_exact_report(tmp_path, monkey
                 "message": "Read controller and caller",
                 "reviewed_files": 2,
                 "total_files": 4,
+                "generation_preflight_done": True,
             },
         )
         assert progress["progress"]["reviewed_files"] == 2
@@ -2610,6 +2721,7 @@ def test_fix_choice_requires_selectable_findings(tmp_path, monkeypatch):
     assert refused["status"] == "HUMAN_FORM_REQUIRED"
     assert unchanged == "AUDIT_REPORT_GENERATED"
     assert listed["status"] == "ITEMS_REQUIRED"
+    assert "`No selectable findings.`" in listed["message"]
     assert "Do not invent items" in listed["message"]
 
 

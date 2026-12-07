@@ -245,6 +245,30 @@ def _validation_caveats(state: RunState) -> list[dict]:
     return caveats
 
 
+_UNRESOLVED_PREVIEW_LIMIT = 10
+_UNRESOLVED_PREVIEW_FIELDS = (
+    "id",
+    "severity",
+    "title",
+    "component",
+    "decision",
+    "reason",
+)
+
+
+def unresolved_preview(state: RunState) -> dict:
+    """Summarize unresolved issues before the final report is available."""
+    unresolved = _unresolved_issues(state)
+    return {
+        "count": len(unresolved),
+        "findings": [
+            {key: item[key] for key in _UNRESOLVED_PREVIEW_FIELDS}
+            for item in unresolved[:_UNRESOLVED_PREVIEW_LIMIT]
+        ],
+        "truncated": len(unresolved) > _UNRESOLVED_PREVIEW_LIMIT,
+    }
+
+
 def _unresolved_issues(state: RunState) -> list[dict]:
     """Collect unique unresolved findings using the latest fix outcomes."""
     reasons = {

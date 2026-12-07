@@ -1428,11 +1428,20 @@ oversized and non-UTF-8 files, the host reads the whole file in bounded
 sections. It reports `blocked_source_paths` without following paths outside
 the checkout or submitting receipts for them. A batch path whose name or
 path words force `risk: "high"` (see the audit prompt's "Risk triage") is named
-in `required_high_risk` with that reason, so its receipt is not rejected for
-its risk. It still opens callers,
+in `required_high_risk` with that reason and citation guidance. Empty high-risk
+files have no local lines to cite; use an actual caller or configuration
+reference. `path:line` citations support CI dotfiles and Dockerfiles without
+extensions. The host still opens callers,
 templates, tests, and configuration outside the batch whenever a candidate's
 evidence needs them.
-Before that, handoffs carry a `generation_preflight` notice instead of source.
+Before that, handoffs point to `generation_preflight` as the only next action
+and identify the audit tool in `next_tool`. If a report tool is called while
+the audit is active, it redirects to the same audit instead of starting a report.
+During the audit job, `get_run_status` previews up to ten unresolved GitLab
+findings before the final report exists. During active review it also returns
+the next audit tool without resending the prompt. If preflight has not arrived
+after a minute, progress distinguishes that wait from a server outage and
+points the developer to the existing audit in chat.
 Each batch file is rechecked for generated markers just before it is sent.
 Routine partial submissions list unchanged overlap as `reuse_sources` rather
 than resending it. The server keeps only the last batch's inline source hashes
@@ -1571,7 +1580,8 @@ harness** `PostToolUse`/`Stop` hooks bind continuation to the session that actua
 used the live audit tool. Saved run state alone cannot start continuation or
 approve a scan/fix. A new user prompt, cancellation, error, human selection, or
 completed report is not overridden. Only a failure of the audit tools
-(`choose_software_audit_action`, `complete_security_run`) ends continuation;
+(`choose_software_audit_action`, `complete_security_run`, or its
+`generate_local_report` alias) ends continuation;
 Cursor's `postToolUseFailure` also fires for unrelated tools such as a failed
 shell read, and those failures no longer pause the audit. A turn that ends
 without a new review receipt, phase, or report content is continued up to two
@@ -4000,8 +4010,9 @@ tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
 one). That line always shows **AI tokens**, with billed and reasoning counts
 marked "not reported" until available. Cache read and cache write follow when
-the hook sent them. The view does not show counts timestamped before the current
-workflow started. It explains that final counts arrive after the agent turn ends,
+the hook sent them. The view, archived progress snapshot, and server token
+logs exclude checkout receipts timestamped before the current workflow started.
+The view explains that final counts arrive after the agent turn ends,
 if the host supplies them. On Windows, the hook normalizes Cursor's slash-prefixed
 drive paths, and the view can recover matching receipts stored under the older
 malformed key. The run ZIP is finalized by the last MCP call, so it

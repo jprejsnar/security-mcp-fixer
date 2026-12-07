@@ -419,6 +419,12 @@ async def _progress_middleware(
             )
         )
         if isinstance(payload, dict):
+            if (
+                status == _COMPLETED_WORKFLOW_STATUS
+                and isinstance(summary := payload.get("message"), str)
+                and summary
+            ):
+                latest = summary
             audit = payload.get("software_audit") or {}
             review = payload.get("false_positive_review") or {}
             if (

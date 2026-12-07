@@ -74,6 +74,11 @@ _RAISE_BAD_CITATION = (
     "Audit receipt for {} cites {}, which is not a line in this checkout. Cite "
     "only lines you read."
 )
+_RAISE_EMPTY_FILE_CITATION = (
+    "Audit receipt for {} cites {}, but this file has no lines. Cite an "
+    "actual caller or configuration reference as path:line in rejected_leads."
+)
+NO_SELECTABLE_FINDINGS = "No selectable findings."
 # Path words that mark trust boundaries, data access, shared state, or PHI.
 HIGH_RISK_WORDS = frozenset(
     {
@@ -145,7 +150,8 @@ _STYLE_SUFFIXES = (".css", ".scss", ".sass", ".less")
 _NGINX = "nginx"
 _CONF_SUFFIX = ".conf"
 _LINE_CITATION = re.compile(r"\blines? (\d+)\b", re.IGNORECASE)
-_FILE_CITATION = re.compile(r"([\w./-]+\.[A-Za-z0-9]+):(\d+)\b")
+_FILE_CITATION = re.compile(r"([\w./-]+):(\d+)\b")
+_CITATION_CHECKOUT_PREFIX = "./"
 # On a high-risk file, "none" in these categories must be justified, not assumed.
 DEEP_REVIEW_CATEGORIES = (
     "security",
@@ -863,24 +869,42 @@ def _check_citations(
     for match in _LINE_CITATION.finditer(text):
         found += 1
         if not 1 <= int(match.group(1)) <= own_lines:
-            raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
+            error = _RAISE_BAD_CITATION if own_lines else _RAISE_EMPTY_FILE_CITATION
+            raise ValueError(error.format(name, match.group(0)))
+    line_counts: dict[Path, int] = {}
     for match in _FILE_CITATION.finditer(text):
-        cited, line = match.group(1).lstrip("./"), int(match.group(2))
+        cited = match.group(1).removeprefix(_CITATION_CHECKOUT_PREFIX)
+        line = int(match.group(2))
         # Skip host:port and other dotted names that are not source files.
         if Path(cited).suffix.lower() not in _SOURCE_SUFFIXES and not (
             _CONTAINER_FILE.fullmatch(cited.rsplit("/", 1)[-1])
         ):
             continue
         found += 1
-        paths = [
-            candidate
-            for candidate in inventory
-            if candidate == cited or candidate.endswith("/" + cited)
-        ]
+        if cited == name:
+            if 1 <= line <= own_lines:
+                continue
+            raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
         direct = resolve_inside(root, cited)
-        if not paths and direct is not None and direct.is_file():
-            paths = [cited]
-        if not any(1 <= line <= _line_count(root / candidate) for candidate in paths):
+        if direct is None:
+            raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
+        paths = (
+            (direct,)
+            if direct.is_file()
+            else (
+                resolve_inside(root, candidate)
+                for candidate in inventory
+                if candidate.endswith("/" + cited)
+            )
+        )
+        for path in paths:
+            if path is None or not path.is_file():
+                continue
+            if path not in line_counts:
+                line_counts[path] = _line_count(path)
+            if 1 <= line <= line_counts[path]:
+                break
+        else:
             raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
     return found
 
@@ -1258,7 +1282,7 @@ def audit_has_no_findings(text: str) -> bool:
                 break
             if line:
                 content.append(line)
-    return content == ["No selectable findings."]
+    return content == [NO_SELECTABLE_FINDINGS]
 
 
 def choice_labels() -> list[dict[str, str]]:

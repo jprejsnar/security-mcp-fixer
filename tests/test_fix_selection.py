@@ -993,7 +993,17 @@ def test_final_tool_token_record_is_included_in_the_same_archive(
     # Arrange
     import zipfile
 
-    engine = _ordered_engine(tmp_path, monkeypatch, job=7)
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+    from gitlab_security_mcp.util import mark_server_log_start
+
+    engine = _ordered_engine(tmp_path, monkeypatch, job=6)
+    engine.state.software_audit = {"status": "DONE"}
+    monkeypatch.setattr(server, "_engines", {tmp_path.resolve(): engine})
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    record_model_usage({"input_tokens": 30, "cwd": str(tmp_path)})
+    mark_server_log_start(tmp_path)
     monkeypatch.setattr(engine, "generate_local_report", Mock(return_value={}))
     context = SimpleNamespace(
         method=_TOOLS_CALL_METHOD,
@@ -1017,11 +1027,20 @@ def test_final_tool_token_record_is_included_in_the_same_archive(
     assert len(list(isolated_log_archives.glob(_LOG_ARCHIVE_GLOB))) == 1
     with zipfile.ZipFile(archive["path"]) as zipped:
         lines = zipped.read(_ARCHIVED_SERVER_LOG).decode("utf-8").splitlines()
+        snapshot = json.loads(zipped.read("progress.json"))
+        state = json.loads(zipped.read("run-state.json"))
     assert any(
         '"event": "' + _AI_TOKEN_LOG_EVENT + '"' in line
         and '"task": "' + _COMPLETION_TOOL_NAME + '"' in line
+        and '"billed_tokens": null' in line
         for line in lines
     )
+    assert "model_usage" not in snapshot
+    task = next(
+        item for item in snapshot["tasks"] if item["label"] == _COMPLETION_TOOL_NAME
+    )
+    assert task["message"] == result.structured_content["message"]
+    assert "audit skipped" in state["workflow"]["jobs"][-2]["message"]
 
 
 def test_final_tool_archive_failure_is_reported_and_not_cached_as_success(

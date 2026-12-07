@@ -66,7 +66,6 @@ def test_owned_audit_continues_and_preserves_receipts_and_native_output(audit, h
         message = first["hookSpecificOutput"]["reason"]
     assert "live in-memory handoff" in message
     assert "non-generated" in message
-    assert str(report) in message.replace("\\\\", "\\")
     assert "INCOMPLETE" in report.read_text(encoding="utf-8")
     assert state_path.read_bytes() == before
 
@@ -95,6 +94,27 @@ def test_a_turn_without_new_receipts_is_retried_a_bounded_number_of_times(audit)
     assert binding["active"] is False
     assert binding["last_stop"]["status"] == "completed"
     assert "T" in binding["last_stop"]["at"]
+
+
+def test_report_alias_continues_audit_and_preflight_counts_as_progress(audit):
+    """Bind the legacy report tool and don't charge a real preflight against stalls."""
+    # Arrange
+    state_path, state, _, payload = audit
+    payload["tool_name"] = "MCP:generate_local_report"
+    handle_event("cursor", "post", payload)
+    handle_event("cursor", "stop", payload)
+    state["software_audit"]["coverage"]["generation_preflight_done"] = True
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    # Act
+    reply = handle_event("cursor", "stop", payload)
+
+    # Assert
+    assert "choose_software_audit_action" in reply["followup_message"]
+    binding = json.loads(
+        next(Path.home().rglob("audit-hosts/*.json")).read_text(encoding="utf-8")
+    )
+    assert binding["stalls"] == 0
 
 
 def test_an_unrelated_tool_failure_does_not_stop_the_continuation(audit):
@@ -357,7 +377,7 @@ def test_host_differences_come_only_from_its_profile(audit, host):
     # Arrange
     from gitlab_security_mcp.audit.host import _MAX_CONTINUATIONS, HOSTS, _continuation
 
-    _, _, report, payload = audit
+    _, _, _, payload = audit
     root = Path(payload["cwd"]).resolve()
     handle_event(host, "post", payload)
     profile = HOSTS[host]
@@ -366,13 +386,12 @@ def test_host_differences_come_only_from_its_profile(audit, host):
     reply = handle_event(host, "stop", payload)
 
     # Assert
-    message = _continuation(root, report)
+    message = _continuation(root)
     assert reply == profile.reply(message)
     assert "choose_software_audit_action" in message
     for rule in (
         "run prechecks or create another run",
-        "generator configuration and exclude all generated outputs",
-        "finish every file/phase",
+        "follow its live in-memory handoff",
         "fix only checked items",
         "Do not commit or push",
     ):

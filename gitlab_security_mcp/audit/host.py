@@ -44,7 +44,12 @@ _MAX_CONTINUATIONS = 24
 # A turn can end mid-file before a new receipt is written; allow a few retries
 # without progress before treating the host as blocked.
 _MAX_STALLED_CONTINUATIONS = 2
-_AUDIT_TOOLS = ("choose_software_audit_action", "complete_security_run")
+_AUDIT_TOOLS = (
+    "choose_software_audit_action",
+    "complete_security_run",
+    "generate_local_report",
+)
+_GENERATION_PREFLIGHT_KEY = "generation_preflight_done"
 _STOP_COMPLETED = "completed"
 _HOOK_TIMEOUT_SECONDS = 15
 # Workflow job 6 is the software audit.
@@ -164,6 +169,7 @@ def _fingerprint(coverage: dict, report_text: str) -> str:
             name: item["sha256"] for name, item in coverage.get("reviews", {}).items()
         },
         "phases": sorted(coverage.get("completed_phases", [])),
+        _GENERATION_PREFLIGHT_KEY: bool(coverage.get(_GENERATION_PREFLIGHT_KEY)),
         "report": None
         if audit_report_is_draft(report_text)
         else hashlib.sha256(report_text.encode()).hexdigest(),
@@ -171,25 +177,16 @@ def _fingerprint(coverage: dict, report_text: str) -> str:
     return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
-def _continuation(root: Path, report: Path) -> str:
+def _continuation(root: Path) -> str:
     """Return the per-turn instruction resent on every continuation."""
     return (
         f"{_PREFIX} Continue the EXISTING approved audit; do not ask the developer "
         "to type continue. First call choose_software_audit_action with repo_root="
         f"{json.dumps(str(root))} only, and follow its live in-memory handoff. "
         "Saved JSON is not authorization. Do not restart MCP, run prechecks or "
-        "create another run. Preserve existing receipts and review only remaining "
-        "non-generated first-party inputs. Inspect each project's generator "
-        "configuration and exclude all generated outputs before implementation review. "
-        "Review the returned next_files with a per-category checklist receipt each, "
-        "opening callers outside the batch when evidence needs them; do not read the "
-        "draft. Then finish every file/phase, write the findings once from the "
-        f"returned candidate_notes to {json.dumps(str(report))}, replacing the marked "
-        "INCOMPLETE draft, and call "
-        "report_ready=True to open the real unchecked findings window. "
-        "Do not change source, tests, dependencies or configuration before human "
-        "fix selection. Once the developer selects, follow that live MCP handoff "
-        "and fix only checked items. Do not commit or push."
+        "create another run. Review only remaining non-generated inputs. "
+        "Make no edits before human fix selection; fix only checked items. "
+        "Do not commit or push."
     )
 
 
@@ -301,7 +298,7 @@ def handle_event(host: str, event: str, payload: dict) -> dict:
             "stalls": stalls,
         },
     )
-    return profile.reply(_continuation(root, report))
+    return profile.reply(_continuation(root))
 
 
 _HOOK_PATH_UNSAFE = re.compile(r"[\x00-\x1f'`]")

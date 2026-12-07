@@ -24,6 +24,7 @@ from gitlab_security_mcp.util import (
     atomic_write_text,
     cross_process_lock,
     log_unexpected,
+    run_started_at,
 )
 
 logger = logging.getLogger("gitlab_security_mcp")
@@ -400,7 +401,7 @@ def record_model_usage(payload: dict) -> dict | None:
 
 def host_usage_for_log(root: Path | None = None) -> dict[str, int | None]:
     """Return one checkout's host counts, with nulls when that checkout has not reported."""
-    usage = latest_model_usage(root) or {}
+    usage = current_run_model_usage(root) or {}
     return {field: usage.get(field) for field in _COUNT_FIELDS}
 
 
@@ -443,6 +444,25 @@ def latest_model_usage(root: Path | None = None) -> dict | None:
         log_unexpected(exc, _OPERATION_MODEL_USAGE)
         return None
     return store.get(_path_key(resolved))
+
+
+def current_run_model_usage(root: Path | None) -> dict | None:
+    """Exclude receipts recorded before the checkout's current run."""
+    usage = latest_model_usage(root)
+    started = run_started_at(root) if root is not None else None
+    if usage is None or started is None:
+        return usage
+    recorded = usage.get(_RECORDED_AT)
+    if not isinstance(recorded, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(recorded)
+    except ValueError as exc:
+        log_unexpected(exc, _OPERATION_MODEL_USAGE)
+        return None
+    if stamp.tzinfo is None or stamp < started:
+        return None
+    return usage
 
 
 def _stored_usage(payload: dict) -> dict | None:

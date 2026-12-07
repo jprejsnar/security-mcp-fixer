@@ -9,10 +9,11 @@ import hashlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, WithJsonSchema
+from pydantic import BaseModel, Field, WithJsonSchema, field_validator
 
 from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
+    NO_SELECTABLE_FINDINGS,
     REVIEW_PHASES,
     audit_fix_rules,
     audit_format_issues,
@@ -29,6 +30,18 @@ from gitlab_security_mcp.engine import Engine
 from gitlab_security_mcp.util import read_bounded, resolve_inside
 
 _PROMPT_DELIVERED = "prompt_delivered"
+_AUDIT_REVIEW_TOOL = "choose_software_audit_action"
+_PHASE_REASON_FIELD = "not_applicable_phases"
+_HIGH_RISK_CITATION_GUIDANCE = (
+    'For high-risk "none" verdicts in deep-review categories, cite a real guard '
+    "line in rejected_leads. If a file has no lines, cite the real caller or "
+    "configuration reference as path:line, not a line in the empty file."
+)
+_AUDIT_REVIEW_STATUSES = {
+    "GENERATE_AUDIT_REPORT",
+    "AUDIT_IN_PROGRESS",
+    "AUDIT_INCOMPLETE",
+}
 _FIX_RULES_DELIVERED = "fix_rules_delivered"
 _REPORT_GUIDE_DELIVERED = "report_guide_delivered"
 _CANDIDATE_NOTES_SHA256 = "candidate_notes_sha256"
@@ -131,8 +144,14 @@ class SoftwareAuditProgress(BaseModel):
     completed_phases: list[str] = Field(default_factory=list)
     not_applicable_phases: dict[str, str] = Field(
         default_factory=dict,
-        description="Phase name to the reason it does not apply to this checkout.",
+        description="Object mapping phase names to reasons; omit if every phase applies.",
     )
+
+    @field_validator(_PHASE_REASON_FIELD, mode="before")
+    @classmethod
+    def _empty_phase_reasons(cls, value: object) -> object:
+        """Treat an empty array as omission, not as a phase waiver."""
+        return {} if value == [] else value
 
 
 def _audit_revision(engine: Engine) -> str:
@@ -218,8 +237,7 @@ def _prompt_pending(audit: dict[str, Any]) -> bool:
     """Return whether the host has not yet received this scan's prompt and inventory."""
     return (
         not audit.get(_PROMPT_DELIVERED)
-        and audit.get("status")
-        in {"GENERATE_AUDIT_REPORT", "AUDIT_IN_PROGRESS", "AUDIT_INCOMPLETE"}
+        and audit.get("status") in _AUDIT_REVIEW_STATUSES
         and "audit_prompt" in audit
     )
 
@@ -314,11 +332,22 @@ def _deliver_report_notes_once(
     return response
 
 
+def audit_resume_route(audit: dict[str, Any]) -> dict[str, str]:
+    """Point active read-only audits to the existing handoff without sending it."""
+    from gitlab_security_mcp import server as mcp_server
+
+    if audit.get("status") not in _AUDIT_REVIEW_STATUSES:
+        return {}
+    return {
+        "next_tool": _AUDIT_REVIEW_TOOL,
+        "next_action": mcp_server._AUDIT_REQUEST_HANDOFF,
+    }
+
+
 def _deliver_compact_audit(engine: Engine, audit: dict[str, Any]) -> dict[str, Any]:
     """Return a compact audit, including the prompt when the host has not received it."""
-    return _deliver_fix_rules(
-        engine, _first_prompt_delivery(engine, _compact_audit(audit))
-    )
+    compact = {**_compact_audit(audit), **audit_resume_route(audit)}
+    return _deliver_fix_rules(engine, _first_prompt_delivery(engine, compact))
 
 
 def _deliver_fix_rules(engine: Engine, response: dict[str, Any]) -> dict[str, Any]:
@@ -508,6 +537,7 @@ def _audit_batch_handoff(
     }
     if forced:
         handoff["required_high_risk"] = forced
+        handoff["high_risk_receipt_guidance"] = _HIGH_RISK_CITATION_GUIDANCE
     return handoff
 
 
@@ -636,10 +666,15 @@ def _audit_review_handoff(
                 if coverage.get("files")
                 else [],
                 "context_recovery_tool": "get_run_status",
-                "next_action": mcp_server._AUDIT_ROUTINE_ACTION
-                if routine
-                else mcp_server._AUDIT_HANDOFF_ACTION.format(
-                    reread=mcp_server._REREAD_SAVED_PROMPT
+                "next_tool": _AUDIT_REVIEW_TOOL,
+                "next_action": (
+                    f"{mcp_server._AUDIT_START_PREFLIGHT} {mcp_server._REREAD_SAVED_PROMPT}."
+                    if "generation_preflight" in handoff and not finished
+                    else mcp_server._AUDIT_ROUTINE_ACTION
+                    if routine
+                    else mcp_server._AUDIT_HANDOFF_ACTION.format(
+                        reread=mcp_server._REREAD_SAVED_PROMPT
+                    )
                 ),
             }
         ),
@@ -721,6 +756,8 @@ def _software_audit_result(
         # The batch source is returned, never saved in run state.
         return {
             **recorded,
+            "next_tool": _AUDIT_REVIEW_TOOL,
+            "next_action": mcp_server._AUDIT_START_PREFLIGHT,
             **_audit_batch_handoff(
                 engine.repo_root, result["coverage"]["files"], preflight_done=False
             ),
@@ -773,8 +810,9 @@ def _audit_fix_from_report(
             "choice": "fix_from_report",
             "report_path": str(report),
             "message": (
-                "The report has no selectable-findings lines. Regenerate it with one "
-                "`- ID | severity | location | problem` line per finding. "
+                "Correct only the selectable-findings section: use one "
+                "`- ID | severity | location | problem` line per finding, or exactly "
+                f"`{NO_SELECTABLE_FINDINGS}` if none were confirmed. "
                 "Do not invent items and do not change code."
             ),
         }

@@ -78,11 +78,13 @@ def test_progress_snapshot_carries_host_model_usage(tmp_path, monkeypatch):
     """The progress file keeps the host's billed and reasoning counts."""
     # Arrange
     from gitlab_security_mcp.progress.model_usage import record_model_usage
+    from gitlab_security_mcp.util import mark_server_log_start
 
     monkeypatch.setenv(
         "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
     )
     checkout = tmp_path / "checkout"
+    mark_server_log_start(checkout)
     record_model_usage(
         {
             "input_tokens": 10,

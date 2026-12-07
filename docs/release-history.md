@@ -4,6 +4,16 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-07
 
+The task-executor-host archive exposed false audit receipt rejections for valid CI dotfile citations and unrecognized extensionless Dockerfile citations. Citation validation now preserves leading dots and checks container file lines without reopening the reviewed file or rereading the same source for repeated citations in one receipt.
+
+The completed task-executor-host archive included a previous run's token receipt. Progress snapshots and token logs now omit receipts older than the checkout's run boundary. Final tool progress uses the completion message, and a skipped software audit is labeled as skipped.
+
+The completed task-executor-host run exposed avoidable audit retries. Review handoffs now explain high-risk citations for empty files, a zero-entry phase array is treated as omission rather than a waiver, and report correction gives the explicit zero-findings form. Out-of-stage package deferral points back to the approved audit without changing the job.
+
+Live audit status now names the next audit tool and previews unresolved GitLab findings while the final report is pending. The progress heartbeat identifies missing host preflight instead of only reporting that the approved audit is idle.
+
+Active audit handoffs now route report calls back to the same approved audit and give preflight-only instructions until source review can begin. Opt-in continuation hooks recognize the legacy report alias, count completed preflight as progress, and defer detailed review instructions to the live handoff instead of repeating them.
+
 The screenshot-runners archive showed large numbered-source responses. Audit handoffs now cap inline numbered text at 60,000 UTF-8 bytes, require bounded local reads for oversized files, and refer to unchanged source after partial receipt submissions. An explicit resume can replay the current batch when host context is lost.
 
 Fix selection now discovers checkout-owned AI guardrails, asks the host to review them before human approval, and blocks server-managed edits when the reviewed rules change. Source and audit edit handoffs include a path-only inventory instead of copying rule text into tool results.

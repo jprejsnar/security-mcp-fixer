@@ -167,9 +167,9 @@ def _write_or_defer(root: Path, *, urgent: bool) -> bool:
         sort_keys=True,
     )
     last_time, last_body = _written.get(root, (None, None))
-    from gitlab_security_mcp.progress.model_usage import latest_model_usage
+    from gitlab_security_mcp.progress.model_usage import current_run_model_usage
 
-    usage = latest_model_usage(root)
+    usage = current_run_model_usage(root)
     signature = body if usage is None else body + json.dumps(usage, sort_keys=True)
     if signature == last_body:
         return False

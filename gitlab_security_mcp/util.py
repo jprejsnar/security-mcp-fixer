@@ -92,7 +92,7 @@ _LOG_ATOMIC_REPLACE_RETRY = (
 )
 _server_log_handler: logging.Handler | None = None
 # One process can serve several checkouts; each archive copies only its run's lines.
-_server_log_starts: dict[Path, int] = {}
+_server_log_starts: dict[Path, tuple[int, datetime]] = {}
 _server_log_starts_lock = threading.Lock()
 _OPERATION_MARK_SERVER_LOG_START = (
     "marking a run's start in the server diagnostic spool"
@@ -279,22 +279,32 @@ def server_log_snapshot() -> tuple[Path, int] | None:
 
 
 def mark_server_log_start(root: Path) -> None:
-    """Remember where this checkout's run begins in the shared process spool."""
+    """Remember the checkout's run boundary for the spool and host receipts."""
+    started = datetime.now(UTC)
     try:
         snapshot = server_log_snapshot()
     except OSError as exc:
         log_unexpected(exc, _OPERATION_MARK_SERVER_LOG_START)
-        return
-    if snapshot is None:
-        return
+        snapshot = None
+    key = root.resolve()
     with _server_log_starts_lock:
-        _server_log_starts[root.resolve()] = snapshot[1]
+        previous = _server_log_starts.get(key)
+        offset = snapshot[1] if snapshot is not None else previous[0] if previous else 0
+        _server_log_starts[key] = (offset, started)
 
 
 def server_log_start(root: Path) -> int:
     """Return the spool byte offset where this checkout's latest run began."""
     with _server_log_starts_lock:
-        return _server_log_starts.get(root.resolve(), 0)
+        boundary = _server_log_starts.get(root.resolve())
+        return boundary[0] if boundary else 0
+
+
+def run_started_at(root: Path) -> datetime | None:
+    """Return when this process most recently claimed a run for the checkout."""
+    with _server_log_starts_lock:
+        boundary = _server_log_starts.get(root.resolve())
+        return boundary[1] if boundary else None
 
 
 def _close_server_log() -> None:

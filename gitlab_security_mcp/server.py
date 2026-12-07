@@ -72,6 +72,7 @@ from gitlab_security_mcp.progress.publish import publish as publish_editor_progr
 from gitlab_security_mcp.report import (
     current_report_names,
     has_unresolved_package_updates,
+    unresolved_preview,
     write_unresolved_report,
 )
 from gitlab_security_mcp.review.project_guardrails import (
@@ -924,7 +925,13 @@ _AUDIT_PROMPT_UNDELIVERED = (
     "The software audit is approved, but the AI has not received its instructions: "
     "its chat turn ended before the approval, and the MCP server cannot start a new "
     "AI turn. In the AI chat for this repository, send: continue the gitlab-security "
-    "run. The AI then calls complete_security_run and receives the audit prompt."
+    "run. The AI then calls choose_software_audit_action and receives the audit prompt."
+)
+_AUDIT_PREFLIGHT_WAIT_SECONDS = 60
+_AUDIT_PREFLIGHT_WAIT_MESSAGE = (
+    "MCP is responsive, but the host has not submitted audit preflight. "
+    "In this checkout's AI chat, continue the existing audit using "
+    "choose_software_audit_action; do not restart the run."
 )
 _AUDIT_FORMAT_REQUIRED = (
     "The report does not follow the prompt's required output format; see format_issues. "
@@ -1020,6 +1027,13 @@ def _publish_audit_activity(selected: Engine) -> bool:
             message = _AUDIT_PROMPT_UNDELIVERED
             activity_status = "WAITING_FOR_HUMAN"
             label = _AUDIT_PROMPT_UNDELIVERED_LABEL
+        elif (
+            status == "GENERATE_AUDIT_REPORT"
+            and not coverage.get(_AUDIT_PREFLIGHT_KEY)
+            and age is not None
+            and age >= _AUDIT_PREFLIGHT_WAIT_SECONDS
+        ):
+            message = f"{stage}. {_AUDIT_PREFLIGHT_WAIT_MESSAGE}"
         if status == "FIX_FROM_AUDIT_REPORT":
             reviewed = total = None
     else:
@@ -2398,11 +2412,15 @@ async def complete_security_run(
     async with lock:
         if defer_package_updates and code_results is None and progress is None:
             deferred = await asyncio.to_thread(selected.defer_package_updates)
-            result = (
-                await _continue_workflow(ctx, selected, None, None)
-                if deferred["status"] == "SKIPPED"
-                else deferred
-            )
+            if deferred["status"] == "SKIPPED":
+                result = await _continue_workflow(ctx, selected, None, None)
+            elif selected.state.workflow.get("current") == JOB_AUDIT:
+                result = {
+                    **deferred,
+                    **audit_delivery.audit_resume_route(selected.state.software_audit),
+                }
+            else:
+                result = deferred
         elif defer_package_updates:
             result = {"status": "ERROR", "reason": _PACKAGE_DEFERRAL_COMBINED_ERROR}
         else:
@@ -2640,6 +2658,8 @@ _PACKAGE_JOB_UNRESOLVED = (
     "Package job finished; unresolved updates remain in the final report."
 )
 _PACKAGE_JOB_RESOLVED = "Package job finished; no unresolved package updates remain."
+_AUDIT_JOB_SKIPPED = "Software audit skipped; no audit report was generated."
+_AUDIT_JOB_FINISHED = "Software audit job finished."
 
 
 async def _continue_workflow(
@@ -2834,7 +2854,9 @@ async def _continue_workflow(
         workflow.advance(
             selected,
             status="SKIPPED" if not audit.get("output_path") else "FINISHED",
-            message="Software audit job finished.",
+            message=_AUDIT_JOB_FINISHED
+            if audit.get("output_path")
+            else _AUDIT_JOB_SKIPPED,
         )
     if state.workflow["current"] == JOB_REPORT:
         if state.workflow.get("final_report"):
@@ -3222,6 +3244,15 @@ _FOLLOW_INCLUDED_PROMPT = (
 )
 _AUDIT_SOURCE_LINE_SEPARATOR = "|"
 _AUDIT_PREFLIGHT_KEY = "generation_preflight_done"
+_AUDIT_REQUEST_HANDOFF = (
+    "Audit is already approved. Call next_tool with repo_root only now; "
+    "follow its handoff instead of calling a report tool again."
+)
+_AUDIT_START_PREFLIGHT = (
+    "Continue now with generation_preflight, then call next_tool with the same "
+    "repo_root and the preflight result in progress; do not end the turn or "
+    "call a report tool before review is complete."
+)
 _AUDIT_PREFLIGHT_REQUIRED = (
     "Source is withheld until the generation preflight is done, so generated code "
     "never enters the prompt. Read each project's generator configuration, then call "
@@ -3252,12 +3283,9 @@ _AUDIT_HANDOFF_ACTION = (
 # Sent after each accepted receipt batch; the full action above arrives on the
 # first source batch, every resume, and the final handoff.
 _AUDIT_ROUTINE_ACTION = (
-    "Receipts saved. Continue the read-only audit now; do not end the turn or ask "
-    "the developer to type continue. Use the same audit prompt rules: review "
-    "next_files from the supplied or retained source without rereading it, open callers "
-    "outside the batch when evidence needs it, and send one receipt per file in one "
-    "call. After context loss, recover the prompt with get_run_status(include_audit_details=True) "
-    "and request the current batch with choose_software_audit_action(repo_root only)."
+    "Continue now; do not end the turn. Review next_files under the audit rules and use next_tool "
+    "to submit all batch receipts together. After context loss, recover the prompt "
+    "with get_run_status(include_audit_details=True), then call next_tool with repo_root only."
 )
 _AUDIT_RECEIPTS_REJECTED = (
     "The other receipts in this call were saved. Fix and resend only "
@@ -3813,19 +3841,29 @@ def _live_run_status(
     selected: Engine, *, include_audit_details: bool = False
 ) -> dict[str, Any]:
     """Return live activity without waiting behind long engine mutations."""
+    state = selected.state
+    saved_audit = state.software_audit
     audit = (
-        _recovered_audit(selected.state.software_audit)
+        _recovered_audit(saved_audit)
         if include_audit_details
-        else _compact_audit(selected.state.software_audit)
+        else _compact_audit(saved_audit)
+    )
+    audit_status = (
+        {
+            **audit_delivery.audit_resume_route(saved_audit),
+            "unresolved_gitlab": unresolved_preview(state),
+        }
+        if state.workflow.get("current") == JOB_AUDIT
+        else {}
     )
     background = _background_for(selected)
     if any(
         item["status"] in {"RUNNING", "WAITING_FOR_HUMAN", "WAITING_FOR_AI"}
         for item in background
     ):
-        state = selected.state
         execution = state.fix_selection.get("package_execution") or {}
         return {
+            **audit_status,
             "status": "BACKGROUND_ACTIVE",
             "server_version": __version__,
             "repo_root": str(selected.repo_root),
@@ -3845,6 +3883,7 @@ def _live_run_status(
         result["workflow"] = _compact_workflow(selected.state.workflow)
     return {
         **result,
+        **audit_status,
         "software_audit": audit,
         "background_tasks": background,
     }
