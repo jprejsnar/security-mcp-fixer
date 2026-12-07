@@ -10,9 +10,16 @@ import pytest
 
 from gitlab_security_mcp.fanout import map_ordered
 from gitlab_security_mcp.gitlab.client import GitLabClient
-from gitlab_security_mcp.review.advisory import _MAX_ADVISORY_BYTES, AdvisoryClient
+from gitlab_security_mcp.review.advisory import (
+    _MAX_ADVISORY_BYTES,
+    GITHUB_ADVISORIES,
+    OSV_QUERY,
+    AdvisoryClient,
+)
 from gitlab_security_mcp.review.official_docs import REQUIRED_DOCS, OfficialDocs
 from gitlab_security_mcp.util import (
+    logged_lock,
+    note_graphql_errors,
     read_bounded_response,
     share_in_flight,
     timed_http_stream,
@@ -544,7 +551,10 @@ def test_advisory_close_waits_for_active_lookup():
         assert not http.is_closed
 
 
-@pytest.mark.parametrize("failure", [503, "invalid_shape"])
+_OSV_QUERY_FAILURE_STATUSES = (404, 503)
+
+
+@pytest.mark.parametrize("failure", [*_OSV_QUERY_FAILURE_STATUSES, "invalid_shape"])
 def test_failed_package_query_is_not_cached(failure):
     """A failed shared POST does not poison subsequent advisory evidence."""
     # Arrange
@@ -555,7 +565,9 @@ def test_failed_package_query_is_not_cached(failure):
         requests.append(request)
         if len(requests) == 1:
             return (
-                httpx.Response(503) if failure == 503 else httpx.Response(200, json=[])
+                httpx.Response(failure)
+                if failure in _OSV_QUERY_FAILURE_STATUSES
+                else httpx.Response(200, json=[])
             )
         return httpx.Response(200, json={"vulns": []})
 
@@ -570,6 +582,44 @@ def test_failed_package_query_is_not_cached(failure):
     # Assert
     assert recovered == cached == {"vulns": []}
     assert len(requests) == 2
+
+
+def test_malformed_osv_package_query_keeps_github_fallback(caplog):
+    """Invalid OSV data does not prevent another provider from resolving the finding."""
+    # Arrange
+    package, ghsa = "example", "GHSA-abcd-efgh-ijkl"
+    installed, fixed = "1.0.0", "1.0.1"
+    response_ok, record_missing = 200, 404
+    record = {
+        "ghsa_id": ghsa,
+        "vulnerabilities": [
+            {
+                "package": {"name": package, "ecosystem": "npm"},
+                "vulnerable_version_range": f"< {fixed}",
+                "first_patched_version": fixed,
+            }
+        ],
+    }
+
+    def handler(request):
+        """Return a malformed package query and a valid fallback advisory."""
+        if str(request.url) == OSV_QUERY:
+            return httpx.Response(response_ok, json=[])
+        if str(request.url.copy_with(query=None)) == GITHUB_ADVISORIES:
+            return httpx.Response(response_ok, json=[record])
+        return httpx.Response(record_missing)
+
+    # Act
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as client:
+            result = client.lookup({"identifiers": [ghsa]}, "npm", package, installed)
+
+    # Assert
+    assert result.affected is True
+    assert result.fixed_versions == [fixed]
+    assert result.sources == [f"github:{ghsa}"]
+    assert result.errors and result.errors[0].startswith(f"osv-query:{package}:")
+    assert result.errors[0].partition(": ")[2] in caplog.text
 
 
 def test_identical_package_queries_share_one_cached_request():
@@ -660,6 +710,7 @@ def test_http_timings_include_body_failures_without_secrets(
     assert record["worker"]
     assert record["thread"] == record["worker"]
     assert record["cpu_seconds"] >= 0
+    assert record["thread_cpu_seconds"] >= 0
     assert isinstance(record["memory_bytes"], int)
     assert len(record["gc_collections"]) == 3
     assert record["response_bytes"] == (None if outcome == "timeout" else 11)
@@ -678,6 +729,59 @@ def test_http_timings_include_body_failures_without_secrets(
     else:
         assert record["error_message"] is None
         assert record["error_stack"] is None
+
+
+def test_lock_wait_resources_exclude_critical_section(monkeypatch, caplog):
+    """A long lock hold must not inflate the brief wait's CPU percentage."""
+    # Arrange
+    from gitlab_security_mcp import util
+
+    started, acquired, released = 10.0, 10.05, 20.0
+    clock = iter((started, acquired))
+    cpu_at_start, cpu_at_acquisition, cpu_at_release = 1.0, 1.01, 8.0
+    cpu = iter((cpu_at_start, cpu_at_acquisition, cpu_at_release))
+    monkeypatch.setattr(util, "perf_counter", lambda: next(clock, released))
+    monkeypatch.setattr(util, "thread_time", lambda: next(cpu))
+    lock = threading.Lock()
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
+        with logged_lock(lock, "fixture"):
+            next(cpu)
+    record = json.loads(caplog.records[-1].message.removeprefix("Concurrency "))
+
+    # Assert
+    assert record["wait_ms"] == pytest.approx((acquired - started) * 1_000)
+    assert record["thread_cpu_seconds"] == pytest.approx(
+        cpu_at_acquisition - cpu_at_start
+    )
+    assert record["cpu_percent"] is None
+
+
+def test_nested_http_span_does_not_steal_graphql_errors(tmp_path):
+    """The enclosing request keeps its own GraphQL errors across a nested span."""
+    # Arrange
+    path = tmp_path / "http-timings.jsonl"
+    endpoint = "https://example.test/graphql"
+    outer_error, inner_error = "outer failure", "inner failure"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+
+    # Act
+    with httpx.Client(transport=transport) as client:
+        with timed_http_stream(client, "POST", endpoint, source="test", log_path=path):
+            note_graphql_errors([{"message": outer_error}])
+            with timed_http_stream(
+                client, "POST", endpoint, source="test", log_path=path
+            ):
+                note_graphql_errors([{"message": inner_error}])
+        with timed_http_stream(client, "POST", endpoint, source="test", log_path=path):
+            pass
+    inner, outer, later = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+
+    # Assert
+    assert inner["graphql_errors"] == [inner_error]
+    assert outer["graphql_errors"] == [outer_error]
+    assert "graphql_errors" not in later
 
 
 def test_redirected_request_keeps_its_body_size_and_diagnostics_have_values(

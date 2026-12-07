@@ -785,7 +785,10 @@ rest of the enclosing function, or the input is outside that window. A package q
 `qualify_package_update` is reused by the fix form; the host does not paste that
 review or re-read its pages. Source-fix selection returns compact ids, locations,
 and fix targets, not repeated scanner descriptions, source workflows, or review
-bodies. The full records remain on the server. Every approved GitLab source fix
+bodies. The full records remain on the server. Before editing production code
+for an approved GitLab finding or audit item, the host reads and follows any
+existing AI guardrail files that apply to the changed paths in the target
+checkout. Every approved GitLab source fix
 reported as `fixed` is checked by the server's production build, even when the
 host supplied a `validation` string. The server replaces that claim with its
 build receipt, retains earlier package checks, and records failed builds as
@@ -1361,7 +1364,7 @@ checkout is active.
 | `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected GitLab source outcome as `{id,status:"fixed" or "failed",reason}` and leave `validation` empty. The server runs the production build once for each reported batch of approved source fixes, records that log, and changes outcomes to `failed` when the build does not pass. A host validation string cannot bypass the build and is replaced by the server receipt. Earlier package-check results are retained. An audit fix instead includes `validation`: the check that failed before the change and passed after it. The server does not substitute a production build for that check. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
 | `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
 | `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
-| `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
+| `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews, approved finding bodies, excluded finding details, or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
 | `resolve_interrupted_run(action, repo_root=None)` | Apply the user's answer to `PRIOR_RUN_INTERRUPTED`. `action="continue"` restores the last checkpoint and restarts the interrupted job, naming `next_tool`; it is refused if the branch or HEAD moved. `action="abort"` stashes the run's changes, returns to `main`, and resets the run. Ask the user; never choose for them. |
 
 Software audit reports use clickable filename-and-line links (`#L12`) for VS Code
@@ -2462,8 +2465,9 @@ installed version are updated at their original scope, including a sole
 existing unscoped override. When a package has no matching override, the server
 can add an installed-major selector if the remaining overrides are for
 disjoint majors. It never adds an unscoped pin. When it changes an existing pin,
-the server removes an inline note or a directly preceding comment block that
-names the replaced version rather than carrying forward stale claims.
+the server refreshes explicit current-pin versions in inline or directly preceding
+YAML comments, without removing historical references or unrelated notes.
+Strict JSON manifests such as `package.json` do not support comments.
 Ambiguous target overrides, flow-style override mappings, and legacy target
 overrides require manual review. A new override goes at the
 end of the `overrides` block, before the blank line that separates it from the
@@ -2483,10 +2487,18 @@ so a later update cannot silently reintroduce a previously removed version.
 For Gradle `eachDependency` rules that explicitly list aligned modules and
 select a shared version from `gradle.properties`, the approved update edits
 that property and its existing `.github/versions.md` pins table rather than
-adding a module-specific override. Validation checks the scanned dependency
+adding a module-specific override. When an existing Gradle property changes,
+the updater also refreshes an exact current-pin version in the contiguous
+comment block immediately above it (for example, `Pinned to ...` or
+`... keeps the prior fixes`). Historical version references and comments
+outside that block stay unchanged; ambiguous rationale still needs review.
+Gradle validation checks the scanned dependency
 and rejects mismatched or unresolved family members in the Gradle report.
 An existing generated pin that overlaps the shared rule requires review
 before retrying from a clean baseline.
+NuGet gets the same comment update for XML comments immediately above an
+existing project or central package declaration. Discovery and editing both
+ignore commented-out declarations.
 Discovery does not waive
 advisory verification, major-version review, or package qualification.
 Node, .NET, Java, and NGINX
@@ -3894,32 +3906,34 @@ For progress **inside** Cursor or VS Code on Windows, macOS, or Linux, the
 Windows installer installs the progress extension into each detected VS Code
 and Cursor, including a portable editor that launched the installer. It asks
 the editor CLI for its installed extension versions and skips the
-install when the bundled version is already there. The MCP server writes
+install when the bundled version is already there. After an install it
+checks the reported version again and warns if any editor still differs. The MCP server writes
 `progress.json` and does not install the extension. Startup does install the
 model-usage hook into the editor's user hooks. For Cursor, that hook records
 input, output, cache read, and cache write from `stop` and `afterAgentResponse`,
-and reasoning when the event includes it. For VS Code, the Stop hook reads the
-Copilot Chat session debug log and records input, output, cache read, cache
-write, and reasoning from the model calls in the turn that just ended. Cache
-read is the logged cached portion of input. That log is written when Copilot
-agent debug file logging is on. Prompt text in the log is not copied into the
-usage receipt.
+and reasoning when the event includes it. The hook loads the server package
+from its own location, even when the editor runs it from another checkout.
+For VS Code, the Stop hook reads the
+named Copilot SDK session's usage events or falls back to the Copilot Chat
+session debug log. It records input, output, cache read, cache write, and
+reasoning from the model calls in the latest turn. For an oversized session log,
+the hook reads a bounded tail and only reports counts if it finds the latest turn's
+start there. The Chat debug-log fallback
+requires agent debug file logging. Prompt text is not copied into the receipt.
 The progress view watches that usage directory once it exists. A watcher failure
 is written once to the GitLab Security Progress log, and the next poll attaches
 the watch again. The five-second progress poll still reads the usage file.
-After an upgrade, an open
-window keeps running the previous extension, so the progress view shows a
-one-time **Progress extension updated** row naming the new version and asking
-for **Developer: Reload Window**. A manual
-`gitlab-security-progress-<version>.vsix` install is the fallback when neither
-editor CLI is found; the installer writes that file into
+After an upgrade, an open window can keep running the previous extension.
+When the versions differ, the progress view asks you to install the bundled
+extension and reload the window. A manual `gitlab-security-progress-<version>.vsix`
+install is the fallback when automatic installation cannot be verified; the installer writes that file into
 the install directory and prints its path. The progress panel header and the status-bar
 tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
-one). When the editor hook has reported model usage, that same line continues
-with billed tokens and reasoning tokens. Cache read and cache write follow
-when the hook sent them. Reasoning stays "not reported" when the hook omits
-it. The extension reads the checkout progress file
+one). That line always shows **AI tokens**, with billed and reasoning counts
+marked "not reported" until available. Cache read and cache write follow when
+the hook sent them. The view uses a newer receipt for the same checkout even
+if the MCP server has not written another progress update. The extension reads the checkout progress file
 and the per-user mirror in `~/.cache/gitlab-security-mcp/progress/`
 (mirrors older than 12 hours are deleted, and a file without a finite
 ISO 8601 `updated_at` is rejected). A window with open folders shows
@@ -3956,17 +3970,24 @@ only when the current lockfile still proves the target replaced the old version.
 The server logs reuse and keeps the linked findings together during rollback
 and revalidation.
 Each tool call and allowlisted command also writes one stderr performance
-record and one estimated host-token record. The performance record has wall-clock duration, process CPU time and percent, working-set memory
-and its change, garbage-collection counts, objects collected, and
+record and one estimated host-token record. The performance record has wall-clock
+duration, process CPU time and percent, calling-thread CPU time, memory and its
+change, garbage-collection counts, objects collected, and
 uncollectable objects for each generation, and the thread name. Contended
 engine, command, and registry locks log their wait with that same resource
-interval. Fan-out batches log worker count, item count, duration, the thread
+interval, ending at acquisition rather than release. `memory_kind` distinguishes
+the Windows working set from Unix peak RSS. Fan-out batches log worker count,
+item count, duration, the thread
 that joined them, and the CPU, memory and GC interval for the batch. A worker
 failure or cancellation also records the exception message, its cause chain,
 and stack frames that name the file and line without copying source text.
 Resource intervals label their scope as `process`. Overlapping requests and
 workers share these counters: do not sum their CPU or GC deltas or attribute
 working-set changes to a single request. Use the enclosing batch for aggregate cost.
+`thread_cpu_seconds` describes only the recording thread, not other workers.
+Command readers with full logs also record their own thread CPU, including
+capture and redaction. Command audit hashes labeled `retained_preview` cover
+the capped text returned by the runner, not the full redacted ZIP members.
 Intervals shorter than 100 ms retain CPU seconds but set `cpu_percent` to null
 with `cpu_percent_unavailable_reason`; coarse clock ticks must not look like
 runaway CPU on sub-millisecond tasks. `child_resource_scope=not_measured`
@@ -3981,7 +4002,11 @@ same exception message, cause, and stack. A named GraphQL operation, such as
 `SecurityFindings`, is recorded on that call so overlapping pages can be
 matched to the batch. GraphQL errors returned by a completed response are
 stored on that same record. URL userinfo, query strings, and fragments are
-removed from those messages.
+removed from those messages. An advisory-record GET can legitimately return
+404; an advisory-query POST returning 404 is a failed request, not a cached miss.
+Malformed OSV package-query responses are logged and do not prevent other
+advisory providers from being consulted. Prior-run cleanup preserves artifacts
+when HTTP timing records contain GraphQL errors, even with HTTP status 200.
 Command-reader and uncaught thread failures log the exception message, cause,
 stack, and thread name. An exception line also adds the current process CPU,
 memory, and GC counts, plus the latest HTTP call and its GraphQL operation or

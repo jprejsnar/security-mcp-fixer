@@ -28,6 +28,8 @@ const REASONING_LABEL = "reasoning";
 const CACHE_READ_LABEL = "cache read";
 const CACHE_WRITE_LABEL = "cache write";
 const USAGE_NOT_REPORTED = "not reported";
+const USAGE_LABEL = "AI tokens";
+const VERSION_MISMATCH = "Versions differ: install the bundled progress extension and reload the window";
 const MODEL_USAGE_FILE = "model-usage.json";
 const USAGE_WATCH_STOPPED = "Model usage watcher stopped and will be attached again";
 const USAGE_DIRECTORY_ABSENT = new Set(["ENOENT", "ENOTDIR"]);
@@ -37,13 +39,12 @@ function modelUsageFile() {
     path.join(os.homedir(), ".cache", "gitlab-security-mcp", MODEL_USAGE_FILE);
 }
 
-function readModelUsage() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(modelUsageFile(), "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
+function newestModelUsage(snapshotUsage, receipt) {
+  if (!snapshotUsage) return receipt;
+  const savedAt = Date.parse(receipt?.recorded_at);
+  const snapshotAt = Date.parse(snapshotUsage.recorded_at);
+  return Number.isFinite(savedAt) && (!Number.isFinite(snapshotAt) || savedAt > snapshotAt)
+    ? receipt : snapshotUsage;
 }
 
 function usageCount(usage, key) {
@@ -52,13 +53,13 @@ function usageCount(usage, key) {
 
 function versionText(serverVersion, usage) {
   const server = typeof serverVersion === "string" && serverVersion ? serverVersion : UNKNOWN_VERSION;
+  const mismatch = server !== UNKNOWN_VERSION && server !== EXTENSION_VERSION
+    ? ` | ${VERSION_MISMATCH}` : "";
   const versions = `MCP server v${server} | Progress extension v${EXTENSION_VERSION}`;
-  const reported = usage && typeof usage === "object" ? usage : readModelUsage();
-  if (!reported) return versions;
-  const cache = Number.isInteger(reported.cache_read_tokens) || Number.isInteger(reported.cache_write_tokens)
-    ? ` | ${CACHE_READ_LABEL} ${usageCount(reported, "cache_read_tokens")} | ${CACHE_WRITE_LABEL} ${usageCount(reported, "cache_write_tokens")}`
+  const cache = Number.isInteger(usage?.cache_read_tokens) || Number.isInteger(usage?.cache_write_tokens)
+    ? ` | ${CACHE_READ_LABEL} ${usageCount(usage, "cache_read_tokens")} | ${CACHE_WRITE_LABEL} ${usageCount(usage, "cache_write_tokens")}`
     : "";
-  return `${versions} | ${BILLED_LABEL} ${usageCount(reported, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(reported, "reasoning_tokens")}${cache}`;
+  return `${versions} | ${USAGE_LABEL}: ${BILLED_LABEL} ${usageCount(usage, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(usage, "reasoning_tokens")}${cache}${mismatch}`;
 }
 
 function mirrorDirectory() {
@@ -205,7 +206,23 @@ function createPresenter(vscode) {
   let lastOutput = "";
   let panel;
   let view;
+  let usageReadFailure;
   const openedRuns = new Set();
+
+  function readModelUsage(workspace) {
+    if (!workspace) return undefined;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(modelUsageFile(), "utf8"));
+      usageReadFailure = undefined;
+      return parsed?.checkouts?.[pathKey(workspace)];
+    } catch (error) {
+      if (!USAGE_DIRECTORY_ABSENT.has(error.code) && usageReadFailure !== error.name) {
+        usageReadFailure = error.name;
+        output.appendLine(`Cannot read GitLab Security model usage receipt: ${error.name}`);
+      }
+      return undefined;
+    }
+  }
 
   function show(preserveFocus = false) {
     if (!panel) {
@@ -248,6 +265,7 @@ function createPresenter(vscode) {
     const workflow = active.find(task => task.id === "workflow");
     const audit = active.find(task => task.id === "software-audit");
     const current = audit || workflow || [...active].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0] || latest;
+    current.modelUsage = newestModelUsage(current.modelUsage, readModelUsage(current.workspace));
     const text = taskText(current);
     const stale = Date.now() - Date.parse(current.updated_at) > 30000;
     const state = stale && active.length ? "No recent updates" :

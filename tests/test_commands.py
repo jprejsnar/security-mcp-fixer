@@ -863,7 +863,7 @@ def test_timeout_kills_the_command_and_reports_124(repo):
     ],
 )
 def test_product_logs_preserve_all_output_and_final_summary(
-    tmp_path, monkeypatch, code, tool, operation
+    tmp_path, monkeypatch, caplog, code, tool, operation
 ):
     """Keep complete disk logs and final diagnostics without unbounded RAM previews."""
     # Arrange
@@ -891,8 +891,18 @@ def test_product_logs_preserve_all_output_and_final_summary(
     runner = CommandRunner(tmp_path, max_output=128, progress_callback=updates.append)
 
     # Act
-    result = runner.run([tool, *operation], timeout=30, check=False)
+    with caplog.at_level(logging.INFO, logger=commands._LOGGER_NAME):
+        result = runner.run([tool, *operation], timeout=30, check=False)
     record = json.loads(runner.audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    timing_prefix = "Task performance "
+    reader_tasks = {
+        commands._COMMAND_READER_TASK.format(name) for name in ("stdout", "stderr")
+    }
+    timings = (
+        json.loads(entry.message.removeprefix(timing_prefix))
+        for entry in caplog.records
+        if entry.message.startswith(timing_prefix)
+    )
 
     # Assert
     assert result.exit_code == code
@@ -911,6 +921,11 @@ def test_product_logs_preserve_all_output_and_final_summary(
     )
     assert record["stdout_log_path"] == redact_log_text(result.stdout_log_path)
     assert record["stderr_log_path"] == redact_log_text(result.stderr_log_path)
+    assert {
+        timing["task"]
+        for timing in timings
+        if timing["task"] in reader_tasks and timing["thread_cpu_seconds"] >= 0
+    } == reader_tasks
     assert not any("4910/4910 tests" in text for text in updates)
     assert updates[-1].endswith(f"command finished; exit {code}")
     assert ("!" * 20 if code else "#" * 20) in updates[-1]
@@ -1071,6 +1086,7 @@ def test_audit_log_stores_hashes_and_truncates(repo):
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     commit_all(repo)
     runner = CommandRunner(repo, max_output=8)
+    retained_preview_scope = "retained_preview"
 
     # Act
     result = runner.run(["git", "rev-parse", "HEAD"], timeout=30)
@@ -1079,6 +1095,7 @@ def test_audit_log_stores_hashes_and_truncates(repo):
     # Assert
     assert result.truncated is True
     assert len(result.stdout) == 8
+    assert record["output_hash_scope"] == retained_preview_scope
     assert record["stdout_sha256"] == result.stdout_sha256
     assert "stdout" not in record
     assert record["truncated"] is True
@@ -1406,6 +1423,162 @@ def test_vscode_stop_reads_billed_cache_and_reasoning_from_the_session_log(
     assert "secret chain of thought" not in stored
 
 
+def test_sdk_stop_reads_usage_records_for_only_the_last_turn(monkeypatch, tmp_path):
+    """The SDK supplies structured usage records even without a Chat debug log."""
+    # Arrange
+    from gitlab_security_mcp.progress.model_usage import record_model_usage
+
+    session = "11111111-2222-3333-4444-555555555555"
+    log = tmp_path / "session-state" / session / "events.jsonl"
+    log.parent.mkdir(parents=True)
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    monkeypatch.setenv("GITLAB_SECURITY_COPILOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    usage_event = "session.usage_record"
+    usage = {
+        "inputTokens": 20,
+        "outputTokens": 5,
+        "cacheReadTokens": 8,
+        "reasoningTokens": 1,
+    }
+    current = {
+        "type": usage_event,
+        "data": {"apiCallIdFromUsageId": "current", "usage": usage},
+    }
+    events = (
+        {"type": usage_event, "data": {"usage": {"inputTokens": 99}}},
+        {"type": "user.message", "data": {"content": "not copied"}},
+        current,
+        current,
+        {"type": usage_event, "data": {"usage": {"inputTokens": 6, "outputTokens": 2}}},
+    )
+    log.write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    # Act
+    recorded = record_model_usage(
+        {
+            "sessionId": session,
+            "transcriptPath": str(log),
+            "stopReason": "end_turn",
+            "cwd": str(tmp_path),
+        }
+    )
+
+    # Assert
+    assert recorded is not None
+    assert recorded["billed_tokens"] == 33
+    assert recorded["cache_read_tokens"] == 8
+    assert recorded["reasoning_tokens"] == 1
+    assert "not copied" not in (tmp_path / "model-usage.json").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("includes_turn_start", [True, False])
+def test_large_copilot_log_reports_only_a_complete_latest_turn(
+    tmp_path, monkeypatch, caplog, includes_turn_start
+):
+    """Do not publish an older turn or a partial total when the log exceeds the cap."""
+    # Arrange
+    from gitlab_security_mcp.progress import model_usage
+
+    byte_limit = 256
+    monkeypatch.setattr(model_usage, "_MAX_COPILOT_LOG_BYTES", byte_limit)
+    log = tmp_path / "events.jsonl"
+    turn_start = {"type": model_usage._COPILOT_USER_MESSAGE}
+    previous, latest, output = 99, 5, 1
+
+    def usage_event(input_tokens):
+        """Create one SDK usage event."""
+        return {
+            "type": model_usage._COPILOT_USAGE_EVENT,
+            "data": {"usage": {"inputTokens": input_tokens, "outputTokens": output}},
+        }
+
+    padding = {"data": "x" * byte_limit}
+    tail = (padding, turn_start) if includes_turn_start else (turn_start, padding)
+    events = (turn_start, usage_event(previous), *tail, usage_event(latest))
+    log.write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    # Act
+    counts = model_usage._counts_from_log(log)
+
+    # Assert
+    if includes_turn_start:
+        assert counts is not None and counts["billed_tokens"] == latest + output
+    else:
+        assert counts is None
+    assert (
+        model_usage._LOG_COPILOT_LOG_TRUNCATED % (log.name, byte_limit) in caplog.text
+    )
+
+
+def test_installed_model_usage_hook_runs_from_another_checkout(tmp_path, monkeypatch):
+    """A source-checkout interpreter can record usage from the audited checkout."""
+    # Arrange
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from gitlab_security_mcp.progress.model_usage import (
+        install_model_usage_hooks,
+        latest_model_usage,
+    )
+
+    home, checkout = tmp_path / "home", tmp_path / "audited checkout"
+    checkout.mkdir()
+    (checkout / "gitlab_security_mcp.py").write_text(
+        "raise RuntimeError('Imported from the audited checkout')", encoding="utf-8"
+    )
+    monkeypatch.setenv(
+        "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
+    )
+    install_model_usage_hooks(home, Path(sys.executable))
+    config = json.loads((home / ".cursor" / "hooks.json").read_text(encoding="utf-8"))
+    command = config["hooks"]["stop"][0]["command"]
+    if os.name == "nt":
+        shell = shutil.which("pwsh")
+        if shell is None:
+            pytest.skip("PowerShell 7 is required for Windows editor hooks")
+        argv = [shell, "-NoProfile", "-Command", f"$input | {command}"]
+    else:
+        argv = ["sh", "-c", command]
+    input_tokens, output_tokens, reasoning_tokens = 40, 8, 3
+    payload = {
+        "workspace_roots": [str(checkout)],
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "reasoningTokens": reasoning_tokens,
+    }
+    timeout = 30
+
+    # Act
+    result = subprocess.run(
+        argv,
+        cwd=checkout,
+        input=json.dumps(payload) + "\n",
+        capture_output=True,
+        encoding="utf-8",
+        timeout=timeout,
+        check=False,
+    )
+    receipt = latest_model_usage(checkout)
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {}
+    assert receipt is not None
+    assert receipt["billed_tokens"] == input_tokens + output_tokens
+    assert receipt["reasoning_tokens"] == reasoning_tokens
+
+
 def test_model_usage_hook_install_keeps_an_existing_command(tmp_path):
     """The usage hook is added beside an audit hook and replaces only its own command."""
     # Arrange
@@ -1694,6 +1867,7 @@ def test_short_cpu_intervals_do_not_report_clock_quantization_as_runaway_cpu(
 
     before = {
         "cpu": 0.0,
+        "thread_cpu": 0.0,
         "memory_bytes": 100,
         "gc_collections": [0, 0, 0],
         "gc_collected": [0, 0, 0],

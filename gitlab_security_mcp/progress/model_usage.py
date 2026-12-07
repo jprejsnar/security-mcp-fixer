@@ -3,8 +3,8 @@
 MCP does not carry the editor model's token usage. Cursor's stop and
 afterAgentResponse hooks report input, output, cache read, and cache write,
 and reasoning when that payload includes it. VS Code's Stop hook does not
-report counts; those come from the Copilot Chat session debug log for the
-turn that just ended. The counts are the host's. This module does not
+report counts; those come from Copilot SDK events or the Copilot Chat debug
+log for the turn that just ended. The counts are the host's. This module does not
 estimate them and does not store prompt text.
 """
 
@@ -18,6 +18,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from gitlab_security_mcp.host_permissions import copilot_home
 from gitlab_security_mcp.util import (
     atomic_write_text,
     cross_process_lock,
@@ -53,10 +54,18 @@ _FIELD_ALIASES = {
         "cached_tokens",
     ),
     _CACHE_WRITE_TOKENS: (_CACHE_WRITE_TOKENS, "cacheWriteTokens"),
-    _REASONING_TOKENS: (_REASONING_TOKENS, "thought_tokens", "thoughtTokens"),
+    _REASONING_TOKENS: (
+        _REASONING_TOKENS,
+        "reasoningTokens",
+        "thought_tokens",
+        "thoughtTokens",
+    ),
     _BILLED_TOKENS: (_BILLED_TOKENS,),
 }
 _USAGE_MODULE = "gitlab_security_mcp.progress.model_usage"
+_PYTHON_ISOLATED = "-I"
+_PYTHON_COMMAND = "-c"
+_HOOK_BOOTSTRAP = "import sys; sys.path.insert(0, {!r}); from {} import main; main()"
 _HOOK_TIMEOUT_SECONDS = 15
 _HOOK_VERSION = 1
 _CURSOR_HOOK = (".cursor", "hooks.json")
@@ -77,14 +86,18 @@ _LOG_UNSUPPORTED_USAGE_HOOK = (
     "Host model-usage hook was not installed because %s is not hook version %s"
 )
 _LOG_COPILOT_LOG_TRUNCATED = (
-    "Copilot usage log %s exceeded %s bytes; counts include only the part read"
+    "Copilot usage log %s exceeded %s bytes; usage requires a turn start in the tail"
 )
 _LOG_COPILOT_LOG_LINES = "Copilot usage log %s skipped %s unreadable line(s)"
 _COPILOT_LOG_ROOT_ENV = "GITLAB_SECURITY_COPILOT_LOG_ROOT"
 _MAX_COPILOT_LOG_BYTES = 32 * 1024 * 1024
 _COPILOT_LOG_NAME = "main.jsonl"
+_COPILOT_SESSION_DIRECTORY = "session-state"
+_COPILOT_EVENTS_LOG = "events.jsonl"
+_COPILOT_USAGE_EVENT = "session.usage_record"
+_COPILOT_USER_MESSAGE = "user.message"
 _COPILOT_STOP_EVENTS = frozenset({"Stop", "agentStop"})
-_TURN_RESET_TYPES = frozenset({"user_message", "userMessage"})
+_TURN_RESET_TYPES = frozenset({"user_message", "userMessage", _COPILOT_USER_MESSAGE})
 _REQUEST_TYPES = frozenset({"llm_request", "model_turn"})
 _EDITOR_DIR_NAMES = ("Code", "Code - Insiders")
 _COPILOT_STORAGE_NAMES = ("github.copilot-chat", "GitHub.copilot-chat")
@@ -171,8 +184,13 @@ def _editor_user_dirs() -> list[Path]:
 
 
 def _copilot_logs(session_ids: list[str]) -> list[Path]:
-    """Find one session's main debug log without reading other sessions."""
+    """Find one session's SDK event log or its Copilot Chat debug log."""
+    sessions = copilot_home() / _COPILOT_SESSION_DIRECTORY
     found = []
+    for session_id in session_ids:
+        path = sessions / session_id / _COPILOT_EVENTS_LOG
+        if path.is_file():
+            found.append(path)
     for user in _editor_user_dirs():
         if not user.is_dir():
             continue
@@ -231,6 +249,17 @@ def _usage_details(usage: dict) -> dict[str, int]:
 def _event_counts(event: dict) -> dict[str, int] | None:
     """Return token counts for one model call. Other log events contribute nothing."""
     kind = event.get("type")
+    if kind == _COPILOT_USAGE_EVENT:
+        data = event.get("data")
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        counts = {
+            field: value
+            for field, names in _ATTR_FIELDS
+            if (value := _count(usage, names)) is not None
+        }
+        return counts if _INPUT_TOKENS in counts or _OUTPUT_TOKENS in counts else None
     if isinstance(kind, str) and kind not in _REQUEST_TYPES:
         return None
     attrs = event.get("attrs") if isinstance(event.get("attrs"), dict) else {}
@@ -256,45 +285,60 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
     """Sum the last turn's model calls. A repeated span is counted once."""
     totals: dict[str, int] = {}
     seen: set[str] = set()
-    read = 0
-    truncated = False
     skipped = 0
     try:
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                read += len(line.encode("utf-8"))
-                if read > _MAX_COPILOT_LOG_BYTES:
-                    truncated = True
-                    break
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - _MAX_COPILOT_LOG_BYTES)
+            turn_started = not start
+            if start:
+                logger.warning(
+                    _LOG_COPILOT_LOG_TRUNCATED, path.name, _MAX_COPILOT_LOG_BYTES
+                )
+                handle.seek(start - 1)
+                if handle.read(1) != b"\n":
+                    handle.readline(size - start)
+            else:
+                handle.seek(0)
+            remaining = size - handle.tell()
+            while remaining > 0 and (line := handle.readline(remaining)):
+                remaining -= len(line)
                 if not line.strip():
                     continue
                 try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    if line.endswith("\n"):
+                    event = json.loads(line.decode("utf-8"))
+                except json.JSONDecodeError, UnicodeDecodeError:
+                    if line.endswith(b"\n"):
                         skipped += 1
                     continue
                 if not isinstance(event, dict):
                     continue
-                if event.get("type") in _TURN_RESET_TYPES:
-                    totals = {}
-                    seen = set()
+                kind = event.get("type")
+                if isinstance(kind, str) and kind in _TURN_RESET_TYPES:
+                    turn_started = True
+                    totals.clear()
+                    seen.clear()
+                    continue
+                if not turn_started:
                     continue
                 counts = _event_counts(event)
                 if counts is None:
                     continue
-                span = event.get("spanId") or event.get("span_id")
+                if kind == _COPILOT_USAGE_EVENT:
+                    data = event["data"]
+                    span = data.get("apiCallIdFromUsageId") or event.get("id")
+                else:
+                    span = event.get("spanId") or event.get("span_id")
                 if isinstance(span, str) and span in seen:
                     continue
                 if isinstance(span, str):
                     seen.add(span)
-                for field, value in counts.items():
-                    totals[field] = totals.get(field, 0) + value
+                for field in _COUNT_FIELDS:
+                    if (value := counts.get(field)) is not None:
+                        totals[field] = totals.get(field, 0) + value
     except OSError as exc:
         log_unexpected(exc, _OPERATION_MODEL_USAGE)
         return None
-    if truncated:
-        logger.warning(_LOG_COPILOT_LOG_TRUNCATED, path.name, _MAX_COPILOT_LOG_BYTES)
     if skipped:
         logger.warning(_LOG_COPILOT_LOG_LINES, path.name, skipped)
     if _INPUT_TOKENS not in totals and _OUTPUT_TOKENS not in totals:
@@ -308,7 +352,10 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
 def usage_from_copilot_session(payload: dict) -> dict | None:
     """Read billed, cache, and reasoning counts from the Copilot session log."""
     event = payload.get("hook_event_name") or payload.get("hookEventName")
-    if event not in _COPILOT_STOP_EVENTS:
+    stop_reason = payload.get("stopReason") or payload.get("stop_reason")
+    if event not in _COPILOT_STOP_EVENTS and not (
+        event is None and isinstance(stop_reason, str) and stop_reason
+    ):
         return None
     for path in _copilot_logs(_session_ids(payload)):
         usage = _counts_from_log(path)
@@ -414,12 +461,16 @@ def _stored_usage(payload: dict) -> dict | None:
 
 
 def _hook_command(python: Path) -> str:
-    """Quote this interpreter for the editor hook shell."""
+    """Import the server's package without changing the editor's working directory."""
     executable = str(python)
-    args = ["-m", _USAGE_MODULE]
+    package_root = str(Path(__file__).resolve().parents[2])
+    code = _HOOK_BOOTSTRAP.format(package_root, _USAGE_MODULE)
+    args = [_PYTHON_ISOLATED, _PYTHON_COMMAND]
     if os.name == "nt":
-        return "& '" + executable.replace("'", "''") + "' " + " ".join(args)
-    return shlex.join([executable, *args])
+        quoted_executable = executable.replace("'", "''")
+        quoted_code = code.replace("'", "''")
+        return f"& '{quoted_executable}' {' '.join(args)} '{quoted_code}'"
+    return shlex.join([executable, *args, code])
 
 
 def _cursor_entry(command: str) -> dict:

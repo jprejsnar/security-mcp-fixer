@@ -80,6 +80,8 @@ _DISTRIBUTION_UPSTREAM_BOUNDS = (
 
 OSV_VULN = "https://api.osv.dev/v1/vulns/{ident}"
 OSV_QUERY = "https://api.osv.dev/v1/query"
+_OSV_QUERY_OPERATION = "OSV package query {}"
+_OSV_QUERY_ERROR = "osv-query:{}: {}"
 GITHUB_ADVISORIES = "https://api.github.com/advisories"
 NVD_CVE = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 CVE_RECORD = "https://cveawg.mitre.org/api/cve/{ident}"
@@ -448,9 +450,9 @@ class AdvisoryClient:
                         "version": version,
                     },
                 )
-            except httpx.HTTPError as exc:
-                log_unexpected(exc, f"OSV package query {package}")
-                errors.append(self._clean(f"osv-query:{package}: {exc}"))
+            except (httpx.HTTPError, ValueError) as exc:
+                log_unexpected(exc, _OSV_QUERY_OPERATION.format(package))
+                errors.append(self._clean(_OSV_QUERY_ERROR.format(package, exc)))
                 queried = None
             known = {item.get("id") for item in osv_records}
             follow_ups = list(
@@ -784,13 +786,13 @@ class AdvisoryClient:
                 log_path=self.http_log_path,
                 json=body,
             ) as response:
-                if response.status_code == _HTTP_NOT_FOUND:
-                    return None
                 response.raise_for_status()
                 payload = _decode_advisory(response)
-            if not isinstance(payload, dict):
-                raise ValueError(_RAISE_ADVISORY_QUERY_RESPONSE_MUST_BE_A_JSON_OBJECT)
-            return payload
+                if not isinstance(payload, dict):
+                    raise ValueError(
+                        _RAISE_ADVISORY_QUERY_RESPONSE_MUST_BE_A_JSON_OBJECT
+                    )
+                return payload
 
         payload = self._cached_json(key, fetch)
         if payload is not None and not isinstance(payload, dict):

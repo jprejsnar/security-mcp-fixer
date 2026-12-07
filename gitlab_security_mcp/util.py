@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import SubprocessError
-from time import perf_counter, process_time, sleep
+from time import perf_counter, process_time, sleep, thread_time
 from urllib.parse import quote
 
 import httpx
@@ -57,6 +57,9 @@ _MAX_GRAPHQL_ERRORS = 5
 _MAX_GRAPHQL_ERROR_CHARS = 300
 _GRAPHQL_ERRORS_MALFORMED = "malformed GraphQL error"
 _GRAPHQL_ERROR_UNKNOWN = "unknown GraphQL error"
+_MIN_LOGGED_LOCK_WAIT_SECONDS = 0.001
+_EMAIL_MARKER = "@"
+_MEMORY_KIND = "working_set" if os.name == "nt" else "peak_rss"
 _URL_WITH_USERINFO = re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@")
 _URL_QUERY_OR_FRAGMENT = re.compile(r"(?i)(https?://[^\s?#]+)[?#][^\s]*")
 _REDACTED_EMAIL = "[redacted-email]"
@@ -378,7 +381,7 @@ def _log_memory_unavailable(exc: BaseException) -> None:
 
 
 def _memory_bytes() -> int | None:
-    """Return this process's working set, or None when the OS will not report it."""
+    """Return the Windows working set or Unix peak RSS, if available."""
     try:
         if os.name == "nt":
             return _windows_working_set()
@@ -431,6 +434,7 @@ def _resource_counters() -> dict:
     stats = gc.get_stats()
     return {
         "cpu": process_time(),
+        "thread_cpu": thread_time(),
         "memory_bytes": _memory_bytes(),
         "gc_collections": [int(item["collections"]) for item in stats],
         "gc_collected": [int(item["collected"]) for item in stats],
@@ -462,6 +466,7 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
         "resource_scope": _RESOURCE_SCOPE,
         "child_resource_scope": _CHILD_RESOURCES_UNMEASURED,
         "cpu_seconds": round(cpu, 6),
+        "thread_cpu_seconds": round(after["thread_cpu"] - before["thread_cpu"], 6),
         "cpu_percent": (
             round(
                 (cpu / wall_seconds) * _CPU_PERCENT_SCALE, _CPU_PERCENT_DECIMAL_PLACES
@@ -472,6 +477,7 @@ def _resource_interval(before: dict, after: dict, wall_seconds: float) -> dict:
         "cpu_percent_unavailable_reason": (
             _CPU_SAMPLE_TOO_SHORT if wall_seconds < _MIN_CPU_SAMPLE_SECONDS else None
         ),
+        "memory_kind": _MEMORY_KIND,
         "memory_bytes": memory,
         "memory_delta_bytes": (
             None if memory is None or previous is None else memory - previous
@@ -616,6 +622,7 @@ def diagnostic_line() -> str:
         counters = _resource_counters()
         payload = {
             "process_cpu_seconds": round(counters["cpu"], 6),
+            "memory_kind": _MEMORY_KIND,
             "memory_bytes": counters["memory_bytes"],
             "gc_collections": counters["gc_collections"],
             "gc_collected": counters["gc_collected"],
@@ -693,20 +700,20 @@ def logged_lock(lock: threading.Lock | threading.RLock, name: str) -> Generator[
     """
     before = _resource_counters()
     started = perf_counter()
-    lock.acquire()
-    waited_ms = (perf_counter() - started) * 1000
+    interval = None
     try:
-        yield
+        with lock:
+            waited = perf_counter() - started
+            if waited >= _MIN_LOGGED_LOCK_WAIT_SECONDS:
+                interval = _resource_interval(before, _resource_counters(), waited)
+            yield
     finally:
-        lock.release()
-        if waited_ms >= 1:
+        if interval is not None:
             log_concurrency(
                 "lock_wait",
                 name,
-                wait_ms=round(waited_ms, 3),
-                **_resource_interval(
-                    before, _resource_counters(), perf_counter() - started
-                ),
+                wait_ms=round(waited * 1000, 3),
+                **interval,
             )
 
 
@@ -1057,7 +1064,7 @@ def timed_http_stream(
     started = perf_counter()
     response = None
     failure = None
-    _graphql_error_note.set(None)
+    graphql_scope = _graphql_error_note.set(None)
     try:
         with client.stream(method, url, **kwargs) as response:
             yield response
@@ -1065,6 +1072,8 @@ def timed_http_stream(
         failure = exc
         raise
     finally:
+        graphql_errors = _graphql_error_note.get()
+        _graphql_error_note.reset(graphql_scope)
         duration_ms = round((perf_counter() - started) * 1000, 3)
         record = {
             "event": "http_request",
@@ -1081,7 +1090,6 @@ def timed_http_stream(
             **exception_record(failure),
             **_resource_interval(before, _resource_counters(), duration_ms / 1000),
         }
-        graphql_errors = _graphql_error_note.get()
         if graphql_errors:
             record["graphql_errors"] = graphql_errors
         record["worker"] = record["thread"]
@@ -1228,7 +1236,8 @@ def redact_log_text(text: str) -> str:
     has no reliable pattern and is not detected here.
     """
     cleaned = redact(text, environment_secrets())
-    cleaned = _EMAIL_ADDRESS.sub(_REDACTED_EMAIL, cleaned)
+    if _EMAIL_MARKER in cleaned:
+        cleaned = _EMAIL_ADDRESS.sub(_REDACTED_EMAIL, cleaned)
     cleaned = _PHONE_NUMBER.sub(_REDACTED_PHONE, cleaned)
     cleaned = _LABELED_IDENTIFIER.sub(_redact_labeled_identifier, cleaned)
     cleaned = _SSN.sub(_REDACTED_SSN, cleaned)
@@ -1253,9 +1262,11 @@ def _sensitive_spans(text: str) -> list[tuple[int, int]]:
     """Return spans redact_log_text would replace, including those not yet flushed."""
     spans = [
         match.span()
-        for pattern in (_EMAIL_ADDRESS, _PHONE_NUMBER, _SSN, _LABELED_IDENTIFIER)
+        for pattern in (_PHONE_NUMBER, _SSN, _LABELED_IDENTIFIER)
         for match in pattern.finditer(text)
     ]
+    if _EMAIL_MARKER in text:
+        spans.extend(match.span() for match in _EMAIL_ADDRESS.finditer(text))
     for secret in environment_secrets():
         if not secret:
             continue

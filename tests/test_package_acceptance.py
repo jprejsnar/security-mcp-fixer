@@ -182,7 +182,18 @@ def test_gradle_shared_alignment_bumps_single_pin_and_checks_siblings(
     manifest = tmp_path / filename
     manifest.write_text(original, encoding="utf-8")
     properties = tmp_path / "gradle.properties"
-    properties.write_text("familyVersion=1.0.0\nother=7.0.0\n", encoding="utf-8")
+    property_text = (
+        "# Pinned version: 1.0.0 for another section.\r\n"
+        "\r\n"
+        "# 1.0.0 keeps the 0.9.9 fixes.\r\n"
+        "! Pinned to 1.0.0.\r\n"
+        "# Fixed in 1.0.0 for the original release.\r\n"
+        "# Current version: 1.0.0-rc1 was never used.\r\n"
+        "familyVersion=1.0.0  \r\n"
+        "# 1.0.0 keeps the other dependency's behavior.\r\n"
+        "other=1.0.0\r\n"
+    )
+    properties.write_bytes(property_text.encode("utf-8"))
     policy = tmp_path / ".github" / "versions.md"
     policy.parent.mkdir()
     policy.write_text(
@@ -221,9 +232,18 @@ def test_gradle_shared_alignment_bumps_single_pin_and_checks_siblings(
     # Assert
     assert result["status"] == "APPLIED"
     assert manifest.read_text(encoding="utf-8") == original
-    assert (
-        properties.read_text(encoding="utf-8") == "familyVersion=1.0.1\nother=7.0.0\n"
+    expected_properties = (
+        "# Pinned version: 1.0.0 for another section.\r\n"
+        "\r\n"
+        "# 1.0.1 keeps the 0.9.9 fixes.\r\n"
+        "! Pinned to 1.0.1.\r\n"
+        "# Fixed in 1.0.0 for the original release.\r\n"
+        "# Current version: 1.0.0-rc1 was never used.\r\n"
+        "familyVersion=1.0.1  \r\n"
+        "# 1.0.0 keeps the other dependency's behavior.\r\n"
+        "other=1.0.0\r\n"
     )
+    assert properties.read_bytes() == expected_properties.encode("utf-8")
     assert policy.read_text(encoding="utf-8").splitlines()[2:] == [
         "| familyVersion | `1.0.1` | `gradle.properties` |"
     ]

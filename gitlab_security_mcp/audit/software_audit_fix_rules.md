@@ -2,6 +2,8 @@
 
 The report changed no code. Fix only the items the human checked in section 7, and investigate each one in the current code before editing it. The audit prompt's "Per-file review checklist", "Language contracts", and "Evidence required before a finding" still apply.
 
+Before editing production code, read and follow any existing AI guardrail files in the target checkout that apply to the files you will change. Reuse rules already read during review; check for more specific rules if the fix touches a new directory.
+
 Apply a change only when all of these are true:
 
 1. You reproduced the defect, or you can show the exact path, input, and wrong result in the current code.

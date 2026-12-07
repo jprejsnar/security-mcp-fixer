@@ -513,7 +513,7 @@ def test_editor_command_ignores_an_editor_without_its_cli(tmp_path):
     assert command is None
 
 
-def _editor_with_installed(monkeypatch, tmp_path, listing):
+def _editor_with_installed(monkeypatch, tmp_path, listing, *, upgraded_listing=None):
     """Fake an editor CLI whose extension list prints ``listing``; return its calls."""
     calls = []
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -532,7 +532,14 @@ def _editor_with_installed(monkeypatch, tmp_path, listing):
     def run(argv, **_kwargs):
         """Answer the list request and record every editor invocation."""
         calls.append(argv)
-        stdout = listing if "--list-extensions" in argv else ""
+        if "--list-extensions" not in argv:
+            stdout = ""
+        elif upgraded_listing is not None and any(
+            "--install-extension" in call for call in calls
+        ):
+            stdout = upgraded_listing
+        else:
+            stdout = listing
         return type(
             "Completed", (), {"returncode": 0, "stdout": stdout, "stderr": ""}
         )()
@@ -598,13 +605,17 @@ def test_an_upgraded_extension_asks_open_windows_to_reload(monkeypatch, tmp_path
     """An open window keeps the old extension, so the new version is announced."""
     # Arrange
     listing = "local-security-tools.gitlab-security-progress@0.0.1\n"
-    calls = _editor_with_installed(monkeypatch, tmp_path, listing)
+    installed = f"local-security-tools.gitlab-security-progress@{_bundled_version()}\n"
+    calls = _editor_with_installed(
+        monkeypatch, tmp_path, listing, upgraded_listing=installed
+    )
 
     # Act
     install_progress_extension()
 
     # Assert
     assert any("--install-extension" in argv for argv in calls)
+    assert "--list-extensions" in calls[-1]
     assert reload_required_version() == _bundled_version()
 
 
@@ -660,7 +671,7 @@ def test_server_startup_installs_when_an_editor_launched_it(monkeypatch, tmp_pat
     install_progress_extension()
 
     # Assert
-    argv, kwargs = calls[-1]
+    argv, kwargs = next(call for call in calls if "--install-extension" in call[0])
     assert "--install-extension" in argv
     assert argv[-1] == "--force"
     assert Path(argv[-2]).name == "gitlab-security-progress.vsix"
@@ -743,12 +754,17 @@ def test_editor_commands_include_cursor_and_visual_studio_code(tmp_path):
     assert all(command[1].endswith("cli.js") for command in commands)
 
 
-def test_standalone_install_covers_cursor_and_visual_studio_code(monkeypatch, tmp_path):
+@pytest.mark.parametrize("keep_old_version", [False, True])
+def test_standalone_install_covers_cursor_and_visual_studio_code(
+    monkeypatch, tmp_path, caplog, keep_old_version
+):
     """A shell that is not an editor still installs into both detected editors."""
     # Arrange
     cursor = _editor_with_cli(tmp_path / "cursor", "Cursor.exe")
     code = _editor_with_cli(tmp_path / "Microsoft VS Code", "Code.exe")
     calls = []
+    upgraded = set()
+    old_version = "0.0.1"
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "gitlab_security_mcp.progress.extension._owning_editor_command",
@@ -762,16 +778,26 @@ def test_standalone_install_covers_cursor_and_visual_studio_code(monkeypatch, tm
     def run(argv, **_kwargs):
         """Record the editor install invocation."""
         calls.append(argv)
-        return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if "--install-extension" in argv and not (
+            keep_old_version and argv[0] == str(cursor)
+        ):
+            upgraded.add(argv[0])
+        version = _bundled_version() if argv[0] in upgraded else old_version
+        stdout = f"local-security-tools.gitlab-security-progress@{version}\n"
+        return type(
+            "Completed", (), {"returncode": 0, "stdout": stdout, "stderr": ""}
+        )()
 
     monkeypatch.setattr("gitlab_security_mcp.progress.extension.run_for_lifetime", run)
 
     # Act
-    install_editor_progress_extensions()
+    verified = install_editor_progress_extensions()
 
     # Assert
     installed = [argv[0] for argv in calls if "--install-extension" in argv]
     assert installed == [str(cursor), str(code)]
+    assert verified is not keep_old_version
+    assert ("version verification failed" in caplog.text) is keep_old_version
 
 
 def test_unit_tests_do_not_install_the_extension(monkeypatch):

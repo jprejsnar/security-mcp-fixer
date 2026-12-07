@@ -15,7 +15,7 @@ from gitlab_security_mcp.dependencies.manifests import (
 )
 from gitlab_security_mcp.dependencies.remediate import plan_remediation
 from gitlab_security_mcp.gitlab.client import GitLabClient, normalize_finding
-from gitlab_security_mcp.review.advisory import AdvisoryClient
+from gitlab_security_mcp.review.advisory import OSV_QUERY, AdvisoryClient
 
 OSV = {
     "id": "GHSA-test",
@@ -40,12 +40,15 @@ def test_advisory_sites_include_attempts_but_not_unused_providers(mode):
     """Report sites used even when providers return no record or fail."""
     # Arrange
     visited = set()
+    query_success_status = 200
 
     def handler(request):
         """Supply advisory data or a deterministic no-record/service failure."""
         visited.add(f"{request.url.scheme}://{request.url.host}")
         if mode == "resolved" and request.url.host == "api.osv.dev":
             return httpx.Response(200, json=OSV)
+        if mode == "missing" and str(request.url) == OSV_QUERY:
+            return httpx.Response(query_success_status, json={})
         return httpx.Response(404 if mode == "missing" else 503)
 
     # Act

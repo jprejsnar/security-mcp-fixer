@@ -196,17 +196,22 @@ if ($leftovers.Count -gt 0) {
     Write-Warning ("An interrupted earlier install left invalid distribution directories. " +
         "They were not deleted automatically: " + (($leftovers | ForEach-Object { $_.FullName }) -join ', '))
 }
-Write-Host 'Installation and dependency checks completed. Reopen VS Code/Cursor and start the MCP server.'
+Write-Host 'MCP server installation and dependency checks completed.'
 $extensionVersion = (& $python -c "import gitlab_security_mcp; print(gitlab_security_mcp.__version__)" | Select-Object -Last 1).Trim()
-& $python -c "from gitlab_security_mcp.progress.extension import install_editor_progress_extensions; install_editor_progress_extensions()"
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning 'The progress extension installer did not finish. Use the VSIX path below.'
+& $python -c "from gitlab_security_mcp.progress.extension import install_editor_progress_extensions; raise SystemExit(0 if install_editor_progress_extensions() else 1)"
+$progressVerified = ($LASTEXITCODE -eq 0)
+if ($progressVerified) {
+    Write-Host "Progress extension $extensionVersion verified in each detected editor. Reload any open editor windows."
+}
+else {
+    Write-Warning "Progress extension $extensionVersion was not verified in every editor. Use the VSIX below for any editor that still reports the old version."
 }
 $progressVsix = Join-Path $installRoot "gitlab-security-progress-$extensionVersion.vsix"
 & $python -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress.extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $progressVsix -PathType Leaf)) {
-    Write-Host "The installer installs progress extension $extensionVersion into each detected VS Code and Cursor. Otherwise use Extensions: Install from VSIX with $progressVsix. The MCP server only writes progress.json."
+    Write-Host "Manual fallback: use Extensions: Install from VSIX with $progressVsix, then reload the window."
 }
 else {
     Write-Warning 'Writing the progress extension VSIX failed. Review the error above.'
 }
+Write-Host 'Reopen VS Code/Cursor and start the MCP server.'

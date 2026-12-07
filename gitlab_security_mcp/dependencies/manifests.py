@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from io import StringIO
@@ -983,15 +984,7 @@ def _nested_nuget(name: str) -> str:
 
 def locate_nuget(root: Path, name: str, files: list[Path]) -> PackageHit | None:
     """Locate a NuGet reference in project or central package metadata."""
-    pattern = re.compile(
-        rf'<PackageReference\s+Include="{re.escape(name)}"\s+Version="([^"]+)"',
-        re.IGNORECASE,
-    )
-    nested = re.compile(_nested_nuget(name), re.IGNORECASE)
-    central = re.compile(
-        rf'<PackageVersion\s+Include="{re.escape(name)}"\s+Version="([^"]+)"',
-        re.IGNORECASE,
-    )
+    patterns = _nuget_pin_patterns(name)
     for path in files:
         if (
             path.suffix.lower() not in {".csproj", ".fsproj", ".vbproj"}
@@ -999,22 +992,16 @@ def locate_nuget(root: Path, name: str, files: list[Path]) -> PackageHit | None:
         ):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        nested_match = nested.search(text)
-        found = None
-        if match := pattern.search(text):
-            found = match.group(1)
-        elif nested_match:
-            found = nested_match.group(2)
-        elif match := central.search(text):
-            found = match.group(1)
-        if found:
+        match = _active_nuget_pin(text, patterns)
+        if match is not None:
+            found = match[2].strip()
             lock = path.parent / "packages.lock.json"
             return PackageHit(
                 ecosystem="NuGet",
                 manager="nuget",
                 name=name,
-                version=found.strip(),
-                spec=found.strip(),
+                version=found,
+                spec=found,
                 manifest=_rel(root, path),
                 lockfile=_rel(root, lock) if lock.exists() else None,
                 direct=True,
@@ -1347,22 +1334,20 @@ def _pnpm_without_selected_overrides(
     )
 
 
-def _pnpm_remove_stale_override_comments(
+def _pnpm_update_override_comments(
     text: str,
     overrides: CommentedMap,
     selectors: dict[str, str | None],
-    installed: str | None,
+    version: str,
 ) -> str:
-    """Remove obsolete notes attached to existing pins, not adjacent entries."""
+    """Refresh the selected YAML pins' current-version notes in place."""
     lines = text.splitlines(keepends=True)
-    removed = set()
     for selector, previous in selectors.items():
         if previous is None:
             continue
-        versions = "|".join(
-            re.escape(value) for value in (previous.lstrip("^~"), installed) if value
-        )
-        old_version = re.compile(rf"(?<![\w.+-])(?:{versions})(?![\w+-]|\.\d)")
+        rationale = _current_pin_comment(selector, previous.lstrip("^~"), version)
+        if rationale is None:
+            continue
         index, column = overrides.lc.key(selector)
         indent = " " * column
         start = index
@@ -1372,16 +1357,18 @@ def _pnpm_remove_stale_override_comments(
             and lines[start - 1][column:].startswith("#")
         ):
             start -= 1
-        if any(old_version.search(line) for line in lines[start:index]):
-            removed.update(range(start, index))
+        for comment_index in range(start, index):
+            body_start = column + 1
+            line = lines[comment_index]
+            lines[comment_index] = line[:body_start] + rationale(line[body_start:])
         value_index, value_column = overrides.lc.value(selector)
         if value_index == index:
-            comment = re.search(r"\s+(#.*)", lines[index][value_column:])
-            if comment and old_version.search(comment[1]):
-                body = lines[index][: value_column + comment.start()]
-                newline = lines[index][len(lines[index].rstrip("\r\n")) :]
-                lines[index] = body + newline
-    return "".join(line for index, line in enumerate(lines) if index not in removed)
+            comment = re.search(r"[ \t]+#", lines[index][value_column:])
+            if comment:
+                body_start = value_column + comment.end()
+                line = lines[index]
+                lines[index] = line[:body_start] + rationale(line[body_start:])
+    return "".join(lines)
 
 
 def verify_pnpm_lock_overrides(
@@ -1493,11 +1480,11 @@ def add_npm_override(
             if not isinstance(overrides, dict):
                 raise ValueError(_RAISE_PNPM_WORKSPACE_OVERRIDES_MUST_CONTAIN_A_MAPPING)
             if isinstance(overrides, CommentedMap):
-                cleaned = _pnpm_remove_stale_override_comments(
-                    text, overrides, chosen, installed
+                updated_comments = _pnpm_update_override_comments(
+                    text, overrides, chosen, version
                 )
-                if cleaned != text:
-                    text = cleaned
+                if updated_comments != text:
+                    text = updated_comments
                     data = yaml.load(text.replace("\r\n", "\n"))
                     overrides = data["overrides"]
             package_data = _read_json(path.parent / "package.json") or {}
@@ -1555,28 +1542,78 @@ def add_npm_override(
 def update_csproj_version(
     root: Path, manifest: str, package: str, version: str
 ) -> bool:
-    """Bump one PackageReference or PackageVersion attribute."""
+    """Bump one NuGet pin and update its adjacent current-version rationale."""
     path = _destination(root, manifest)
     text = _read(path)
-    patterns = [
+    match = _active_nuget_pin(text, _nuget_pin_patterns(package))
+    if match is None:
+        return False
+    prefix = text[: match.start()]
+    rationale = _current_pin_comment(package, match[2].strip(), version)
+    if rationale is not None:
+        prefix = _nuget_pin_comment_prefix(
+            prefix, list(_XML_COMMENT.finditer(prefix)), rationale
+        )
+    _write(
+        path,
+        prefix + text[match.start() : match.start(2)] + version + text[match.end(2) :],
+    )
+    return True
+
+
+def _nuget_pin_patterns(package: str) -> tuple[re.Pattern[str], ...]:
+    """Match supported NuGet declarations in discovery and update order."""
+    return (
         re.compile(
-            rf'(<PackageReference\s+Include="{re.escape(package)}"\s+Version=")[^"]+(")',
+            rf'(<PackageReference\s+Include="{re.escape(package)}"\s+Version=")([^"]+)(")',
             re.IGNORECASE,
         ),
         re.compile(_nested_nuget(package), re.IGNORECASE),
         re.compile(
-            rf'(<PackageVersion\s+Include="{re.escape(package)}"\s+Version=")[^"]+(")',
+            rf'(<PackageVersion\s+Include="{re.escape(package)}"\s+Version=")([^"]+)(")',
             re.IGNORECASE,
         ),
-    ]
+    )
+
+
+def _active_nuget_pin(
+    text: str, patterns: tuple[re.Pattern[str], ...]
+) -> re.Match[str] | None:
+    """Find the same uncommented pin for discovery and editing."""
+    active = _XML_COMMENT.sub(lambda match: " " * len(match[0]), text)
     for pattern in patterns:
-        updated, count = pattern.subn(
-            lambda match: _replace_groups(match, version), text, count=1
+        for match in pattern.finditer(active):
+            if match[2].strip() and text[match.start(2) : match.end(2)] == match[2]:
+                return match
+    return None
+
+
+_XML_COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_XML_COMMENT_PIN_GAP = re.compile(r"[ \t]*\r?\n[ \t]*")
+
+
+def _nuget_pin_comment_prefix(
+    prefix: str, comments: list[re.Match[str]], update: Callable[[str], str]
+) -> str:
+    """Rewrite only standalone comments directly above the selected XML element."""
+    boundary = len(prefix)
+    for comment in reversed(comments):
+        if comment.end() > boundary:
+            continue
+        line_start = prefix.rfind("\n", 0, comment.start()) + 1
+        if prefix[
+            line_start : comment.start()
+        ].strip() or not _XML_COMMENT_PIN_GAP.fullmatch(
+            prefix[comment.end() : boundary]
+        ):
+            break
+        prefix = (
+            prefix[: comment.start(1)]
+            + "".join(update(line) for line in comment[1].splitlines(keepends=True))
+            + prefix[comment.end(1) :]
         )
-        if count == 1:
-            _write(path, updated)
-            return True
-    return False
+        boundary = comment.start()
+    return prefix
 
 
 _NUGET_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
@@ -1981,13 +2018,54 @@ def gradle_version_files(
     return files
 
 
+_GRADLE_PROPERTY_COMMENT = re.compile(r"^[ \t]*[#!]")
+_CURRENT_PIN_COMMENT = (
+    r"^[ \t]*"
+    r"(?:(?:(?:(?i:current version|pinned version)|{key})[ \t]*[:=][ \t]*"
+    r"|(?i:pinned to|requested minimum is)[ \t]+){old}(?![\w+-]|\.[\w.])"
+    r"|{old}(?=[ \t]+(?i:keeps|retains|preserves|includes|carries|contains)\b))"
+)
+
+
+def _current_pin_comment(
+    key: str, old: str, version: str
+) -> Callable[[str], str] | None:
+    """Return a rewriter for explicit current-pin wording, not historical versions."""
+    if old == version or parse_version(old) is None:
+        return None
+    pattern = re.compile(
+        _CURRENT_PIN_COMMENT.format(key=re.escape(key), old=re.escape(old))
+    )
+
+    def update(body: str) -> str:
+        """Replace only the matched version at the end of the current-pin phrase."""
+        return pattern.sub(lambda match: match[0][: -len(old)] + version, body, count=1)
+
+    return update
+
+
 def _gradle_property_text(text: str, key: str, version: str) -> str:
-    """Update an unambiguous exact property without changing other pins."""
-    pattern = re.compile(rf"(?m)^([ \t]*{re.escape(key)}[ \t]*=[ \t]*)[^\r\n]*(\r?)$")
-    if len(list(pattern.finditer(text))) > 1:
+    """Update an exact property and the current pin in its adjacent rationale."""
+    key_pattern = re.escape(key)
+    pattern = re.compile(
+        rf"(?m)^([ \t]*{key_pattern}[ \t]*=[ \t]*)([^\r\n]*?)([ \t]*\r?)$"
+    )
+    matches = list(pattern.finditer(text))
+    if len(matches) > 1:
         raise ValueError(_RAISE_DUPLICATE_GRADLE_VERSION_PROPERTIES_REQUIRE_REVIEW)
-    if pattern.search(text):
-        return pattern.sub(lambda match: match[1] + version + match[2], text, count=1)
+    if matches:
+        match = matches[0]
+        old = match[2]
+        before = text[: match.start()]
+        if rationale := _current_pin_comment(key, old, version):
+            lines = before.splitlines(keepends=True)
+            for index in range(len(lines) - 1, -1, -1):
+                line = lines[index]
+                if not (comment := _GRADLE_PROPERTY_COMMENT.match(line)):
+                    break
+                lines[index] = line[: comment.end()] + rationale(line[comment.end() :])
+            before = "".join(lines)
+        return before + match[1] + version + match[3] + text[match.end() :]
     newline = "\r\n" if "\r\n" in text else "\n"
     return text.rstrip("\r\n") + newline + key + "=" + version + newline
 

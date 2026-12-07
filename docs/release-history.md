@@ -4,6 +4,20 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-06
 
+The study-service run finished without a model-usage receipt because Cursor ran the hook outside the server's source checkout and Python could not import the package. The hook now loads the package from the running server's location without changing the editor's working directory, and accepts the host's camelCase reasoning count when supplied.
+
+NuGet discovery and edits now agree on the active pin even when XML comments contain examples. Oversized Copilot logs only report a complete turn from the bounded tail. Invalid OSV package-query responses no longer stop fallback lookups, and prior-run cleanup preserves logs with recorded GraphQL errors even when HTTP reports success.
+
+GitLab source-fix handoffs and selected audit fix rules now require the host to follow existing AI guardrails in the target checkout before editing production code.
+
+pnpm workspace overrides and NuGet project and central package pins now follow the Gradle comment rule: update explicit current-pin references, preserving historical versions and unrelated notes. JSON manifests remain comment-free.
+
+Gradle property updates now refresh adjacent comments that explicitly name the current pin. Historical fix versions, unrelated comments, and the file's line endings stay unchanged.
+
+The Windows installer now verifies that each detected editor reports the bundled progress extension version. The progress header flags a version mismatch and always shows the AI token fields. VS Code Copilot SDK stop hooks read the named session's usage events, and the progress view can display a newer checkout-scoped receipt without waiting for another MCP progress update.
+
+The studyservice-core runtime archive showed a DNS precheck blocker that cleared on retry, Gradle deprecations from the audited build, two successful GitLab GraphQL calls, and one expected advisory-record 404. Lock telemetry now measures the wait separately from time spent holding the lock. Resource spans distinguish calling-thread CPU and peak RSS from working-set samples. Command previews label their hash scope; full-log readers report their capture cost and skip the email scan when the marker is absent. Routine status polls omit saved review details while retaining selected IDs and outcomes. Nested HTTP spans keep their own GraphQL errors, and advisory query POST failures are not mistaken for missing records. The archive did not measure child usage or billed model tokens.
+
 The task-executor-host archive completed without logged errors or warnings, but its zero-finding download was followed by a misleading `ASSESSMENT_REQUIRED` false-positive receipt. A complete empty download now reports `NO_FALSE_POSITIVES` without asking for another assessment or approval. Empty results from missing or truncated downloads still require assessment, with an explicit incomplete-download message. The reviewed run's two GraphQL calls succeeded, its final tool token record was archived, sampled process memory peaked near 95 MiB, and no uncollectable GC objects were recorded. Child resource use and billed AI tokens remain unmeasured.
 
 The patient-web runtime archive exposed a precheck refusal with no archived blocker reason and repeated progress dominating estimated tool-token traffic. Workflow blockers now log their status, checkout and reason. Routine successful handoffs and empty selections return one progress line while preserving every live update and full failure diagnostics. Failed statuses such as `PRECHECK_FAILED` set the MCP error flag and failed editor state. The final tool's token record is merged into the same run zip after middleware emits it; refresh failures are explicit and are not cached as success. This run's GraphQL calls succeeded, no fan-out work was needed, measured memory stayed near 100 MB, and GC reported no uncollectable objects. The Windows focus warning was environmental; missing billed token counts and child resource measurements remain unknown.

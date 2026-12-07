@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,8 @@ _GIT_WARNING_SEPARATOR = " | "
 _GIT_LINE_ENDING_NOTICE = re.compile(r"\b(?:CR)?LF will be replaced by (?:CR)?LF\b")
 _COMMAND_LOG_LOCATIONS = " stdout_log={} stderr_log={}"
 _COMMAND_READER_FAILURE = "Command output reader failed stream=%s: %s"
+_COMMAND_READER_TASK = "command-reader:{}"
+_COMMAND_HASH_SCOPE = "retained_preview"
 _RAISE_COMMAND_PIPES_WERE_NOT_OPENED = "Command pipes were not opened"
 _RAISE_COULD_NOT_FIND_SUSPENDED_COMMAND_THREAD = (
     "Could not find suspended command thread"
@@ -1110,20 +1113,23 @@ class CommandRunner:
 
         def read_stream(name: str, pipe) -> None:
             """Capture a capped stream or record its reader exception."""
+            log_path = log_paths.get(name)
+            task = _COMMAND_READER_TASK.format(name)
             try:
-                result = _read_capped(
-                    pipe,
-                    self.max_output,
-                    stop,
-                    log_path=log_paths.get(name),
-                    on_output=(lambda block: progress.feed(name, block))
-                    if progress is not None
-                    else None,
-                )
+                with log_task(task) if log_path is not None else nullcontext():
+                    result = _read_capped(
+                        pipe,
+                        self.max_output,
+                        stop,
+                        log_path=log_path,
+                        on_output=(lambda block: progress.feed(name, block))
+                        if progress is not None
+                        else None,
+                    )
             except (Exception, KeyboardInterrupt, SystemExit) as exc:
                 log_concurrency(
                     "worker_error",
-                    f"command-reader:{name}",
+                    task,
                     **exception_record(exc),
                 )
                 logging.getLogger(_LOGGER_NAME).warning(
@@ -1193,6 +1199,7 @@ class CommandRunner:
             "cwd": redact_log_text(str(cwd)),
             "exit_code": result.exit_code,
             "duration_ms": result.duration_ms,
+            "output_hash_scope": _COMMAND_HASH_SCOPE,
             "stdout_sha256": result.stdout_sha256,
             "stderr_sha256": result.stderr_sha256,
             "truncated": result.truncated,

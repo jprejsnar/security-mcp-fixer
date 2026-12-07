@@ -65,7 +65,10 @@ def _parse_failure(exc: BaseException) -> str:
 _SERVER_LOG_MEMBER = "server.log"
 _SERVER_LOG_COPY_BYTES = 64 * 1024
 _HTTP_NOT_FOUND = 404
+_HTTP_GET = "GET"
+_HTTP_ADVISORY_SOURCE = "advisory"
 _HTTP_ERROR_STATUS = 400
+_GRAPHQL_FAILURE = "GraphQL response reported errors"
 _MAX_RECORDED_ERRORS = 100
 _MAX_RUN_STATE_BYTES = 20_000_000
 _MAX_LOG_LINE_BYTES = 1024 * 1024
@@ -145,12 +148,17 @@ def _record_failure(record: dict) -> str | None:
         if isinstance(record.get(key), int) and record[key] != 0:
             return f"Command exited with code {record[key]}"
     status = record.get("status_code")
-    advisory_miss = record.get("source") == "advisory" and status == _HTTP_NOT_FOUND
-    if not advisory_miss:
-        if record.get("error"):
-            return "Recorded execution/HTTP error"
-        if isinstance(status, int) and status >= _HTTP_ERROR_STATUS:
-            return f"HTTP request failed with status {status}"
+    advisory_miss = (
+        record.get("source") == _HTTP_ADVISORY_SOURCE
+        and record.get("method", _HTTP_GET) == _HTTP_GET
+        and status == _HTTP_NOT_FOUND
+    )
+    if record.get("error"):
+        return "Recorded execution/HTTP error"
+    if record.get("graphql_errors"):
+        return _GRAPHQL_FAILURE
+    if not advisory_miss and isinstance(status, int) and status >= _HTTP_ERROR_STATUS:
+        return f"HTTP request failed with status {status}"
     if str(record.get("level", "")).upper() in {"ERROR", "FATAL", "CRITICAL"}:
         return "Error-level log entry"
     if isinstance(record.get("status"), str) and record["status"] in {

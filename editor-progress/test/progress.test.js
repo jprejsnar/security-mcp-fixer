@@ -126,8 +126,9 @@ test("the panel and tooltip show the MCP server and extension versions", () => {
   try {
     ui.presenter.update([{ ...snapshot(), server_version: "1.0.59" }]);
     ui.presenter.show();
-    const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion}`;
-    assert.equal(ui.bars[0].tooltip.split("\n")[0], expected);
+    const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion} | AI tokens: billed not reported | reasoning not reported`;
+    assert.ok(ui.bars[0].tooltip.startsWith(expected));
+    assert.match(ui.bars[0].tooltip, /Versions differ: .*reload the window/);
     assert.ok(ui.panels[0].webview.html.includes(expected));
     ui.presenter.update([snapshot({ completed: 3 })]);
     assert.match(ui.bars[0].tooltip, /^MCP server vunknown/);
@@ -150,8 +151,41 @@ test("the version line shows host billed and reasoning counts", () => {
     ...snapshot(), server_version: "1.0.91", model_usage: usage
   }]);
   const line = ui.bars[0].tooltip.split("\n")[0];
-  assert.match(line, /MCP server v1\.0\.91 \| Progress extension v.+ \| billed 1040 \| reasoning 12 \| cache read 800 \| cache write 100/);
+  assert.match(line, /MCP server v1\.0\.91 \| Progress extension v.+ \| AI tokens: billed 1040 \| reasoning 12 \| cache read 800 \| cache write 100/);
   ui.presenter.dispose();
+});
+
+test("a newer stop-hook receipt updates the version line for its checkout only", t => {
+  const os = require("os"), path = require("path");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gitlab-usage-"));
+  const receipt = path.join(directory, "model-usage.json");
+  const root = path.join(directory, "repo");
+  const key = process.platform === "linux" ? root : root.toLowerCase();
+  const ui = harness();
+  const previous = process.env.GITLAB_SECURITY_MODEL_USAGE;
+  process.env.GITLAB_SECURITY_MODEL_USAGE = receipt;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITLAB_SECURITY_MODEL_USAGE;
+    else process.env.GITLAB_SECURITY_MODEL_USAGE = previous;
+    ui.presenter.dispose();
+    fs.unlinkSync(receipt);
+    fs.rmdirSync(directory);
+  });
+  const snapshotWithUsage = {
+    ...snapshot(), repo_root: root, server_version: require("../package.json").version,
+    model_usage: { billed_tokens: 10, recorded_at: "2026-12-06T20:00:00Z" }
+  };
+  ui.presenter.update([snapshotWithUsage]);
+  assert.match(ui.bars[0].tooltip, /billed 10/);
+  fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
+    [key]: { billed_tokens: 42, reasoning_tokens: 3, recorded_at: "2026-12-06T20:01:00Z" }
+  } }));
+  ui.presenter.update([snapshotWithUsage]);
+  assert.match(ui.bars[0].tooltip, /billed 42 \| reasoning 3/);
+  assert.ok(ui.panels[0].webview.html.includes("billed 42 | reasoning 3"));
+  assert.doesNotMatch(ui.bars[0].tooltip, /Versions differ/);
+  ui.presenter.update([{ ...snapshot(), repo_root: path.join(directory, "other") }]);
+  assert.match(ui.bars[0].tooltip, /billed not reported/);
 });
 
 test("the seven-job bar stays visible while command and worker receipts change", () => {

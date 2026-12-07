@@ -79,6 +79,14 @@ def test_default_status_omits_repeated_workflow_evidence(
         "current": 3,
         "jobs": [{"number": 3, "status": "RUNNING"}],
         "package_reviews": {"one": {"documentation": "Reviewed source. " * 3000}},
+        "package_selection": {
+            "selected_ids": ["one"],
+            "approved_findings": [{"id": "one", "evidence": "Saved evidence. " * 100}],
+        },
+        "false_positive_result": {
+            "status": "NO_FALSE_POSITIVES",
+            "excluded": [{"id": "two", "reason": "Saved reason. " * 100}],
+        },
         "final_result": {
             "status": "WORKFLOW_COMPLETE",
             "report_path": str(tmp_path / "report.md"),
@@ -102,6 +110,10 @@ def test_default_status_omits_repeated_workflow_evidence(
     assert compact["workflow"]["current"] == 3
     assert compact["workflow"]["package_review_count"] == 1
     assert compact["workflow"]["jobs"] == original["jobs"]
+    assert compact["workflow"]["package_selection"] == {"selected_ids": ["one"]}
+    assert compact["workflow"]["false_positive_result"] == {
+        "status": original["false_positive_result"]["status"],
+    }
     assert compact["workflow"]["final_result"]["log_archive"]["error"] == "disk full"
     assert len(json.dumps(compact)) < len(json.dumps(recovered)) * 0.1
     assert recovered["workflow"] == original

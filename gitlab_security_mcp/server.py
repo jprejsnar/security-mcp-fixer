@@ -278,7 +278,11 @@ _CONTAINER_RESULT_GUIDANCE = (
 )
 _SOURCE_FIX_HANDOFF_MESSAGE = (
     "Implement only these human-selected GitLab source fixes. Leave unchecked "
-    "issues unchanged. Reuse the source and review already returned by "
+    "issues unchanged. Before editing production code, read and follow any "
+    "existing AI guardrail files in the target checkout that apply to the "
+    "files you will change (for example AGENTS.md, .github/copilot-instructions.md, "
+    "and .cursor/rules). Reuse rules already read for this checkout. "
+    "Reuse the source and review already returned by "
     "verify_security_finding; open callers or changed code when needed. Report "
     "the current finding with complete_security_run(progress={id,message}). Call "
     "complete_security_run(code_results=[{id,status:fixed|failed,reason}]) "
@@ -3688,21 +3692,29 @@ def _publish_audit_progress(result: dict[str, Any]) -> None:
         sink(text)
 
 
+_WORKFLOW_RECEIPT_OMISSIONS = {
+    "package_selection": frozenset({"approved_findings"}),
+    "false_positive_result": frozenset({"excluded"}),
+    "final_result": frozenset({"final_summary_markdown"}),
+}
+
+
 def _compact_workflow(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Keep live jobs and outcomes without resending saved package-review evidence."""
+    """Keep live jobs and outcomes without resending saved review evidence."""
     compact = {
         key: deepcopy(value)
         for key, value in receipt.items()
-        if key not in {"package_reviews", "final_result"}
+        if key != "package_reviews" and key not in _WORKFLOW_RECEIPT_OMISSIONS
     }
     if "package_reviews" in receipt:
         compact["package_review_count"] = len(receipt["package_reviews"])
-    if "final_result" in receipt:
-        compact["final_result"] = {
-            key: deepcopy(value)
-            for key, value in receipt["final_result"].items()
-            if key != "final_summary_markdown"
-        }
+    for name, omitted in _WORKFLOW_RECEIPT_OMISSIONS.items():
+        if name in receipt:
+            compact[name] = {
+                key: deepcopy(value)
+                for key, value in receipt[name].items()
+                if key not in omitted
+            }
     return compact
 
 

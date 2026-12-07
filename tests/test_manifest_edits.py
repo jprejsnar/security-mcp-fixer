@@ -587,13 +587,13 @@ def test_pnpm_ambiguous_existing_overrides_are_not_rewritten(tmp_path, override)
             "  # Requested minimum is 7.0.0.\n  example: ^7.0.0\n",
             "example",
             "^7.0.0",
-            "",
+            "  # Requested minimum is 8.0.3.\n",
         ),
         (
             "  # Old resolution: 7.0.2.\n  example: ~7.0.1\n",
             "example",
             "~7.0.1",
-            "",
+            "  # Old resolution: 7.0.2.\n",
         ),
         (
             '  # Keep the newer consumer separate.\n  "example@^8": 8.0.3\n',
@@ -687,15 +687,15 @@ def test_pnpm_rejects_changed_scope_after_approval(tmp_path):
     assert workspace.read_text(encoding="utf-8") == changed
 
 
-def test_pnpm_override_removes_stale_comments_only_for_updated_pins(tmp_path):
-    """Drop a stale note as a block, without changing unrelated comments."""
+def test_pnpm_override_updates_only_explicit_current_pin_comments(tmp_path):
+    """Refresh current pin text without dropping history or unrelated notes."""
     # Arrange
     workspace = tmp_path / "pnpm-workspace.yaml"
     original = (
         "overrides:\r\n"
-        "  # Requested minimum intentionally crosses majors to 11.0.4.\r\n"
-        "  # This is not a CVE security floor.\r\n"
-        "  'minimatch@9': '11.0.4' # Requested version was 11.0.4.\r\n"
+        "  # 11.0.4 keeps the 10.0.0 fixes.\r\n"
+        "  # Originally fixed in 11.0.4.\r\n"
+        "  'minimatch@9': '11.0.4' # Pinned to 11.0.4.\r\n"
         "  # A separate consumer still needs its override.\r\n"
         "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
         "  # This is about 11.0.40, not the current pin.\r\n"
@@ -710,7 +710,9 @@ def test_pnpm_override_removes_stale_comments_only_for_updated_pins(tmp_path):
     # Assert
     assert workspace.read_bytes().decode("utf-8") == (
         "overrides:\r\n"
-        "  'minimatch@9': '11.0.10'\r\n"
+        "  # 11.0.10 keeps the 10.0.0 fixes.\r\n"
+        "  # Originally fixed in 11.0.4.\r\n"
+        "  'minimatch@9': '11.0.10' # Pinned to 11.0.10.\r\n"
         "  # A separate consumer still needs its override.\r\n"
         "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
         "  # This is about 11.0.40, not the current pin.\r\n"
@@ -887,6 +889,64 @@ def test_pnpm_lock_override_rejects_reported_version_even_when_target_exists(tmp
 
     # Assert
     assert (tmp_path / "pnpm-lock.yaml").is_file()
+
+
+@pytest.mark.parametrize(
+    ("manifest", "declaration"),
+    [
+        ("App.csproj", '<PackageReference Include="Serilog" Version="{version}" />'),
+        (
+            "App.csproj",
+            '<PackageReference Include="Serilog">\r\n    <Version>{version}</Version>\r\n  </PackageReference>',
+        ),
+        (
+            "Directory.Packages.props",
+            '<PackageVersion Include="Serilog" Version="{version}" />',
+        ),
+    ],
+)
+def test_nuget_updates_the_active_pin_and_its_adjacent_comments(
+    tmp_path, manifest, declaration
+):
+    """Refresh explicit current-pin text while preserving history and XML layout."""
+    # Arrange
+    old, new = "3.0.0", "3.0.10"
+    example = "2.0.0"
+    project = tmp_path / manifest
+    start = (
+        "<Project><ItemGroup>\r\n"
+        f'  <!-- Example: <PackageReference Include="Serilog" Version="{example}" /> -->\r\n'
+        f"  <!-- Pinned to {old}. -->\r\n\r\n"
+    )
+    history = f"    Originally fixed in {old}.\r\n  -->\r\n  "
+    tail = (
+        f"\r\n  <!-- Pinned to {old}. -->\r\n"
+        f'  <PackageReference Include="Other" Version="{old}" />\r\n'
+        "</ItemGroup></Project>\r\n"
+    )
+
+    def contents(pin):
+        """Build the expected bytes with only the active pin references changed."""
+        return (
+            start + f"  <!-- Current version: {pin}. -->\r\n"
+            f"  <!--\r\n    {pin} keeps the 2.9.0 fixes.\r\n"
+            + history
+            + declaration.format(version=pin)
+            + tail
+        ).encode("utf-8")
+
+    project.write_bytes(contents(old))
+
+    # Act
+    before, _ = locate_package(tmp_path, "Serilog")
+    changed = update_csproj_version(tmp_path, manifest, "Serilog", new)
+    after, _ = locate_package(tmp_path, "Serilog")
+
+    # Assert
+    assert before is not None and before.version == old
+    assert changed
+    assert after is not None and after.version == new
+    assert project.read_bytes() == contents(new)
 
 
 def test_nested_nuget_version_does_not_borrow_the_next_package(tmp_path):

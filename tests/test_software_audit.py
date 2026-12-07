@@ -614,6 +614,7 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     """Replace the prompt placeholders and keep the no-edit instruction."""
     # Arrange
     moment = datetime(2026, 11, 18, tzinfo=UTC)
+    target_guardrails = "existing AI guardrail files in the target checkout"
 
     # Act
     text = render_audit_prompt(moment, "security-fixes-2026-11-18 abc123")
@@ -630,6 +631,7 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "## Fixing human-selected items" not in text
     assert "## Usage notes" in text and "Paste this prompt" not in text
     assert "show the human one unchecked box per false positive" in rules
+    assert target_guardrails in rules
     assert "what defect the change corrects and why" in rules
     assert _STRICT_JSON_FIX_RULE in rules
     assert "Do not call `submit_false_positive_approvals` from this audit job" in rules

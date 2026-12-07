@@ -56,6 +56,9 @@ _LOG_EXTENSION_LIST_FAILED = "Could not list the editor's installed extensions"
 _LOG_EXTENSION_LIST_EXIT = "Listing the editor's installed extensions exited %s"
 _LOG_INSTALLED_THE_PROGRESS_EXTENSION_INTO = "Installed the progress extension into %s"
 _LOG_PROGRESS_EXTENSION_INSTALL_EXITED = "Progress extension install exited %s: %s"
+_LOG_EXTENSION_VERSION_UNVERIFIED = (
+    "Progress extension version verification failed for %s: expected %s, found %s"
+)
 _LOG_COULD_NOT_IDENTIFY_THE_EDITOR_PROCESS = "Could not identify the editor process"
 _MAC_APP_SUFFIX = ".app"
 _GIT_DIRECTORY = ".git"
@@ -264,8 +267,8 @@ def leave_owning_editor_directory() -> None:
     leave_editor_directory(Path(command[0]))
 
 
-def install_editor_progress_extensions() -> None:
-    """Install the progress extension into each detected VS Code and Cursor.
+def install_editor_progress_extensions() -> bool:
+    """Return whether every detected VS Code and Cursor has the bundled version.
 
     The Windows installer calls this from a standalone shell, so the parent
     process is not an editor. A portable editor that launched this process is
@@ -273,20 +276,24 @@ def install_editor_progress_extensions() -> None:
     nothing, and the explicit off switch skips only the install.
     """
     if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
+        return False
     if os.environ.get(_INSTALL_SWITCH, "on").lower() in _DISABLED:
         leave_owning_editor_directory()
-        return
+        return False
     commands = _progress_install_commands()
     if not commands:
         logger.warning(_NO_EDITOR_CLI_MESSAGE)
-        return
+        return False
+    verified = True
     for command in commands:
         leave_editor_directory(Path(command[0]))
         try:
-            _install_with_command(command)
+            if not _install_with_command(command):
+                verified = False
         except Exception:
             logger.warning(_LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION, exc_info=True)
+            verified = False
+    return verified
 
 
 def _progress_install_commands() -> list[list[str]]:
@@ -459,8 +466,8 @@ def _editor_cli(image: Path) -> Path | None:
     return None
 
 
-def _install_with_command(command: list[str]) -> None:
-    """Install the bundled VSIX unless that exact version is already installed."""
+def _install_with_command(command: list[str]) -> bool:
+    """Install and verify the bundled VSIX unless it is already installed."""
     global _reload_required_version
     package = json.loads(
         (extension_directory() / _PACKAGE_JSON).read_text(encoding="utf-8")
@@ -474,7 +481,7 @@ def _install_with_command(command: list[str]) -> None:
         installed = _installed_version(command, child_env, identity)
         if installed == bundled:
             logger.info(_LOG_EXTENSION_CURRENT, bundled, command[0])
-            return
+            return True
         vsix = Path(directory) / "gitlab-security-progress.vsix"
         write_vsix(vsix)
         try:
@@ -491,19 +498,26 @@ def _install_with_command(command: list[str]) -> None:
             )
         except OSError, subprocess.TimeoutExpired:
             logger.warning(_LOG_COULD_NOT_INSTALL_THE_PROGRESS_EXTENSION, exc_info=True)
-            return
-    if completed.returncode != 0:
-        logger.warning(
-            _LOG_PROGRESS_EXTENSION_INSTALL_EXITED,
-            completed.returncode,
-            (completed.stderr or completed.stdout).strip(),
-        )
-        return
+            return False
+        if completed.returncode != 0:
+            logger.warning(
+                _LOG_PROGRESS_EXTENSION_INSTALL_EXITED,
+                completed.returncode,
+                (completed.stderr or completed.stdout).strip(),
+            )
+            return False
+        actual = _installed_version(command, child_env, identity)
+        if actual != bundled:
+            logger.warning(
+                _LOG_EXTENSION_VERSION_UNVERIFIED, command[0], bundled, actual
+            )
+            return False
     logger.info(_LOG_INSTALLED_THE_PROGRESS_EXTENSION_INTO, command[0])
     if installed is not None:
         # An open window keeps running the older extension until it reloads.
         _reload_required_version = bundled
         logger.info(_LOG_EXTENSION_RELOAD_REQUIRED, installed, bundled)
+    return True
 
 
 def reload_required_version() -> str | None:

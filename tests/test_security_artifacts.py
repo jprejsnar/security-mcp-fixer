@@ -29,7 +29,15 @@ def server_spool(tmp_path, monkeypatch):
     [
         ("audit.jsonl", '{"exit_code": 1}\n'),
         ("http-timings.jsonl", '{"source":"advisory","status_code":503}\n'),
+        (
+            "http-timings.jsonl",
+            '{"source":"advisory","method":"POST","status_code":404}\n',
+        ),
         ("http-timings.jsonl", '{"error":"ReadTimeout","status_code":null}\n'),
+        (
+            "http-timings.jsonl",
+            '{"status_code":200,"graphql_errors":["Access denied"]}\n',
+        ),
         ("audit.jsonl", "{broken\n"),
         ("command-logs/old.stderr.log", "Traceback (most recent call last):\n"),
         ("command-logs/old.stderr.log", "TypeError: Cannot read properties\n"),

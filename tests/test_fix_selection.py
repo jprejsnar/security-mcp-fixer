@@ -835,6 +835,7 @@ def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies
 ):
     """Selection returns compact targets without replaying review instructions or source."""
     # Arrange
+    target_guardrails = "existing AI guardrail files in the target checkout"
     engine = _ordered_engine(tmp_path, monkeypatch, job=5)
     engine.record_fix_selection(
         engine.fix_selection_candidates()["candidates"], ["source"], "APPROVED"
@@ -855,6 +856,7 @@ def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies
 
     # Assert
     assert result["selected_ids"] == ["source"]
+    assert target_guardrails in result["message"]
     assert result["findings"] == [
         {
             "id": "source",
