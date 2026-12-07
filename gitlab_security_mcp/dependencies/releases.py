@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from xml.etree.ElementTree import ParseError
@@ -11,7 +12,7 @@ from xml.etree.ElementTree import ParseError
 import httpx
 
 from gitlab_security_mcp.dependencies.versions import parse_version
-from gitlab_security_mcp.util import parse_xml, timed_http_stream
+from gitlab_security_mcp.util import log_unexpected, parse_xml, timed_http_stream
 
 _RAISE_RELEASE_CATALOG_CONTAINS_VERSIONS_THAT_CANNOT_BE_COMPARED = "Release catalog contains versions that cannot be compared safely; manual version investigation required: {}"
 _RAISE_PACKAGE_RELEASE_CATALOG_HAS_NO_VALID_VERSION_LIST = (
@@ -74,6 +75,8 @@ _RAISE_PACKAGE_RELEASE_CATALOG_EXCEEDS_THE_SIZE_LIMIT = (
 MAX_RELEASE_BYTES = 20 * 1024 * 1024
 _HTTP_TIMEOUT_SECONDS = 30.0
 _NPM_CATALOG_ACCEPT = "application/vnd.npm.install-v1+json"
+_NPM_FULL_METADATA_ACCEPT = "application/json"
+_PUBLICATION_LOOKUP_OPERATION = "reading npm publication metadata for {}"
 _MAX_REPORTED_UNKNOWN_VERSIONS = 5
 
 
@@ -110,7 +113,11 @@ def stable_versions(versions: list[str], *, ecosystem: str | None = None) -> lis
 
 
 def release_catalog(
-    ecosystem: str, package: str, *, log_path: Path | None = None
+    ecosystem: str,
+    package: str,
+    *,
+    log_path: Path | None = None,
+    include_publish_times: bool = False,
 ) -> dict:
     """Read published stable versions without sending repository data or credentials."""
     headers = {}
@@ -131,26 +138,20 @@ def release_catalog(
         )
     else:
         raise ValueError(_RAISE_NO_SUPPORTED_PUBLIC_RELEASE_CATALOG_FOR_THIS_PACKAGE)
-    with httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS) as client:
-        with timed_http_stream(
-            client,
-            "GET",
-            url,
-            source="package_releases",
-            log_path=log_path,
-            headers=headers,
-        ) as response:
-            response.raise_for_status()
-            content = bytearray()
-            for chunk in response.iter_bytes():
-                content.extend(chunk)
-                if len(content) > MAX_RELEASE_BYTES:
-                    raise ValueError(
-                        _RAISE_PACKAGE_RELEASE_CATALOG_EXCEEDS_THE_SIZE_LIMIT
-                    )
+    payload = None
+    if ecosystem == "npm" and include_publish_times:
+        try:
+            full = json.loads(
+                _release_bytes(url, {"Accept": _NPM_FULL_METADATA_ACCEPT}, log_path)
+            )
+            if not isinstance(full, dict):
+                raise ValueError(_RAISE_PACKAGE_RELEASE_CATALOG_MUST_BE_AN_OBJECT)
+            payload = full
+        except (httpx.HTTPError, ValueError) as exc:
+            log_unexpected(exc, _PUBLICATION_LOOKUP_OPERATION.format(package))
     if ecosystem == "Maven":
         try:
-            metadata = parse_xml(content)
+            metadata = parse_xml(_release_bytes(url, headers, log_path))
         except ParseError as exc:
             raise ValueError(_RAISE_INVALID_MAVEN_RELEASE_METADATA.format(exc)) from exc
         if (
@@ -162,7 +163,8 @@ def release_catalog(
             node.text for node in metadata.findall("./versioning/versions/version")
         ]
     else:
-        payload = json.loads(content)
+        if payload is None:
+            payload = json.loads(_release_bytes(url, headers, log_path))
         if not isinstance(payload, dict):
             raise ValueError(_RAISE_PACKAGE_RELEASE_CATALOG_MUST_BE_AN_OBJECT)
         if ecosystem == "npm":
@@ -196,7 +198,53 @@ def release_catalog(
         raise ValueError(
             _RAISE_PACKAGE_RELEASE_CATALOG_CONTAINS_NO_COMPARABLE_STABLE_RELEASES
         )
-    return {"source": url, "versions": stable}
+    result = {"source": url, "versions": stable}
+    if ecosystem == "npm" and include_publish_times:
+        times = payload.get("time")
+        result["publish_times"] = (
+            {version: times[version] for version in stable if version in times}
+            if isinstance(times, dict)
+            else {}
+        )
+    return result
+
+
+def _release_bytes(
+    url: str, headers: dict[str, str], log_path: Path | None
+) -> bytearray:
+    """Read registry metadata subject to the same byte cap for both npm media types."""
+    with httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS) as client:
+        with timed_http_stream(
+            client,
+            "GET",
+            url,
+            source="package_releases",
+            log_path=log_path,
+            headers=headers,
+        ) as response:
+            response.raise_for_status()
+            content = bytearray()
+            for chunk in response.iter_bytes():
+                content.extend(chunk)
+                if len(content) > MAX_RELEASE_BYTES:
+                    raise ValueError(
+                        _RAISE_PACKAGE_RELEASE_CATALOG_EXCEEDS_THE_SIZE_LIMIT
+                    )
+    return content
+
+
+def release_published_at(catalog: dict, target: str) -> str | None:
+    """Return the registry's timestamp for the exact release, never a package-wide date."""
+    stamp = (catalog.get("publish_times") or {}).get(target)
+    if not isinstance(stamp, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", stamp
+    ):
+        return None
+    try:
+        datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return stamp
 
 
 def reviewed_selection(catalog: dict, floor: str, review: dict) -> dict:

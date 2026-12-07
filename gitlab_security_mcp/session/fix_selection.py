@@ -12,6 +12,11 @@ from subprocess import SubprocessError
 from uuid import uuid4
 
 from gitlab_security_mcp.review.official_docs import manager_documentation
+from gitlab_security_mcp.review.project_guardrails import (
+    candidate_targets,
+    discover_project_guardrails,
+    stale_project_guardrails,
+)
 from gitlab_security_mcp.review.qualification import (
     PACKAGE_ECOSYSTEMS,
     review_major_upgrade,
@@ -20,6 +25,9 @@ from gitlab_security_mcp.util import log_unexpected, utc_now_iso
 from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
 
 _SELECTION_WAITING = frozenset({"REQUESTED", "AWAITING_HUMAN"})
+_LOG_PACKAGE_REVIEWS_MISSING_OR_MISMATCHED = (
+    "Package review preparation needs exact-target evidence for %s finding(s)"
+)
 _SELECTION_AUTHORIZATION_MESSAGE = (
     "Only selected issues authorize remediation edits. Authorization is not proof of a safe fix. "
     "Skipped issues remain unresolved, not false positives. False-positive dismissal requires separate human approval."
@@ -429,6 +437,22 @@ def run_approved_fix(
             "next_tool": "select_security_fixes",
             "operation": operation,
         }
+    if operation in {"apply_minimal_fix", "generate_aaa_test"}:
+        targets, receipt = self._reviewed_project_guardrails
+        finding = self._finding(args[0]) or {}
+        current_targets = candidate_targets(
+            [
+                {
+                    "location": finding.get("location"),
+                    "proposed_fix": finding.get("proposedFix"),
+                }
+            ]
+        )
+        inventory = discover_project_guardrails(
+            self.repo_root, tuple(sorted(set(targets) | set(current_targets)))
+        )
+        if blocker := stale_project_guardrails(inventory, receipt):
+            return blocker
     return getattr(self, operation)(*args, **kwargs)
 
 
@@ -455,6 +479,7 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
     prepared = {}
     warnings = {}
     required = []
+    missing_exact_review = []
     license_required = self._license_review_required()
     for item in candidates:
         finding = self._finding(item["id"]) or {}
@@ -478,21 +503,19 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
             ) or finding.get(engine_module._ACCEPTED_PACKAGE_REVIEW)
             if isinstance(stored, dict):
                 review = stored
+        retry = {
+            "finding_id": item["id"],
+            "plan": engine_module._review_retry_plan(plan),
+            "manager_documentation": manager_documentation(plan),
+        }
+        if not isinstance(review, dict) or any(
+            review.get(key) != plan.get(key)
+            for key in ("ecosystem", "package", "target")
+        ):
+            required.append(retry)
+            missing_exact_review.append((retry, plan))
+            continue
         try:
-            if not isinstance(review, dict) or any(
-                review.get(key) != plan.get(key)
-                for key in ("ecosystem", "package", "target")
-            ):
-                raise ValueError(
-                    engine_module._PROBLEM_SEPARATOR.join(
-                        [
-                            engine_module._RAISE_PROVIDE_THE_COMPLETE_COMPATIBILITY_LICENSE_REVIEW_FOR_THIS,
-                            *engine_module._package_review_problems(
-                                plan, {}, license_required=license_required
-                            ),
-                        ]
-                    )
-                )
             if "blocked_reason" in review:
                 if (
                     not isinstance(review["blocked_reason"], str)
@@ -518,23 +541,41 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
             warnings[item["id"]] = policy.get("warnings", [])
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             log_unexpected(exc, f"package review preparation {item['id']}")
-            required.append(
-                {
-                    "finding_id": item["id"],
-                    "plan": engine_module._review_retry_plan(plan),
-                    "reason": str(exc),
-                    "manager_documentation": manager_documentation(plan),
-                }
-            )
+            required.append({**retry, "reason": str(exc)})
         else:
             prepared[item["id"]] = deepcopy(review)
             # A later retry may resend only the rejected reviews.
             finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
     if required:
+        shared = {}
+        if missing_exact_review:
+            grouped = {}
+            for retry, plan in missing_exact_review:
+                reason = engine_module._PROBLEM_SEPARATOR.join(
+                    [
+                        engine_module._RAISE_PROVIDE_THE_COMPLETE_COMPATIBILITY_LICENSE_REVIEW_FOR_THIS,
+                        *engine_module._package_review_problems(
+                            plan, {}, license_required=license_required
+                        ),
+                    ]
+                )
+                grouped.setdefault(reason, []).append(retry)
+            for reason, rows in grouped.items():
+                if len(rows) == 1:
+                    rows[0]["reason"] = reason
+                    continue
+                key = str(len(shared) + 1)
+                shared[key] = reason
+                for retry in rows:
+                    retry["reason_ref"] = key
+            engine_module.logger.warning(
+                _LOG_PACKAGE_REVIEWS_MISSING_OR_MISMATCHED, len(missing_exact_review)
+            )
         self._remember()
         return {
             "status": "PACKAGE_REVIEW_REQUIRED",
             "required_reviews": required,
+            **({"shared_review_reasons": shared} if shared else {}),
             "next_tool": "select_security_fixes",
             "message": engine_module._PACKAGE_REVIEW_REQUIRED_MESSAGE,
         }

@@ -6,16 +6,22 @@ Each function reads checkout globals from the engine module so a patch of that g
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import fields
 
 from gitlab_security_mcp.dependencies.manifests import detect_stack, java_project_root
-from gitlab_security_mcp.dependencies.releases import reviewed_selection
-from gitlab_security_mcp.dependencies.remediate import Plan
+from gitlab_security_mcp.dependencies.releases import (
+    release_published_at,
+    reviewed_selection,
+)
+from gitlab_security_mcp.dependencies.remediate import Plan, safe_version
+from gitlab_security_mcp.dependencies.versions import is_major_upgrade
 from gitlab_security_mcp.review.package_resolvers import check_resolved_target
 from gitlab_security_mcp.review.qualification import (
     PACKAGE_REVIEW_IDENTITY,
     backup_dependency_files,
     capture_version_alignment,
+    changed_dependency_files,
     dependency_file_hashes,
     identify_package_review,
     package_script_hashes,
@@ -24,6 +30,72 @@ from gitlab_security_mcp.review.qualification import (
     run_checks,
     validate_edits,
 )
+
+_LOG_RELEASE_REVIEW_TARGET_MISMATCH = (
+    "Package release review target mismatch for %s: %s"
+)
+_RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
+_RELEASE_REVIEW_REQUIREMENTS = (
+    "Use the release review schema in the server instructions. Cite publisher support, "
+    "runtime compatibility and fees for the exact target. Document unsupported, incompatible "
+    "or paid exclusions; flag paid releases. If none remain, submit target=null. "
+    "A major bump alone is not an exclusion."
+)
+_REVIEW_TARGET_RETRY = (
+    "Review required_target before resubmitting. Reopen the catalog only if you "
+    "need to check other versions; do not reuse the prior target's assessment."
+)
+_PIN_ADVISORY_ID = re.compile(
+    r"(?:CVE-[0-9]{4}-[0-9]{4,}|GHSA-(?:[a-z0-9]{4}-){2}[a-z0-9]{4})", re.IGNORECASE
+)
+_PIN_TARGET_NOTE = "Security pin: {}."
+_PIN_ADVISORY_NOTE = "{}: advisory floor {}; pinned to {}."
+_PIN_ADVISORY_WITHOUT_FLOOR_NOTE = "{}: pinned to {}; fixed-version bound not verified."
+_PIN_MAJOR_NOTE = " Intentional major upgrade from {}."
+_PIN_PUBLICATION_NOTE = " Published at {} (npm registry)."
+_MISSING_PNPM_PUBLICATION_WARNING = (
+    "The npm registry did not provide a valid publication time for {}. "
+    "Do not claim a publication date or release age; pnpm still checks the configured policy."
+)
+
+
+def _package_pin_note(finding: dict, proposed: dict) -> str:
+    """Render only recorded advisory identity, floor, and approved pin facts."""
+    target = proposed["target"]
+    installed = proposed.get("installed")
+    floor = proposed.get("advisory_floor")
+    identifiers = sorted(
+        {
+            identifier
+            for identifier in finding.get("identifiers") or ()
+            if isinstance(identifier, str) and _PIN_ADVISORY_ID.fullmatch(identifier)
+        }
+    )
+    if identifiers:
+        advisory = ", ".join(identifiers)
+        note = (
+            _PIN_ADVISORY_NOTE.format(advisory, floor, target)
+            if safe_version(floor)
+            else _PIN_ADVISORY_WITHOUT_FLOOR_NOTE.format(advisory, target)
+        )
+    else:
+        note = _PIN_TARGET_NOTE.format(target)
+    if safe_version(installed) and is_major_upgrade(installed, target):
+        note += _PIN_MAJOR_NOTE.format(installed)
+    selection = proposed.get("release_selection") or {}
+    stamp = selection.get("published_at")
+    if stamp:
+        note += _PIN_PUBLICATION_NOTE.format(stamp)
+    return note
+
+
+def _invalidate_release_review(engine, finding: dict, plan: dict) -> None:
+    """Persist a rejected review without leaving earlier qualification usable."""
+    finding.pop("packageQualification", None)
+    plan.pop("release_selection", None)
+    if finding.get("packageVersionSelection"):
+        finding["packageVersionSelection"]["status"] = "BLOCKED"
+    engine._remember()
 
 
 def select_package_version(self, finding_id: str, review: dict | None = None) -> dict:
@@ -53,7 +125,11 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
             "reason": "Close the pending approval form before changing package targets",
         }
     try:
-        catalog = self._release_catalog(plan["ecosystem"], plan["package"])
+        include_publish_times = (
+            plan.get("manager") == "pnpm" and plan.get("strategy") == "override"
+        )
+        options = {"include_publish_times": True} if include_publish_times else {}
+        catalog = self._release_catalog(plan["ecosystem"], plan["package"], **options)
         self._record_validation_sites(finding, [catalog["source"]])
         if review is None:
             floor = plan.get("advisory_floor", plan["target"])
@@ -65,7 +141,7 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 or (engine_module.parse_version(raw) or minimum) >= minimum
             ]
             return {
-                "status": "RELEASE_REVIEW_REQUIRED",
+                "status": _RELEASE_REVIEW_REQUIRED,
                 "finding_id": finding_id,
                 "catalog": {
                     "source": catalog["source"],
@@ -74,17 +150,8 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 },
                 "advisory_floor": floor,
                 "manager_documentation": engine_module.manager_documentation(plan),
-                "requirements": (
-                    "Review publisher support, actual project runtime compatibility, and target-version "
-                    "fees. Supply target=<exact reviewed eligible version>,"
-                    "supported=true,runtime_compatible=true,sources,assessment and "
-                    "excluded_releases [{version,reason: unsupported|runtime_incompatible|paid,"
-                    "sources,assessment}]. If the exclusions leave no eligible release, supply "
-                    "target=null and honest supported/runtime_compatible values; the finding is "
-                    "then blocked and nothing is edited. Never exclude a release merely because it is a major upgrade. "
-                    "Every paid release must be flagged for user investigation."
-                    + engine_module._RELEASE_RUNTIME_REVIEW_GUIDANCE
-                ),
+                "requirements": _RELEASE_REVIEW_REQUIREMENTS
+                + engine_module._RELEASE_RUNTIME_REVIEW_GUIDANCE,
             }
         selection = reviewed_selection(
             catalog, plan.get("advisory_floor", plan["target"]), review
@@ -101,11 +168,20 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
         if selection["target"] is not None and (
             "target" not in review or review["target"] != selection["target"]
         ):
-            raise ValueError(
-                engine_module._RAISE_THE_LATEST_ELIGIBLE_TARGET_IS_R_BUT_THE.format(
-                    selection["target"]
-                )
+            target = selection["target"]
+            reason = engine_module._LATEST_ELIGIBLE_TARGET_MISMATCH.format(target)
+            engine_module.logger.warning(
+                _LOG_RELEASE_REVIEW_TARGET_MISMATCH, finding_id, reason
             )
+            _invalidate_release_review(self, finding, plan)
+            return {
+                "status": _RELEASE_REVIEW_REQUIRED,
+                "finding_id": finding_id,
+                "reason": reason,
+                "required_target": target,
+                "eligible_for_auto_fix": False,
+                "message": _REVIEW_TARGET_RETRY,
+            }
         if selection["target"] is None:
             selection["status"] = "BLOCKED"
             finding["packageVersionSelection"] = engine_module.deepcopy(selection)
@@ -136,10 +212,17 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
         if target_advisory.outcome == engine_module.PACKAGE_MISMATCH:
             raise ValueError(engine_module._RAISE_TARGET_ADVISORY_PACKAGE_MISMATCH)
         selection["advisory_verified"] = target_advisory.affected is False
+        warnings = []
         if not selection["advisory_verified"]:
             selection["advisory_warning"] = (
                 engine_module._UNVERIFIED_TARGET_WARNING.format(target=target)
             )
+            warnings.append(selection["advisory_warning"])
+        if include_publish_times:
+            if stamp := release_published_at(catalog, target):
+                selection["published_at"] = stamp
+            else:
+                warnings.append(_MISSING_PNPM_PUBLICATION_WARNING.format(target))
         decision, reason, evidence, proposed, _prompt = self._decide(
             finding, package_target=target
         )
@@ -181,21 +264,25 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
             "proposed_fix": engine_module.deepcopy(proposed),
             "manager_documentation": engine_module.manager_documentation(proposed),
             "paid_releases": selection["paid_releases"],
-            "warnings": [selection["advisory_warning"]]
-            if selection.get("advisory_warning")
-            else [],
+            "warnings": warnings,
+            **(
+                {
+                    "publication": {
+                        "published_at": selection["published_at"],
+                        "source": selection["source"],
+                    }
+                }
+                if "published_at" in selection
+                else {}
+            ),
             "next_tool": "select_security_fixes",
             "message": "Review this exact target and obtain fresh human approval; previous target qualification is invalid.",
         }
     except (engine_module.httpx.HTTPError, OSError, ValueError, TypeError) as exc:
         engine_module.log_unexpected(exc, f"package release selection {finding_id}")
-        finding.pop("packageQualification", None)
-        plan.pop("release_selection", None)
-        if finding.get("packageVersionSelection"):
-            finding["packageVersionSelection"]["status"] = "BLOCKED"
-        self._remember()
+        _invalidate_release_review(self, finding, plan)
         return {
-            "status": "RELEASE_REVIEW_REQUIRED",
+            "status": _RELEASE_REVIEW_REQUIRED,
             "finding_id": finding_id,
             "reason": str(exc),
             "eligible_for_auto_fix": False,
@@ -516,6 +603,7 @@ def apply_minimal_fix(self, finding_id: str) -> dict:
         gradle_force=bool(proposed.get("gradle_force", False)),
         gradle_alignment_members=tuple(proposed.get("gradle_alignment_members") or ()),
         pnpm_override_selectors=proposed.get("pnpm_override_selectors"),
+        pin_note=_package_pin_note(finding, proposed) if package_update else None,
     )
     self._progress(
         finding_id,
@@ -572,6 +660,14 @@ def apply_minimal_fix(self, finding_id: str) -> dict:
         receipt["applied_dependency_hashes"] = dependency_file_hashes(
             self.repo_root, receipt["dependency_before"]
         )
+        if not reused_change and outcome["status"] == "APPLIED":
+            originals = {
+                path: hashlib.sha256(original.encode("utf-8")).hexdigest()
+                if original is not None
+                else None
+                for path, original in receipt["dependency_before"].items()
+            }
+            outcome["files"] = changed_dependency_files(self.repo_root, originals)
     change = {
         "finding_id": finding_id,
         "status": outcome["status"],

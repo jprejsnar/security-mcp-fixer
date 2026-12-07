@@ -935,6 +935,7 @@ def test_build_progress_is_emitted_before_command_finishes(tmp_path, monkeypatch
     """Publish live build output without inventing executed-test counts."""
     # Arrange
     import sys
+    import weakref
 
     from gitlab_security_mcp import commands
 
@@ -967,11 +968,22 @@ def test_build_progress_is_emitted_before_command_finishes(tmp_path, monkeypatch
     monkeypatch.setattr(commands.subprocess, "Popen", product_process)
     runner = CommandRunner(tmp_path, progress_callback=record_progress)
 
+    def sink(_text):
+        """Stand in for a host call's progress delivery callback."""
+
+    sink_ref = weakref.ref(sink)
+
     # Act
-    result = runner.run(["pnpm", "run", "build"], timeout=10, check=False)
+    token = commands.progress_sink.set(sink)
+    try:
+        result = runner.run(["pnpm", "run", "build"], timeout=10, check=False)
+    finally:
+        commands.progress_sink.reset(token)
+    del sink
     children[0].stdin.close()
 
     # Assert
+    assert sink_ref() is None
     assert result.exit_code == 0
     assert acknowledged
     assert not any("tests (" in text for text in updates)
@@ -1551,8 +1563,9 @@ def test_installed_model_usage_hook_runs_from_another_checkout(tmp_path, monkeyp
     else:
         argv = ["sh", "-c", command]
     input_tokens, output_tokens, reasoning_tokens = 40, 8, 3
+    workspace = f"/{checkout.as_posix()}" if os.name == "nt" else str(checkout)
     payload = {
-        "workspace_roots": [str(checkout)],
+        "workspace_roots": [workspace],
         "inputTokens": input_tokens,
         "outputTokens": output_tokens,
         "reasoningTokens": reasoning_tokens,

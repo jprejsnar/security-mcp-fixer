@@ -177,12 +177,33 @@ test("a newer stop-hook receipt updates the version line for its checkout only",
   };
   ui.presenter.update([snapshotWithUsage]);
   assert.match(ui.bars[0].tooltip, /billed 10/);
+  const finished = {
+    ...snapshotWithUsage,
+    tasks: [{
+      ...snapshotWithUsage.tasks[0], id: "workflow", status: "FINISHED",
+      started_at: "2026-12-06T20:00:30Z"
+    }]
+  };
+  fs.writeFileSync(receipt, JSON.stringify({ checkouts: { [key]: snapshotWithUsage.model_usage } }));
+  ui.presenter.update([finished]);
+  assert.match(ui.bars[0].tooltip, /billed not reported.*after the agent turn ends/);
+  if (process.platform === "win32") {
+    const oldKey = key.slice(0, 3) + key;
+    fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
+      [oldKey]: { billed_tokens: 41, recorded_at: "2026-12-06T20:01:00Z" }
+    } }));
+    ui.presenter.update([finished]);
+    assert.match(ui.bars[0].tooltip, /billed 41 \| reasoning not reported/);
+    ui.presenter.update([{ ...finished, repo_root: path.join(directory, "other") }]);
+    assert.match(ui.bars[0].tooltip, /billed not reported/);
+  }
   fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
-    [key]: { billed_tokens: 42, reasoning_tokens: 3, recorded_at: "2026-12-06T20:01:00Z" }
+    [key]: { billed_tokens: 42, recorded_at: "2026-12-06T20:01:00Z" }
   } }));
-  ui.presenter.update([snapshotWithUsage]);
-  assert.match(ui.bars[0].tooltip, /billed 42 \| reasoning 3/);
-  assert.ok(ui.panels[0].webview.html.includes("billed 42 | reasoning 3"));
+  ui.presenter.update([finished]);
+  assert.match(ui.bars[0].tooltip, /billed 42 \| reasoning not reported/);
+  assert.doesNotMatch(ui.bars[0].tooltip, /after the agent turn ends/);
+  assert.ok(ui.panels[0].webview.html.includes("billed 42 | reasoning not reported"));
   assert.doesNotMatch(ui.bars[0].tooltip, /Versions differ/);
   ui.presenter.update([{ ...snapshot(), repo_root: path.join(directory, "other") }]);
   assert.match(ui.bars[0].tooltip, /billed not reported/);

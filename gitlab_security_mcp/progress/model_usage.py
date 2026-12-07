@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import sys
 from datetime import UTC, datetime
@@ -78,6 +79,7 @@ _OPERATION_MODEL_USAGE_HOOKS = "installing the host model-usage hook"
 _LOCK_SUFFIX = ".lock"
 _CHECKOUTS = "checkouts"
 _UNSCOPED_CHECKOUT = ""
+_WINDOWS_EDITOR_DRIVE_PATH = re.compile(r"^/[A-Za-z]:/")
 _LOG_USAGE_WITHOUT_CHECKOUT = (
     "Host model usage had no workspace path, so it was not stored for a checkout"
 )
@@ -493,6 +495,8 @@ def _path_key(root: Path) -> str:
 
 def _keys_for_path(raw: str) -> list[str]:
     """Key a workspace path and the Git checkout that contains it."""
+    if os.name == "nt" and _WINDOWS_EDITOR_DRIVE_PATH.match(raw):
+        raw = raw[1:]
     try:
         path = Path(raw).expanduser().resolve()
     except OSError as exc:

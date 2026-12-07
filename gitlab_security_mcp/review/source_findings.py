@@ -269,6 +269,28 @@ def read_source_evidence(root: Path, relative: str) -> dict:
     }
 
 
+def source_review_matches(root: Path, review: dict) -> bool:
+    """Check saved file receipts before rebuilding a stale assessment."""
+    files = review.get("reviewed_files")
+    if (
+        not isinstance(files, list)
+        or not files
+        or len(files) > _MAX_REVIEWED_SOURCE_FILES
+    ):
+        return False
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            return False
+        try:
+            digest = hashlib.sha256(_read_source(root, item["path"])).hexdigest()
+        except OSError, ValueError:
+            # The caller re-verifies the finding and reports the read failure.
+            return False
+        if digest != item.get("sha256"):
+            return False
+    return True
+
+
 def pending_source_reviews(findings: list[dict], decisions: dict[str, dict]) -> dict:
     """Group unfinished host reviews by file without treating excerpts as verdicts."""
     files = {}

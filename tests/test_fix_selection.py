@@ -830,6 +830,52 @@ def test_source_fixed_outcome_uses_the_server_build(
     assert result.structured_content["status"] != "ERROR"
 
 
+def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
+    tmp_path, monkeypatch
+):
+    """Read the checkout's real rule inventory before approval or a server edit."""
+    # Arrange
+    from gitlab_security_mcp.review.project_guardrails import REVIEW_REQUIRED
+
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    rule = tmp_path / "AGENTS.md"
+    rule_text = "Follow the project's build rules."
+    rule.write_text(rule_text, encoding="utf-8")
+    monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
+    prepare = Mock(return_value={"status": "PACKAGE_REVIEW_REQUIRED"})
+    monkeypatch.setattr(engine, "prepare_package_updates", prepare)
+    apply = Mock(return_value={"status": "APPLIED"})
+    monkeypatch.setattr(engine, "apply_minimal_fix", apply)
+    operation = "apply_minimal_fix"
+    candidate = engine.fix_selection_candidates()["candidates"][0]
+
+    # Act
+    first = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
+    inventory = first["project_guardrails"]
+    prepare.assert_not_called()
+    next_step = asyncio.run(
+        server.select_security_fixes(
+            _context(), str(tmp_path), project_guardrails_receipt=inventory["receipt"]
+        )
+    )
+    engine.record_fix_selection(
+        engine.fix_selection_candidates()["candidates"], [candidate["id"]], "APPROVED"
+    )
+    allowed = engine.run_approved_fix(operation, candidate["id"])
+    rule.write_text("Build policy changed.", encoding="utf-8")
+    stale = engine.run_approved_fix(operation, candidate["id"])
+
+    # Assert
+    assert first["status"] == REVIEW_REQUIRED
+    assert inventory["rules"] == [rule.name]
+    assert rule_text not in str(first)
+    assert next_step["status"] == prepare.return_value["status"]
+    prepare.assert_called_once()
+    assert allowed == apply.return_value
+    assert stale["status"] == REVIEW_REQUIRED
+    apply.assert_called_once_with(candidate["id"])
+
+
 def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies(
     tmp_path, monkeypatch
 ):
@@ -850,6 +896,10 @@ def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies
         evidence={"source": repeated},
     )
     original = deepcopy(finding)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "AGENTS.md").write_text(
+        "Apply the source folder conventions.", encoding="utf-8"
+    )
 
     # Act
     result = server._selected_source_handoff(engine)
@@ -857,6 +907,7 @@ def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies
     # Assert
     assert result["selected_ids"] == ["source"]
     assert target_guardrails in result["message"]
+    assert result["project_guardrails"]["rules"] == ["src/AGENTS.md"]
     assert result["findings"] == [
         {
             "id": "source",
@@ -1516,8 +1567,14 @@ def test_selection_explains_package_versions_and_scoped_code_action(
     assert "Scope: frontend/package.json" in details
     assert "unit/integration tests are disabled" in details
     assert "Evidence for one." in details
-    if installed:
-        assert "Major-version change" in details
+    if installed or reported:
+        assert fields["finding_0"].title.startswith("SEVERE WARNING: MAJOR UPDATE")
+        assert "rebuild production code and all unit-test projects" in details
+        assert "rerun the full existing unit-test suite" in details
+        assert "every unit test passes" in details
+        assert "API/caller compatibility review is still required" in details
+    else:
+        assert "SEVERE WARNING" not in details
     code_details = fields["finding_1"].description
     assert "backend/Handler.cs:23" in code_details
     assert "Proposed code change: Enforce authorization" in code_details
@@ -1567,6 +1624,7 @@ def test_native_selection_releases_host_request_and_records_only_human_choices(
     """Both host protocols work without form support or a live timed tool request."""
     # Arrange
     engine = _engine(tmp_path)
+    engine.state.findings[0]["proposedFix"]["major_upgrade"] = True
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     _native_lifecycle(monkeypatch, engine)
     ctx = _context(supported=False)
@@ -1613,7 +1671,10 @@ def test_native_selection_releases_host_request_and_records_only_human_choices(
     opened.assert_awaited_once()
     assert opened.call_args.kwargs["submit_label"] == "Approve checked fixes"
     assert opened.call_args.args[1]["finding_0"]["default"] is False
-    assert "Current version:" in opened.call_args.args[1]["finding_0"]["summary"]
+    field = opened.call_args.args[1]["finding_0"]
+    assert field["title"].startswith("SEVERE WARNING: MAJOR UPDATE")
+    assert "Current version:" in field["summary"]
+    assert "rerun the full existing unit-test suite" in field["summary"]
     assert engine.state.fix_selection["selected_ids"] == (
         ["one"] if action == "accept" and checked else []
     )
@@ -1856,7 +1917,7 @@ def test_native_startup_interruption_closes_owned_window_and_releases_selection(
 
 
 def test_native_packages_require_real_reviews_before_opening_selection(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     """A missing AI review must request evidence rather than strand approved choices."""
     # Arrange
@@ -1872,6 +1933,15 @@ def test_native_packages_require_real_reviews_before_opening_selection(
     # Assert
     assert result["status"] == "PACKAGE_REVIEW_REQUIRED"
     assert {item["finding_id"] for item in result["required_reviews"]} == {"one", "two"}
+    (checklist,) = result["shared_review_reasons"].values()
+    assert "complete official package documentation" in checklist
+    assert "review.license" in checklist
+    for item in result["required_reviews"]:
+        assert "reason" not in item
+        assert result["shared_review_reasons"][item["reason_ref"]] == checklist
+    assert (
+        sum("needs exact-target evidence" in row.message for row in caplog.records) == 1
+    )
     assert "package_reviews keyed by finding ID" in result["message"]
     assert "Do not call qualify_package_update now" in result["message"]
     assert "Do not invent evidence" in result["message"]
@@ -2073,6 +2143,7 @@ def test_native_mcp_selection_edits_only_the_chosen_image(repo, monkeypatch):
         assert set(selector.input_schema["properties"]) == {
             "repo_root",
             "package_reviews",
+            "project_guardrails_receipt",
         }
         return ElicitResult(
             action="accept", content={"finding_0": True, "finding_1": False}

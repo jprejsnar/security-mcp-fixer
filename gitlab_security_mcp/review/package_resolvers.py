@@ -33,7 +33,18 @@ from gitlab_security_mcp.dependencies.versions import (
     parse_version,
 )
 from gitlab_security_mcp.fanout import MAX_WORKERS
-from gitlab_security_mcp.util import log_unexpected, read_bounded, resolve_inside
+from gitlab_security_mcp.util import (
+    log_unexpected,
+    logged_lock,
+    read_bounded,
+    resolve_inside,
+)
+
+_DEPENDENCY_TREE_LOCK_NAME = "dependency-tree"
+_LOG_DEPENDENCY_CACHE = "Dependency report cache manager=%s configuration=%s outcome=%s"
+_DEPENDENCY_CACHE_HIT = "hit"
+_DEPENDENCY_CACHE_MISS = "miss"
+_ALL_CONFIGURATIONS = "all"
 
 
 def _gradle_target_check(self, finding: dict, plan: dict) -> dict:
@@ -164,10 +175,18 @@ def _resolve_maven_package(self, finding: dict, files: list[Path]) -> PackageHit
             raise ValueError(
                 engine_module._RAISE_MAVEN_WRAPPER_AND_MVN_ARE_UNAVAILABLE_DEPENDENCY_TREE
             )
-        with self._dependency_tree_lock:
+        with logged_lock(self._dependency_tree_lock, _DEPENDENCY_TREE_LOCK_NAME):
             before = engine_module.tree_snapshot(self.repo_root)
             key = (manifest.parent, tool, "maven")
             cached = self._gradle_reports.get(key)
+            engine_module.logger.info(
+                _LOG_DEPENDENCY_CACHE,
+                "maven",
+                _ALL_CONFIGURATIONS,
+                _DEPENDENCY_CACHE_HIT
+                if cached and cached[0] == before
+                else _DEPENDENCY_CACHE_MISS,
+            )
             if cached and cached[0] == before:
                 parsed, row = cached[1], dict(cached[2])
             else:
@@ -283,11 +302,18 @@ def _gradle_dependency_report(
     """Cache scoped or all-configuration reports against the current checkout."""
     from gitlab_security_mcp import engine as engine_module
 
-    with self._dependency_tree_lock:
+    with logged_lock(self._dependency_tree_lock, _DEPENDENCY_TREE_LOCK_NAME):
         before = engine_module.tree_snapshot(self.repo_root)
         key = (manifest.parent, tool, configuration)
         cached = self._gradle_reports.get(key)
-        if cached and cached[0] == before and finding_id not in cached[3]:
+        hit = cached is not None and cached[0] == before and finding_id not in cached[3]
+        engine_module.logger.info(
+            _LOG_DEPENDENCY_CACHE,
+            "gradle",
+            configuration or _ALL_CONFIGURATIONS,
+            _DEPENDENCY_CACHE_HIT if hit else _DEPENDENCY_CACHE_MISS,
+        )
+        if cached is not None and hit:
             if cached[2]["status"] == "FAILED":
                 cached[3].add(finding_id)
             return cached[1], dict(cached[2])

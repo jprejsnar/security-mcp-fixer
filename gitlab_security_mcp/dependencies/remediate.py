@@ -95,6 +95,7 @@ class Plan:
     gradle_force: bool = False
     gradle_alignment_members: tuple[str, ...] = ()
     pnpm_override_selectors: dict[str, str | None] | None = None
+    pin_note: str | None = None
 
     def as_dict(self) -> dict:
         """Return the plan as plain JSON-safe data."""
@@ -511,9 +512,12 @@ def apply_plan(
                     plan.target,
                     configurations=plan.gradle_configurations,
                     force=plan.gradle_force,
+                    pin_note=plan.pin_note,
                 )
                 return _applied(plan, plan.files, commands)
-            if not update_gradle_version(root, manifest, plan.package, plan.target):
+            if not update_gradle_version(
+                root, manifest, plan.package, plan.target, pin_note=plan.pin_note
+            ):
                 return _failed("FIX_FAILED", plan, f"Could not update {manifest}.")
             return _applied(plan, plan.files, commands)
         if plan.manager == "nuget":
@@ -576,6 +580,7 @@ def _apply_node(root, plan, runner, which, edited, commands) -> dict:
                 manifest,
                 installed=plan.installed,
                 selectors=plan.pnpm_override_selectors,
+                pin_note=plan.pin_note,
             )
         )
         return _refresh_node_lock(
@@ -731,13 +736,17 @@ def _apply_nuget(root, plan, runner, which, edited, commands) -> dict:
     """Edit NuGet references and restore an existing dependency lockfile."""
     if plan.strategy == "manifest_bump" and plan.files:
         manifest = plan.files[0]
-        if not update_csproj_version(root, manifest, plan.package, plan.target):
+        if not update_csproj_version(
+            root, manifest, plan.package, plan.target, pin_note=plan.pin_note
+        ):
             return _failed(
                 "FIX_FAILED", plan, f"Could not update {plan.package} in {manifest}."
             )
         edited.append(manifest)
     else:
-        manifest = add_nuget_reference(root, plan.package, plan.target)
+        manifest = add_nuget_reference(
+            root, plan.package, plan.target, pin_note=plan.pin_note
+        )
         if not manifest:
             return _failed(
                 "FIX_FAILED",

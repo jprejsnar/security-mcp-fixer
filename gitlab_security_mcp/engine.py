@@ -79,6 +79,7 @@ from gitlab_security_mcp.review.qualification import (
 from gitlab_security_mcp.review.source_findings import (
     assess_source,
     pending_source_reviews,
+    source_review_matches,
 )
 from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
@@ -181,7 +182,7 @@ _RAISE_CHECKOUT_VERIFICATION_FAILED_CURRENT_BRANCH_IS = (
 _RAISE_SERVER_SHUTDOWN_INTERRUPTED_THE_APPROVED_PACKAGE_BATCH = (
     "Server shutdown interrupted the approved package batch."
 )
-_RAISE_THE_LATEST_ELIGIBLE_TARGET_IS_R_BUT_THE = "The latest eligible target is {!r}, but the release review does not identify that exact target. Review the current catalog and resubmit; a newly published release cannot inherit an older target's support or fee review."
+_LATEST_ELIGIBLE_TARGET_MISMATCH = "The latest eligible target is {!r}, but the release review does not identify that exact target."
 _RAISE_LATEST_ELIGIBLE_TARGET_IS_AFFECTED = "Latest eligible target {} is affected by public advisory evidence; manual investigation required"
 _RAISE_TARGET_ADVISORY_PACKAGE_MISMATCH = "Target advisory evidence does not match the requested package; manual investigation required"
 _PNPM_BATCH_RESOLUTION_MISSING = (
@@ -234,7 +235,8 @@ _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
     "in the qualification review schema from the server instructions (official docs, "
     "framework/API compatibility, license terms), then call select_security_fixes with "
     "package_reviews keyed by finding ID. Send reviews only for the listed findings; "
-    "accepted reviews are kept. Each listed reason names every missing piece. "
+    "accepted reviews are kept. Read reason, or resolve reason_ref in "
+    "shared_review_reasons. Copy ecosystem, package, and target from each plan. "
     "Do not call qualify_package_update now: it is refused until the human selects, and "
     "the Windows form qualifies, applies, and validates the selected updates itself. "
     "For a package that cannot safely qualify, send its exact ecosystem/package/target "
@@ -681,26 +683,39 @@ class Engine:
             tuple[Path, str, str | None], tuple[dict, GradleReport, dict, set[str]]
         ] = {}
         self._product_baseline: dict | None = None
+        self._audit_inline_source_digests: tuple[str | None, dict[str, str]] = (
+            None,
+            {},
+        )
+        self._reviewed_project_guardrails: tuple[tuple[str, ...], str | None] = (
+            (),
+            None,
+        )
         self._closed = False
         self._reuse_branch_name: str | None = None
         # (branch, exists on origin, monotonic time) from the prechecks ls-remote.
         self._origin_branch_check: tuple[str, bool, float] | None = None
-        # (ecosystem, package) -> (catalog, monotonic time). The release review
+        # (ecosystem, package, include_publish_times) -> (catalog, monotonic time). The release review
         # step re-reads the catalog the host was just shown instead of
         # downloading the full registry document again.
-        self._release_catalogs: dict[tuple[str, str], tuple[dict, float]] = {}
+        self._release_catalogs: dict[tuple[str, str, bool], tuple[dict, float]] = {}
 
-    def _release_catalog(self, ecosystem: str, package: str) -> dict:
+    def _release_catalog(
+        self, ecosystem: str, package: str, *, include_publish_times: bool = False
+    ) -> dict:
         """Return a recent public release catalog, fetching it only when stale.
 
         Concurrent verifications share the cache. The network read stays
         outside the engine lock; only the lookup and the store take it.
         """
-        key = (ecosystem, package)
+        key = (ecosystem, package, include_publish_times)
         cached = self._stored_release_catalog(key)
         if cached is not None:
             return cached
-        catalog = release_catalog(ecosystem, package, log_path=self.http_log_path)
+        options = {"include_publish_times": True} if include_publish_times else {}
+        catalog = release_catalog(
+            ecosystem, package, log_path=self.http_log_path, **options
+        )
         with self._lock:
             cached = self._stored_release_catalog(key)
             if cached is not None:
@@ -715,14 +730,14 @@ class Engine:
             self._release_catalogs[key] = (stored, now)
         return catalog
 
-    def _stored_release_catalog(self, key: tuple[str, str]) -> dict | None:
+    def _stored_release_catalog(self, key: tuple[str, str, bool]) -> dict | None:
         """Return a copy of a fresh catalog, or None when this key must be fetched."""
         with self._lock:
             now = monotonic()
             cached = self._release_catalogs.get(key)
             if cached is None or now - cached[1] >= _RELEASE_CATALOG_TTL_SECONDS:
                 return None
-            ecosystem, package = key
+            ecosystem, package, _include_publish_times = key
             logger.info(
                 _LOG_RELEASE_CATALOG_REUSED,
                 ecosystem,
@@ -809,6 +824,8 @@ class Engine:
                             if self._owns_alpine and self._alpine is not None:
                                 self._alpine.close()
             finally:
+                self._gradle_reports.clear()
+                self._release_catalogs.clear()
                 drop_checkout(self.repo_root)
                 release_run(self.repo_root)
 
@@ -1419,9 +1436,7 @@ class Engine:
         """Retract source conclusions when reviewed files change or disappear."""
         for finding in self.state.findings:
             review = finding.get("sourceReview")
-            if review and assess_source(self.repo_root, finding, review)[
-                "decision"
-            ] != review.get("decision"):
+            if review and not source_review_matches(self.repo_root, review):
                 self.verify_security_finding(finding["id"], source_review=review)
 
     def _capture_lint_baseline(

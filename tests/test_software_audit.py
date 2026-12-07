@@ -958,6 +958,25 @@ def test_audit_batch_sources_are_numbered_and_skip_unreadable_files(tmp_path):
     # Assert
     assert handoff["next_files"] == ["a.py", "bin.dat", "gone.py"]
     assert handoff["next_sources"] == {"a.py": "1|first\n2|second"}
+    assert handoff["read_source_locally"] == ["bin.dat", "gone.py"]
+
+
+@pytest.mark.parametrize("text", ["x" * 25, "x\n" * 10])
+def test_audit_oversized_numbered_source_requires_full_local_read(
+    tmp_path, monkeypatch, text
+):
+    """Raw size or numbering overhead can exceed the budget, even for the first file."""
+    # Arrange
+    inline_budget = 24
+    monkeypatch.setattr(server, "_AUDIT_BATCH_MAX_BYTES", inline_budget)
+    (tmp_path / "large.py").write_bytes(text.encode("utf-8"))
+
+    # Act
+    result = server._audit_batch_handoff(tmp_path, ["large.py"], preflight_done=True)
+
+    # Assert
+    assert result["next_files"] == result["read_source_locally"] == ["large.py"]
+    assert result["next_sources"] == {}
 
 
 def test_audit_batch_source_waits_for_preflight_and_skips_generated_files(tmp_path):
@@ -1952,6 +1971,50 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
     assert set(saved["reviews"]) == {"a.py"}
     assert "data_access" not in saved["completed_phases"]
     assert result["progress"]["reviewed_files"] == 1
+
+
+def test_audit_partial_receipts_reuse_source_but_changes_and_resume_replay_it(
+    tmp_path, monkeypatch
+):
+    """Keep overlap out of routine payloads without hiding changed source."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    paths = ["a.py", "b.py", "c.py", "d.py"]
+    for name in paths:
+        (engine.repo_root / name).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+    _record_human_audit(engine)
+    root = str(engine.repo_root)
+
+    async def audit():
+        """Run preflight, partial submissions, and explicit recovery."""
+        first = await server.choose_software_audit_action(
+            _context(),
+            root,
+            progress={"message": "preflight", "generation_preflight_done": True},
+        )
+        partial = await server.choose_software_audit_action(
+            _context(), root, progress={"message": "batch", "files": [_receipt("a.py")]}
+        )
+        (engine.repo_root / "c.py").write_text("x = 2\n", encoding="utf-8")
+        changed = await server.choose_software_audit_action(
+            _context(), root, progress={"message": "batch", "files": [_receipt("b.py")]}
+        )
+        resumed = await server.choose_software_audit_action(_context(), root)
+        return first, partial, changed, resumed
+
+    # Act
+    first, partial, changed, resumed = asyncio.run(audit())
+
+    # Assert
+    assert list(first["next_sources"]) == paths
+    assert partial["next_files"] == partial["reuse_sources"] == paths[1:]
+    assert partial["next_sources"] == {}
+    assert changed["reuse_sources"] == ["d.py"]
+    assert changed["next_sources"] == {"c.py": "1|x = 2"}
+    assert "reuse_sources" not in resumed
+    assert resumed["next_sources"] == {"c.py": "1|x = 2", "d.py": "1|x = 1"}
 
 
 def test_report_guide_is_sent_once_and_notes_only_when_changed(tmp_path, monkeypatch):

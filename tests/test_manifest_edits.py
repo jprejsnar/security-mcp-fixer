@@ -482,7 +482,7 @@ def test_pnpm_override_goes_before_the_blank_line_that_ends_its_block(
     workspace.write_bytes((newline.join(lines) + newline).encode("utf-8"))
     lines.insert(
         3,
-        "  glob@14: 15.0.0 # Security update; verify affected callers and release-age policy.",
+        "  glob@14: 15.0.0 # Pinned to 15.0.0.",
     )
 
     # Act
@@ -718,6 +718,41 @@ def test_pnpm_override_updates_only_explicit_current_pin_comments(tmp_path):
         "  # This is about 11.0.40, not the current pin.\r\n"
         "  minimatch@10: 11.0.10 # Keep scoped to this consumer major.\r\n"
     )
+
+
+def test_pnpm_override_drops_old_publication_claim_and_todo(tmp_path):
+    """Do not move old release-age claims or placeholder comments to a new pin."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    workspace.write_text(
+        "overrides:\n"
+        "  # 8.3.5 includes the 8.3.3 fixes and was published at\n"
+        "  # 2026-10-21T06:38:54.907Z, outside minimumReleaseAge.\n"
+        "  # Originally fixed in 8.3.3.\n"
+        "  vite: '8.3.5' # Security update; verify affected callers and release-age policy.\n"
+        "\nallowBuilds:\n  esbuild: true\n",
+        encoding="utf-8",
+    )
+    note = "CVE-2026-12345: advisory floor 8.3.3; pinned to 8.4.1."
+
+    # Act
+    add_npm_override(
+        tmp_path, "vite", "8.4.1", "pnpm", installed="8.3.5", pin_note=note
+    )
+    first = workspace.read_text(encoding="utf-8")
+    next_note = note.replace("8.4.1", "8.4.2")
+    add_npm_override(
+        tmp_path, "vite", "8.4.2", "pnpm", installed="8.4.1", pin_note=next_note
+    )
+
+    # Assert
+    text = workspace.read_text(encoding="utf-8")
+    assert "2026-10-21" not in text and "minimumReleaseAge" not in text
+    assert "verify affected callers" not in text
+    assert "# Originally fixed in 8.3.3." in text
+    assert "vite: '8.4.1'" in first and note in first
+    assert "vite: '8.4.2'" in text and next_note in text and "8.4.1" not in text
+    assert "\n\nallowBuilds:\n  esbuild: true\n" in text
 
 
 @pytest.mark.parametrize("overrides", ["{}", "{other@1: 1.0.0}"])
@@ -1020,6 +1055,8 @@ def test_gradle_catalog_and_map_notation_update_one_coordinate(tmp_path):
         "\n".join(
             [
                 "[versions]",
+                "# 1.9 includes the 1.8 fixes and was published at",
+                "# 2026-10-21T06:38:54.907Z.",
                 'commons = "1.9"',
                 "",
                 "[libraries]",
@@ -1042,6 +1079,7 @@ def test_gradle_catalog_and_map_notation_update_one_coordinate(tmp_path):
         "gradle/libs.versions.toml",
         "org.apache.commons:commons-text",
         "1.10.0",
+        pin_note="CVE-2026-12345: advisory floor 1.10.0; pinned to 1.10.0.",
     )
     map_updated = update_gradle_version(
         tmp_path, "build.gradle", "org.apache.commons:commons-text", "1.10.0"
@@ -1050,7 +1088,10 @@ def test_gradle_catalog_and_map_notation_update_one_coordinate(tmp_path):
     # Assert
     assert located is not None and located.manager == "gradle"
     assert catalog_updated is True
-    assert 'commons = "1.10.0"' in catalog.read_text(encoding="utf-8")
+    catalog_text = catalog.read_text(encoding="utf-8")
+    assert 'commons = "1.10.0"' in catalog_text
+    assert "# CVE-2026-12345: advisory floor 1.10.0; pinned to 1.10.0." in catalog_text
+    assert "2026-10-21" not in catalog_text
     assert map_updated is True
     assert "version: '1.10.0'" in build.read_text(encoding="utf-8")
 

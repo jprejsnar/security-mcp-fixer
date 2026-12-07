@@ -144,7 +144,7 @@ def test_main_and_branch_reports_overlap_and_keep_main_first():
     ]
 
 
-def test_existing_fix_reuses_catalog_only_and_actual_edits_still_read_fresh(tmp_path):
+def test_existing_fix_reuses_shared_pages_and_actual_edits_still_read_fresh(tmp_path):
     """Avoid repeated publisher transfers only when associating an unchanged edit."""
     # Arrange
     requests = []
@@ -155,25 +155,26 @@ def test_existing_fix_reuses_catalog_only_and_actual_edits_still_read_fresh(tmp_
     def handler(request):
         """Include catalog and identifier markers without leaving the local transport."""
         requests.append(str(request.url))
-        return httpx.Response(200, text=markers + " " + str(request.url))
+        return httpx.Response(200, text=f"{markers} {shared_cwe} {request.url}")
 
     path = tmp_path / "http-timings.jsonl"
     dockerfile = {"location": {"file": "Dockerfile"}}
+    shared_cwe = "CWE-937"
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         with OfficialDocs(http=http, http_log_path=path) as docs:
             first = docs.read_before_fix(
-                {**dockerfile, "identifiers": ["CVE-2020-0001"]}
+                {**dockerfile, "identifiers": ["CVE-2020-0001", shared_cwe]}
             )
 
             # Act
             second = docs.read_for_existing_fix(
-                {**dockerfile, "identifiers": ["CVE-2020-0002"]},
+                {**dockerfile, "identifiers": ["CVE-2020-0002", shared_cwe]},
                 first.as_list(),
                 [rule_page],
             )
             after_shared = list(requests)
             fresh = docs.read_before_fix(
-                {**dockerfile, "identifiers": ["CVE-2020-0002"]}
+                {**dockerfile, "identifiers": ["CVE-2020-0002", shared_cwe]}
             )
 
     # Assert
@@ -186,6 +187,12 @@ def test_existing_fix_reuses_catalog_only_and_actual_edits_still_read_fresh(tmp_
     assert all(requests.count(url) == 0 for _name, url, _marker in REQUIRED_DOCS[1:])
     assert any("CVE-2020-0002" in url for url in after_shared)
     assert not any("CVE-2020-0001" in source.url for source in second.sources)
+    shared = next(
+        source for source in second.sources if source.name == f"cwe:{shared_cwe}"
+    )
+    assert shared.reused
+    assert after_shared.count(shared.url) == 1
+    assert requests.count(shared.url) == 2
     assert len(path.read_text(encoding="utf-8").splitlines()) == len(requests)
 
 

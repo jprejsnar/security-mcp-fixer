@@ -74,6 +74,11 @@ from gitlab_security_mcp.report import (
     has_unresolved_package_updates,
     write_unresolved_report,
 )
+from gitlab_security_mcp.review.project_guardrails import (
+    candidate_targets,
+    discover_project_guardrails,
+    require_project_guardrails,
+)
 from gitlab_security_mcp.review.source_findings import (
     _CITED_WINDOW_BODY,
     _CITED_WINDOW_INSTRUCTION,
@@ -390,8 +395,16 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    the real production, test and installed dependency callers and APIs. Block
    a target when the evidence shows incompatibility or does not establish safety.
    Then call select_security_fixes with package_reviews keyed by finding ID: one
-   qualification review (schema below) for every proposed package update. It
-   opens the unchecked selection form only when every review is present. Do not
+   qualification review (schema below), including ecosystem, package, and target,
+   for every proposed package update. It
+   opens the unchecked selection form only when every review is present. If
+   select_security_fixes returns PROJECT_GUARDRAILS_REQUIRED, read the listed
+   checkout rules first and resend with project_guardrails_receipt; keep that
+   receipt on subsequent retries for the same selection. Build
+   the reviews from the selected plans; do not call with an empty batch to get
+   a checklist. For transitive npm major upgrades, cite the actual installed
+   dependency callers under this checkout's node_modules, not copies extracted
+   elsewhere. On retry, submit only the requested findings. Do not
    just read manager_documentation: include every returned URL in
    documentation.sources and explain the update strategy in documentation.summary.
    Do not call qualify_package_update before the human selects; it is refused until then.
@@ -421,8 +434,8 @@ For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
    caller_breakages_found:false,migration_sources:[official HTTPS URLs],
    api_comparison,caller_assessment,dependency_assessment,
    reviewed_files:[{path,assessment}]}. Do not send sha256; the server hashes
-   each path. Omit ecosystem, package, and target on a qualification review.
-   The server copies them from the selected plan. A different value is rejected.
+   each path. Only the standalone qualify_package_update tool may omit ecosystem,
+   package, and target; it fills them from the selected plan.
 Call complete_security_run after each approved batch, even when every finding
     is blocked or no fix is selected. Follow the returned next_tool. Source
     selection follows false-positive review. Audit generation needs human consent.
@@ -458,6 +471,19 @@ If a batch fails, isolate
 and revert offending updates while retaining passing updates. Missing tools are not success;
 an already-failing baseline requires explicit investigation, not a green claim.
 Do not modify source, unit tests or check scripts to make a package update pass.
+For Node, Gradle, and .NET edits, compare the approved versions with the final
+manifest, central version docs, resolved versions, and any applicable lockfile.
+Keep comments tied to the actual pin: cite the advisory and documented fixed
+floor when known, distinguish that floor from the selected target, and remove
+unverified carry-forward fix, publication-time, or release-age claims and TODOs.
+For an intentional major jump, explain the old and new versions and verify
+every consumer matched by the selector, constraint, or central pin. If scope
+or caller compatibility cannot be established, leave the update unresolved.
+Do not claim tests passed when only a production build ran.
+Before drafting a commit or MR summary, read the actual proposed diff against
+its base (staged diff for a commit) and reconcile every listed version and file.
+If an expected lockfile is absent from that diff, report it as missing rather
+than updated; never stage, commit, or publish without authorization.
 When the host AI edits pnpm-workspace.yaml, pnpm-lock.yaml or package.json:
   Keep the existing layout, indentation, line endings, comments and unrelated
   content; do not reflow the file. Keep the blank line between overrides and
@@ -485,6 +511,11 @@ When the host AI edits pnpm-workspace.yaml, pnpm-lock.yaml or package.json:
   Update existing relevant scoped overrides rather than adding an overlapping
   unscoped pin. Check existing override comments for stale versions or claims,
   and document the security reason and actual caller-compatibility evidence.
+  Use the selected version's exact npm registry publication timestamp when
+  available; never use the package-wide modified date or an older release's
+  timestamp. A timestamp alone does not prove the checkout's age policy passed.
+  Check the actual MR-base diff for both the workspace and regenerated lockfile;
+  a local file or passing contract test does not establish MR inclusion.
   If the target is proven blocked by minimumReleaseAge, request separate human
   approval before adding an exact package@version exclusion; approval of the
   package update alone does not authorize bypassing the age policy. If approval
@@ -1467,6 +1498,7 @@ _TOOL_SELECT_PACKAGE_VERSION = "select_package_version"
 _TOOL_SELECT_SECURITY_FIXES = "select_security_fixes"
 _TOOL_GENERATE_LOCAL_REPORT = "generate_local_report"
 _DECISION_CHANGE_REQUIRED = "CHANGE_REQUIRED"
+_SELECTED_PLAN_RECEIPTS = frozenset({"qualifiers", "release_selection"})
 
 
 def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
@@ -1535,7 +1567,18 @@ def select_package_version(
     finding_id: str, review: dict[str, Any] | None = None, repo_root: str | None = None
 ) -> dict[str, Any]:
     """Verify an unassessed dependency, then read releases or select a reviewed target before approval."""
-    return _run("select_package_version", finding_id, review, repo_root=repo_root)
+    result = _run(_TOOL_SELECT_PACKAGE_VERSION, finding_id, review, repo_root=repo_root)
+    if result.get("status") == _STATUS_VERSION_SELECTED:
+        plan = result["proposed_fix"]
+        return {
+            **result,
+            "proposed_fix": {
+                key: value
+                for key, value in plan.items()
+                if key not in _SELECTED_PLAN_RECEIPTS
+            },
+        }
+    return result
 
 
 @mcp.tool(
@@ -1825,8 +1868,9 @@ async def select_security_fixes(
     ctx: Context,
     repo_root: str | None = None,
     package_reviews: dict[str, dict[str, Any]] | None = None,
+    project_guardrails_receipt: str | None = None,
 ) -> dict[str, Any] | InputRequiredResult:
-    """Unchecked human GUI: job 3 packages, job 5 source. package_reviews[id] uses workflow evidence; blocked_reason disables unsafe updates. Collect native results with choose_software_audit_action(repo_root only)."""
+    """Unchecked human GUI: job 3 packages, job 5 source. Read listed checkout rules before submitting project_guardrails_receipt. Use package_reviews[id] for evidence. Collect native results with choose_software_audit_action(repo_root only)."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
     blocked = workflow.require(selected, JOB_PACKAGES, JOB_SOURCE)
     if blocked:
@@ -1873,6 +1917,15 @@ async def select_security_fixes(
             if not candidates
             else "The host does not advertise human form support; no code edits are authorized.",
         )
+    targets = candidate_targets(candidates)
+    guardrails = await asyncio.to_thread(
+        discover_project_guardrails, selected.repo_root, targets
+    )
+    if guardrail_blocker := require_project_guardrails(
+        guardrails, project_guardrails_receipt
+    ):
+        return guardrail_blocker
+    selected._reviewed_project_guardrails = (targets, guardrails.get("receipt"))
     schema = _checkbox_model("SecurityFixSelection", candidates, _fix_choice_text)
     if native:
         prepared = await asyncio.to_thread(
@@ -3182,25 +3235,29 @@ _LOG_AUDIT_SOURCES_UNREADABLE = (
 )
 _AUDIT_HANDOFF_ACTION = (
     "Continue the read-only audit now; do not end the turn or ask the developer to "
-    "type continue. Review next_files from next_sources (<line>|<code>) and do not "
-    "read those paths again. Open a caller, template, test, or contract outside the "
+    "type continue. Review next_files from next_sources (<line>|<code>) where supplied "
+    "and do not read those paths again. Open a caller, template, test, or contract outside the "
     "batch when evidence needs it, and reopen a reviewed file when a new caller "
     "depends on it. Submit one receipt per file in one call, using the audit prompt's "
-    "checklist, risk, rejected_leads, and phases. {reread}. The server returns "
+    "checklist, risk, rejected_leads, and phases. Checklist keys are not phases. "
+    "Cite source lines for rejected deep-review leads on high-risk files. "
+    "{reread}. The server returns "
     "candidate_notes and report_guide when remaining_file_count is zero. Complete a "
     "phase only with receipts that record it or a not_applicable_phases reason. Then "
     "write output_path once from candidate_notes and report_guide and call "
     "choose_software_audit_action with the same repo_root and report_ready=True. "
-    "Only after context loss, call get_run_status with include_audit_details=True."
+    "After context loss, recover the prompt with get_run_status(include_audit_details=True) "
+    "and request the current batch with choose_software_audit_action(repo_root only)."
 )
 # Sent after each accepted receipt batch; the full action above arrives on the
 # first source batch, every resume, and the final handoff.
 _AUDIT_ROUTINE_ACTION = (
     "Receipts saved. Continue the read-only audit now; do not end the turn or ask "
     "the developer to type continue. Use the same audit prompt rules: review "
-    "next_files from next_sources without reading those paths again, open callers "
+    "next_files from the supplied or retained source without rereading it, open callers "
     "outside the batch when evidence needs it, and send one receipt per file in one "
-    "call. Only after context loss, call get_run_status with include_audit_details=True."
+    "call. After context loss, recover the prompt with get_run_status(include_audit_details=True) "
+    "and request the current batch with choose_software_audit_action(repo_root only)."
 )
 _AUDIT_RECEIPTS_REJECTED = (
     "The other receipts in this call were saved. Fix and resend only "
@@ -3309,6 +3366,13 @@ def _selected_source_handoff(selected: Engine) -> dict[str, Any] | None:
         ],
         "message": _SOURCE_FIX_HANDOFF_MESSAGE,
     }
+    guardrails = discover_project_guardrails(
+        selected.repo_root, candidate_targets(result["findings"])
+    )
+    if "status" in guardrails:
+        return guardrails
+    if guardrails:
+        result["project_guardrails"] = guardrails
     _editor_progress(
         selected.repo_root,
         "gitlab-source-fixes",
@@ -3542,14 +3606,18 @@ async def choose_software_audit_action(
             )
         return _first_prompt_delivery(
             selected,
-            await asyncio.to_thread(
-                _audit_review_handoff,
-                selected.repo_root,
-                {key: result[key] for key in ("status", "output_path", "progress")},
-                coverage,
-                routine=bool(details.files)
-                and not _prompt_pending(selected.state.software_audit),
-                audit_prompt=previous.get("audit_prompt"),
+            audit_delivery.remember_audit_sources(
+                selected,
+                await asyncio.to_thread(
+                    _audit_review_handoff,
+                    selected.repo_root,
+                    {key: result[key] for key in ("status", "output_path", "progress")},
+                    coverage,
+                    routine=bool(details.files)
+                    and not _prompt_pending(selected.state.software_audit),
+                    audit_prompt=previous.get("audit_prompt"),
+                ),
+                allow_reuse=bool(details.files),
             ),
         )
     if report_ready:
@@ -3595,12 +3663,16 @@ async def choose_software_audit_action(
             )
             return _first_prompt_delivery(
                 selected,
-                await asyncio.to_thread(
-                    _audit_review_handoff,
-                    selected.repo_root,
-                    incomplete,
-                    coverage,
-                    audit_prompt=previous.get("audit_prompt"),
+                audit_delivery.remember_audit_sources(
+                    selected,
+                    await asyncio.to_thread(
+                        _audit_review_handoff,
+                        selected.repo_root,
+                        incomplete,
+                        coverage,
+                        audit_prompt=previous.get("audit_prompt"),
+                    ),
+                    allow_reuse=False,
                 ),
             )
         result = await asyncio.to_thread(_audit_fix_from_report, report, None)
@@ -3643,12 +3715,16 @@ async def choose_software_audit_action(
     } and (choice is None or normalize_choice(choice) == previous.get("choice")):
         return _first_prompt_delivery(
             selected,
-            await asyncio.to_thread(
-                _audit_review_handoff,
-                selected.repo_root,
-                previous,
-                previous.get("coverage") or {},
-                audit_prompt=previous.get("audit_prompt"),
+            audit_delivery.remember_audit_sources(
+                selected,
+                await asyncio.to_thread(
+                    _audit_review_handoff,
+                    selected.repo_root,
+                    previous,
+                    previous.get("coverage") or {},
+                    audit_prompt=previous.get("audit_prompt"),
+                ),
+                allow_reuse=False,
             ),
         )
     previous = selected.state.software_audit

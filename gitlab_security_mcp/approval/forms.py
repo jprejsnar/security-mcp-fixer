@@ -36,6 +36,14 @@ _FORM_AUDIT_CONSENT = "audit_consent"
 _FORM_AUDIT_CHOICE = "audit_choice"
 _FORM_AUDIT_ITEMS = "audit_items"
 _LEGACY_FORM_REQUEST = "legacy"
+_MAJOR_UPDATE_WARNING_LABEL = "SEVERE WARNING: MAJOR UPDATE"
+_MAJOR_UPDATE_WARNING = (
+    "Major-version change. After the update, you must rebuild production code "
+    "and all unit-test projects and rerun the full existing unit-test suite. "
+    "Do not keep or merge the update unless both builds succeed and every unit "
+    "test passes. Automated package validation does not run those tests."
+)
+_MAJOR_UPDATE_REVIEW = "API/caller compatibility review is still required."
 
 
 def _checkbox_model(name: str, candidates: list[dict], text) -> type[BaseModel]:
@@ -184,6 +192,15 @@ def _fix_choice_text(item: dict) -> tuple[str, str]:
     elif plan.get("package") and plan.get("target"):
         current = item.get("current_version") or "Not established"
         title += f" | {plan['package']}: {current} -> {plan['target']}"
+        major = plan.get("major_upgrade") or is_major_upgrade(
+            item.get("current_version"), plan["target"]
+        )
+        if major:
+            title = f"{_MAJOR_UPDATE_WARNING_LABEL} | {title}"
+            facts[:0] = [
+                f"{_MAJOR_UPDATE_WARNING_LABEL}: {_MAJOR_UPDATE_WARNING}",
+                _MAJOR_UPDATE_REVIEW,
+            ]
         facts.extend(
             [
                 f"Package: {plan['package']} ({plan.get('ecosystem') or 'unknown ecosystem'})",
@@ -191,14 +208,14 @@ def _fix_choice_text(item: dict) -> tuple[str, str]:
                 f"Proposed version: {plan['target']}",
                 f"Change: {plan.get('description') or plan.get('strategy') or 'Version update'}",
                 f"Scope: {scope}",
-                "Risk: Major-version change; requires API/caller compatibility review."
-                if plan.get("major_upgrade")
-                or is_major_upgrade(item.get("current_version"), plan["target"])
-                else "Risk: Compatibility and license review still required; a version number alone does not prove safety.",
                 "Keep only if production builds, resolution and test-free policy checks pass; unit/integration tests are disabled. "
                 "Isolate and revert offending updates; retain passing updates. Do not adapt source or tests to force acceptance.",
             ]
         )
+        if not major:
+            facts.append(
+                "Risk: Compatibility and license review still required; a version number alone does not prove safety."
+            )
         warning = (plan.get("release_selection") or {}).get("advisory_warning")
         if warning:
             facts.append(warning)

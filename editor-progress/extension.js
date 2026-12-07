@@ -29,17 +29,24 @@ const CACHE_READ_LABEL = "cache read";
 const CACHE_WRITE_LABEL = "cache write";
 const USAGE_NOT_REPORTED = "not reported";
 const USAGE_LABEL = "AI tokens";
+const USAGE_PENDING = "Final counts appear after the agent turn ends, if the host reports them";
 const VERSION_MISMATCH = "Versions differ: install the bundled progress extension and reload the window";
 const MODEL_USAGE_FILE = "model-usage.json";
 const USAGE_WATCH_STOPPED = "Model usage watcher stopped and will be attached again";
 const USAGE_DIRECTORY_ABSENT = new Set(["ENOENT", "ENOTDIR"]);
+const WINDOWS_DRIVE_KEY = /^[a-z]:\\/;
 
 function modelUsageFile() {
   return process.env.GITLAB_SECURITY_MODEL_USAGE ||
     path.join(os.homedir(), ".cache", "gitlab-security-mcp", MODEL_USAGE_FILE);
 }
 
-function newestModelUsage(snapshotUsage, receipt) {
+function newestModelUsage(snapshotUsage, receipt, runStartedAt) {
+  const startedAt = Date.parse(runStartedAt);
+  if (Number.isFinite(startedAt)) {
+    if (Date.parse(snapshotUsage?.recorded_at) < startedAt) snapshotUsage = undefined;
+    if (Date.parse(receipt?.recorded_at) < startedAt) receipt = undefined;
+  }
   if (!snapshotUsage) return receipt;
   const savedAt = Date.parse(receipt?.recorded_at);
   const snapshotAt = Date.parse(snapshotUsage.recorded_at);
@@ -51,7 +58,7 @@ function usageCount(usage, key) {
   return Number.isInteger(usage?.[key]) ? String(usage[key]) : USAGE_NOT_REPORTED;
 }
 
-function versionText(serverVersion, usage) {
+function versionText(serverVersion, usage, waitingForUsage) {
   const server = typeof serverVersion === "string" && serverVersion ? serverVersion : UNKNOWN_VERSION;
   const mismatch = server !== UNKNOWN_VERSION && server !== EXTENSION_VERSION
     ? ` | ${VERSION_MISMATCH}` : "";
@@ -59,7 +66,8 @@ function versionText(serverVersion, usage) {
   const cache = Number.isInteger(usage?.cache_read_tokens) || Number.isInteger(usage?.cache_write_tokens)
     ? ` | ${CACHE_READ_LABEL} ${usageCount(usage, "cache_read_tokens")} | ${CACHE_WRITE_LABEL} ${usageCount(usage, "cache_write_tokens")}`
     : "";
-  return `${versions} | ${USAGE_LABEL}: ${BILLED_LABEL} ${usageCount(usage, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(usage, "reasoning_tokens")}${cache}${mismatch}`;
+  const pending = waitingForUsage ? ` | ${USAGE_PENDING}` : "";
+  return `${versions} | ${USAGE_LABEL}: ${BILLED_LABEL} ${usageCount(usage, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(usage, "reasoning_tokens")}${cache}${pending}${mismatch}`;
 }
 
 function mirrorDirectory() {
@@ -183,7 +191,7 @@ li { margin-bottom: 12px; }
 .version { margin-top: -12px; color: var(--vscode-descriptionForeground); }
 </style></head><body><main>
 <h1>GitLab Security Progress</h1>
-<p class="version">${escapeHtml(versionText(current?.serverVersion, current?.modelUsage))}</p>
+<p class="version">${escapeHtml(versionText(current?.serverVersion, current?.modelUsage, current?.waitingForUsage))}</p>
 <h2>${escapeHtml(current?.label || "No task receipts found")}</h2>
 <p role="status">${escapeHtml(state || "Start a GitLab Security run in this workspace.")}</p>
 <progress aria-label="${escapeHtml(current?.unit || "Task progress")}" ${progress}></progress>
@@ -214,7 +222,14 @@ function createPresenter(vscode) {
     try {
       const parsed = JSON.parse(fs.readFileSync(modelUsageFile(), "utf8"));
       usageReadFailure = undefined;
-      return parsed?.checkouts?.[pathKey(workspace)];
+      const key = pathKey(workspace);
+      const receipts = parsed?.checkouts;
+      const current = receipts?.[key];
+      if (process.platform === "win32" && WINDOWS_DRIVE_KEY.test(key)) {
+        // Older hooks resolved /c:/... as a rooted path containing a second drive.
+        return newestModelUsage(current, receipts?.[key.slice(0, 3) + key]);
+      }
+      return current;
     } catch (error) {
       if (!USAGE_DIRECTORY_ABSENT.has(error.code) && usageReadFailure !== error.name) {
         usageReadFailure = error.name;
@@ -265,7 +280,9 @@ function createPresenter(vscode) {
     const workflow = active.find(task => task.id === "workflow");
     const audit = active.find(task => task.id === "software-audit");
     const current = audit || workflow || [...active].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0] || latest;
-    current.modelUsage = newestModelUsage(current.modelUsage, readModelUsage(current.workspace));
+    const checkoutWorkflow = tasks.find(task => task.id === "workflow" && task.workspace === current.workspace);
+    current.modelUsage = newestModelUsage(current.modelUsage, readModelUsage(current.workspace), checkoutWorkflow?.started_at);
+    current.waitingForUsage = Boolean(checkoutWorkflow && !current.modelUsage);
     const text = taskText(current);
     const stale = Date.now() - Date.parse(current.updated_at) > 30000;
     const state = stale && active.length ? "No recent updates" :
@@ -284,7 +301,7 @@ function createPresenter(vscode) {
     const label = current.id === "software-audit" ? current.label :
       workflow && jobNumber != null ? `Job ${jobNumber}/${WORKFLOW_JOB_COUNT}` : current.label;
     bar.text = active.length ? `${stale || current.status !== "RUNNING" ? "$(clock)" : "$(sync~spin)"} Security: ${label}${meter}${counts} | ${state}` : `$(list-unordered) Security: ${current.status}`;
-    bar.tooltip = [versionText(current.serverVersion, current.modelUsage), ...tasks.map(task => taskText(task))].join("\n");
+    bar.tooltip = [versionText(current.serverVersion, current.modelUsage, current.waitingForUsage), ...tasks.map(task => taskText(task))].join("\n");
     bar.show();
     view = { current, workflow: tasks.find(task => task.id === "workflow"), state, stale };
     if (panel) panel.webview.html = progressHtml(view);

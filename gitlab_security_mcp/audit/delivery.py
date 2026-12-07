@@ -26,6 +26,7 @@ from gitlab_security_mcp.audit.software_audit import (
     render_audit_prompt,
 )
 from gitlab_security_mcp.engine import Engine
+from gitlab_security_mcp.util import read_bounded, resolve_inside
 
 _PROMPT_DELIVERED = "prompt_delivered"
 _FIX_RULES_DELIVERED = "fix_rules_delivered"
@@ -37,6 +38,17 @@ _AUDIT_DELIVERY_KEYS = (
     _REPORT_GUIDE_DELIVERED,
     _CANDIDATE_NOTES_SHA256,
 )
+_NEXT_SOURCES = "next_sources"
+_REUSE_SOURCES = "reuse_sources"
+_READ_SOURCE_LOCALLY = "read_source_locally"
+_BLOCKED_SOURCE_PATHS = "blocked_source_paths"
+_REUSE_SOURCE_ACTION = "Use the unchanged numbered source in context for reuse_sources."
+_LOCAL_SOURCE_ACTION = "Read each read_source_locally path in bounded sections until the whole file is covered."
+_BLOCKED_SOURCE_ACTION = (
+    "Do not follow blocked_source_paths outside the checkout or submit receipts for "
+    "them. Report the blocker and continue reviewing safe paths."
+)
+_UNSAFE_AUDIT_SOURCE = "Audit source is not a regular file inside the checkout."
 
 
 class AuditReviewedFile(BaseModel):
@@ -321,13 +333,27 @@ def _deliver_fix_rules(engine: Engine, response: dict[str, Any]) -> dict[str, An
         or saved.get(_FIX_RULES_DELIVERED)
     ):
         return response
+    from gitlab_security_mcp.review.project_guardrails import (
+        candidate_targets,
+        discover_project_guardrails,
+    )
+
+    guardrails = discover_project_guardrails(
+        engine.repo_root, candidate_targets(response.get("selected_items") or [])
+    )
+    if "status" in guardrails:
+        return guardrails
     saved[_FIX_RULES_DELIVERED] = True
     try:
         engine._remember()
     except OSError:
         saved[_FIX_RULES_DELIVERED] = False
         raise
-    return {**response, "fix_rules": audit_fix_rules()}
+    return {
+        **response,
+        "fix_rules": audit_fix_rules(),
+        **({"project_guardrails": guardrails} if guardrails else {}),
+    }
 
 
 def _software_audit_blocked(engine: Engine) -> dict[str, Any] | None:
@@ -406,22 +432,35 @@ def _audit_batch(root: Path, remaining: list[str]) -> list[str]:
     return batch
 
 
-def _audit_sources(root: Path, batch: list[str]) -> dict[str, str]:
-    """Return each readable batch file as numbered lines so the host needs no read calls."""
+def _audit_sources(root: Path, batch: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Return numbered UTF-8 source within the total inline byte budget."""
     from gitlab_security_mcp import server as mcp_server
 
     sources: dict[str, str] = {}
+    blocked: list[str] = []
     unreadable: list[str] = []
+    remaining_bytes = mcp_server._AUDIT_BATCH_MAX_BYTES
     for name in batch:
         try:
-            text = (root / name).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            path = resolve_inside(root, name)
+            if path is None or (path.exists() and not path.is_file()):
+                blocked.append(name)
+                raise ValueError(_UNSAFE_AUDIT_SOURCE)
+            raw = read_bounded(path, remaining_bytes)
+            if raw is None:
+                continue
+            text = raw.decode("utf-8")
+        except (OSError, ValueError) as exc:
             unreadable.append(f"{name}: {type(exc).__name__}: {exc}")
             continue
-        sources[name] = "\n".join(
+        numbered = "\n".join(
             f"{number}{mcp_server._AUDIT_SOURCE_LINE_SEPARATOR}{line}"
             for number, line in enumerate(text.splitlines(), start=1)
         )
+        size = len(numbered.encode("utf-8"))
+        if size <= remaining_bytes:
+            sources[name] = numbered
+            remaining_bytes -= size
     if unreadable:
         mcp_server.logger.warning(
             mcp_server._LOG_AUDIT_SOURCES_UNREADABLE,
@@ -429,7 +468,7 @@ def _audit_sources(root: Path, batch: list[str]) -> dict[str, str]:
             root,
             "; ".join(unreadable),
         )
-    return sources
+    return sources, blocked
 
 
 def _audit_batch_handoff(
@@ -442,7 +481,9 @@ def _audit_batch_handoff(
     candidates: list[str] = []
     for start in range(0, len(remaining), mcp_server._AUDIT_BATCH_MAX_FILES):
         window = remaining[start : start + mcp_server._AUDIT_BATCH_MAX_FILES]
-        generated = generated_paths(root, window)
+        generated = generated_paths(
+            root, [name for name in window if resolve_inside(root, name) is not None]
+        )
         candidates = [name for name in window if name not in generated]
         if candidates:
             break
@@ -452,10 +493,15 @@ def _audit_batch_handoff(
             "next_files": batch,
             "generation_preflight": mcp_server._AUDIT_PREFLIGHT_REQUIRED,
         }
+    sources, blocked = _audit_sources(root, batch)
     handoff: dict[str, Any] = {
         "next_files": batch,
-        "next_sources": _audit_sources(root, batch),
+        _NEXT_SOURCES: sources,
     }
+    if local := [name for name in batch if name not in sources and name not in blocked]:
+        handoff[_READ_SOURCE_LOCALLY] = local
+    if blocked:
+        handoff[_BLOCKED_SOURCE_PATHS] = blocked
     # Name forced high-risk paths up front so a receipt is not rejected for its risk.
     forced = {
         name: reason for name in batch if (reason := forced_high_risk(name)) is not None
@@ -463,6 +509,49 @@ def _audit_batch_handoff(
     if forced:
         handoff["required_high_risk"] = forced
     return handoff
+
+
+def remember_audit_sources(
+    engine: Engine, handoff: dict[str, Any], *, allow_reuse: bool
+) -> dict[str, Any]:
+    """Replace unchanged overlap with paths except during recovery."""
+    sources = handoff.get(_NEXT_SOURCES)
+    if sources is None:
+        return handoff
+    destination = handoff.get("output_path")
+    previous_destination, previous = engine._audit_inline_source_digests
+    digests = {
+        name: hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for name, text in sources.items()
+    }
+    engine._audit_inline_source_digests = (destination, digests)
+    reused = [
+        name
+        for name, digest in digests.items()
+        if allow_reuse
+        and destination == previous_destination
+        and previous.get(name) == digest
+    ]
+    actions = [
+        action
+        for include, action in (
+            (reused, _REUSE_SOURCE_ACTION),
+            (handoff.get(_READ_SOURCE_LOCALLY), _LOCAL_SOURCE_ACTION),
+            (handoff.get(_BLOCKED_SOURCE_PATHS), _BLOCKED_SOURCE_ACTION),
+        )
+        if include
+    ]
+    if not actions:
+        return handoff
+    reused_paths = set(reused)
+    return {
+        **handoff,
+        _NEXT_SOURCES: {
+            name: text for name, text in sources.items() if name not in reused_paths
+        },
+        **({_REUSE_SOURCES: reused} if reused else {}),
+        "next_action": " ".join((handoff["next_action"], *actions)),
+    }
 
 
 def _audit_report_guide(prompt: str | None) -> str | None:

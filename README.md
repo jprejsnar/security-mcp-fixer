@@ -26,12 +26,23 @@ there; `<version>` below means that value. See
 run gitlab-security on this repo
 ```
 
-**Reload after a progress extension update:** In VS Code or Cursor, press
-**Ctrl+Shift+P** and select **Developer: Reload Window**. Repeat for each open
-editor window to activate the latest progress monitor and status bar. Installing
-the update alone does not replace the extension already running in an open window.
+**Install the wheel and progress extension on Windows:** Open PowerShell in
+the root of this repository and run the command below. Replace `<version>`
+with the version in the wheel filename in `dist`.
 
-The command above is one chat request, not a terminal command. The workflow runs these
+```powershell
+.\Install-GitLabSecurityMcp.ps1 -WheelPath ".\dist\gitlab_security_mcp-<version>-py3-none-any.whl"
+```
+
+The [Windows installer](./Install-GitLabSecurityMcp.ps1) installs the MCP server
+and the matching progress extension in detected Cursor and VS Code installations.
+Once it reports that the extension version is verified, press **Ctrl+Shift+P**
+and select **Developer: Reload Window** in each open editor window. Restarting
+only the MCP server does not install either update. If automatic extension
+installation cannot be verified, use **Extensions: Install from VSIX** with the
+path printed by the installer, then reload the window.
+
+`run gitlab-security on this repo` is a chat request, not a terminal command. The workflow runs these
 **seven separate jobs, one at a time**:
 
 1. **Pre-checks**, including safe preparation of `main` or today's `security-fixes-YYYY-MM-DD` branch.
@@ -216,7 +227,7 @@ does not contain them; rebuild and reinstall to deploy them.
 | Job 1 handoffs | A passed precheck names `pull_main_twice` as `next_tool`, and successful pulls name `create_security_branch`, so the host never asks for findings before the branch exists. |
 | Job 2 token cost | `list_security_findings` returns index rows only for findings that need host source review (SAST, secret detection, DAST, fuzzing). Every other finding is a per-category count in `server_verified`. On an 89-finding run this cut about 40 KB, roughly 10,000 estimated tokens, from one result. |
 | Job 3 server-side verification | Before the package form opens, the server verifies every unassessed non-source finding on up to eight workers, with no host call per finding. Only a finding it cannot decide is returned in `FINDING_REVIEW_REQUIRED`. Its log line also counts source findings still waiting for host review. |
-| Package reviews | `PACKAGE_REVIEW_REQUIRED` lists every missing piece at once, including license and `major_upgrade` caller fields. Reviews that pass are kept, so a retry sends only the listed findings. The host never sends `sha256`; the server hashes each reviewed path. A transitive npm major update must cite installed files under the checkout's `node_modules`; copies extracted outside the checkout are rejected with that instruction. |
+| Package reviews | `PACKAGE_REVIEW_REQUIRED` lists missing evidence, including license and `major_upgrade` caller fields. A `reason_ref` points to a checklist in `shared_review_reasons`. Retry only the listed findings, copying `ecosystem`, `package`, and `target` from each plan into `select_security_fixes.package_reviews`. The server hashes reviewed paths. A transitive npm major update must cite installed files under the checkout's `node_modules`. |
 | pnpm workspace overrides | A new override goes at the end of the `overrides` block, before the blank line that closes it, which is the layout pnpm itself writes. `pnpm-workspace.yaml` is fingerprinted by its parsed settings, so a pnpm relayout is not a later edit; rollback still restores the original bytes. A real settings change is rejected and the message names each changed file. |
 | Run ZIP `server.log` | One MCP process can serve several checkouts. Each run's ZIP starts with the spool lines written since that checkout claimed its owner lock, excluding earlier activity but not concurrent activity from another checkout. |
 | Diagnostics | Git warnings are logged even when Git exits zero; routine `core.autocrlf` notices are INFO. Gradle deprecations are reported once as a non-blocking caveat. A successful finding verification returns only its final progress line. |
@@ -305,8 +316,15 @@ an identical repeat is logged as `tool_catalog_repeat` with zero tokens, so run
 totals reflect new host-facing text. `billed_tokens` is the editor hook's
 `input_tokens` plus `output_tokens` when both are present. Cache read and cache
 write stay in their own fields and are already included in `input_tokens`.
+Cache reads represent host prompt-cache reuse, not extra tokens to add to
+`billed_tokens`. MCP cannot configure that host cache; it reduces repeated
+input by returning a short release-review checklist and referring to the
+shared schema in the server instructions. Catalogs and evidence remain intact.
 `reasoning_tokens` is the hook's reasoning count, or null when the hook omits
-it. This server still does not receive the model's prompt text, completion
+it. A final host receipt can arrive after the run ZIP closes. For a historical
+run, compare the checkout and receipt timestamp before attributing the local
+receipt to that run; a null count in the ZIP is not zero usage.
+This server still does not receive the model's prompt text, completion
 text, or a dollar cost. Actual token and
 cost savings depend on the host, model, caching and workload. Required source
 reads, publisher/security documentation, human selection, compatibility checks,
@@ -1404,8 +1422,11 @@ files and about 60 KB of source, so each file gets a real checklist pass with
 room to open callers. A single larger file is returned alone. After the host sends
 `progress.generation_preflight_done=true` (it has read every project's generator
 configuration and registered generated outputs), each handoff also returns
-`next_sources`: each batch file's full text as `<line>|<code>`, so the host
-reviews the batch without one read call per file. A batch path whose name or
+`next_sources`: complete file text as `<line>|<code>`, capped at 60,000 UTF-8
+bytes across all numbered text. For `read_source_locally` paths, including
+oversized and non-UTF-8 files, the host reads the whole file in bounded
+sections. It reports `blocked_source_paths` without following paths outside
+the checkout or submitting receipts for them. A batch path whose name or
 path words force `risk: "high"` (see the audit prompt's "Risk triage") is named
 in `required_high_risk` with that reason, so its receipt is not rejected for
 its risk. It still opens callers,
@@ -1413,8 +1434,9 @@ templates, tests, and configuration outside the batch whenever a candidate's
 evidence needs them.
 Before that, handoffs carry a `generation_preflight` notice instead of source.
 Each batch file is rechecked for generated markers just before it is sent.
-Files that are not UTF-8 text are left out and the host opens them itself. The
-source is returned only; it is never saved in run state.
+Routine partial submissions list unchanged overlap as `reuse_sources` rather
+than resending it. The server keeps only the last batch's inline source hashes
+in memory; it never saves source in run state.
 
 Generated code is excluded from the inventory and from every prompt by: build,
 cache, and generated directory names (for example `bin`, `obj`, `dist`, `build`,
@@ -1494,10 +1516,12 @@ and the final handoff. `get_run_status(include_audit_details=True)` returns the
 prompt and inventory with `reviewed_file_count` and `candidate_notes` instead of
 every saved receipt. The host does not read the draft report, request
 the whole prompt again, or copy the prompt into its reply. It applies the prompt
-sections already in context, reviews batch files from `next_sources` without
-reading those paths again, and reopens a file outside the batch when a caller,
+sections already in context, reviews batch files from `next_sources`,
+`reuse_sources`, or local reads as directed, and reopens a file outside the batch when a caller,
 template, test, or contract is still needed. A project rule that says not to
-reopen a file does not limit that evidence read.
+reopen a file does not limit that evidence read. After context loss, recover
+the prompt with `get_run_status(include_audit_details=True)`, then call
+`choose_software_audit_action` with only `repo_root` to replay the current batch.
 After the last batch the host writes the report once, replacing the
 draft, and completes coverage before `report_ready=True`.
 The AI scans the returned `repo_root`, periodically
@@ -2467,6 +2491,13 @@ can add an installed-major selector if the remaining overrides are for
 disjoint majors. It never adds an unscoped pin. When it changes an existing pin,
 the server refreshes explicit current-pin versions in inline or directly preceding
 YAML comments, without removing historical references or unrelated notes.
+New pnpm overrides use the actual
+pin, known advisory ID and floor, and note intentional major upgrades rather
+than leaving a verification TODO. For pnpm override selection, it reads the
+exact target's npm registry publication timestamp and carries it into the
+pin note. If timestamp evidence is unavailable, selection warns and leaves
+it out. The updater leaves release-age enforcement to pnpm and still requires
+frozen-lockfile validation; the timestamp does not prove either check passed.
 Strict JSON manifests such as `package.json` do not support comments.
 Ambiguous target overrides, flow-style override mappings, and legacy target
 overrides require manual review. A new override goes at the
@@ -2487,11 +2518,16 @@ so a later update cannot silently reintroduce a previously removed version.
 For Gradle `eachDependency` rules that explicitly list aligned modules and
 select a shared version from `gradle.properties`, the approved update edits
 that property and its existing `.github/versions.md` pins table rather than
-adding a module-specific override. When an existing Gradle property changes,
+adding a module-specific override. When an existing Gradle property or version catalog pin changes,
 the updater also refreshes an exact current-pin version in the contiguous
 comment block immediately above it (for example, `Pinned to ...` or
 `... keeps the prior fixes`). Historical version references and comments
 outside that block stay unchanged; ambiguous rationale still needs review.
+When the approved updater replaces an explicit claim that a pin carries an
+older fix, it uses the recorded advisory rationale rather than transferring
+the claim to a new release. Recognized stale publication claims tied to the
+old pin, including a directly following timestamp, are removed in pnpm,
+Gradle, and NuGet notes.
 Gradle validation checks the scanned dependency
 and rejects mismatched or unresolved family members in the Gradle report.
 An existing generated pin that overlaps the shared rule requires review
@@ -2499,6 +2535,12 @@ before retrying from a clean baseline.
 NuGet gets the same comment update for XML comments immediately above an
 existing project or central package declaration. Discovery and editing both
 ignore commented-out declarations.
+Review the actual staged or MR-base diff before describing an update for any
+package manager. A successfully verified lockfile, including one read by
+contract tests, is not an MR change unless the MR-base diff includes it.
+Report the actual selector and old and new versions;
+an intentional major jump requires review of every affected consumer, and a
+production build does not prove unit tests passed.
 Discovery does not waive
 advisory verification, major-version review, or package qualification.
 Node, .NET, Java, and NGINX
@@ -2522,6 +2564,17 @@ The server does not automatically bypass that policy or open a dedicated
 exception-approval dialog; without separate approval the update stays unresolved.
 
 ### Package Update Qualification
+
+Before opening an unchecked package or source fix form, the MCP discovers
+checkout AI rules: root Copilot and editor rules, `AGENTS.md`-style files
+along planned edit paths, scoped editor instruction files, and project
+skills. The host opens applicable rules and returns the inventory receipt;
+this is separate from human approval. Rule text is not copied into MCP
+responses. A changed or unreadable rule blocks server-managed edits until
+the selection is refreshed. For source and audit handoffs, follow the
+listed rules and check for nested instructions on any additional file
+before editing it. Report conflicting requirements rather than bypassing
+project or MCP checks.
 
 Before human fix selection, call `select_package_version(finding_id)` to read
 the public npm registry, NuGet flat-container index, or Maven Central metadata.
@@ -2568,15 +2621,29 @@ framework/API and licensing review, production builds, and exact dependency
 resolution are still required. Passing builds do not prove vulnerability resolution;
 these findings remain in the unresolved report even when the update passes
 compatibility validation. Unit/integration tests remain disabled for package-only
-updates, so their compatibility is not claimed. Manager-documentation URLs are
+updates, so their compatibility is not claimed. An otherwise eligible major update
+remains selectable with an unchecked box labeled **SEVERE WARNING: MAJOR UPDATE**.
+Before keeping or merging it, the developer must rebuild production code and all
+unit-test projects and rerun the full existing unit-test suite. Both builds and
+every unit test must pass. This warning does not waive qualification.
+Manager-documentation URLs are
 returned with release selection and review requests to avoid repeated missing-citation
-round trips; fetching a page alone is not a review.
+round trips; fetching a page alone is not a review. The selected-version response
+keeps the proposed edit and manager URLs but does not echo the submitted release
+review or embedded qualification checklist; both remain in the saved plan.
+Prepare the qualification reviews from the selected plans rather than calling
+fix selection with an empty batch. On retry, resend only the requested findings.
+For transitive npm major upgrades, cite the installed dependency callers under
+the checkout's `node_modules`; copies extracted elsewhere do not establish what
+the checkout actually calls.
 Newer releases may be excluded only for documented `unsupported`,
 `runtime_incompatible`, or `paid` reasons, never simply because they cross a major
 version. The review must identify the exact eligible `target` (or `null` when
 all eligible releases are excluded); a newer release published after the initial
 catalog read requires a fresh review rather than inheriting an older target's
-support or fee assessment. Review actual .NET target frameworks, Node engine/peer requirements,
+support or fee assessment. A target-mismatch response names `required_target`;
+review that version before resubmitting, and reopen the catalog only if you need
+to check other versions. Review actual .NET target frameworks, Node engine/peer requirements,
 and Java runtime/platform constraints without upgrading the runtime to force a
 match. Every known paid release is flagged in the response and local reports
 for user investigation; a free installed version must never silently become paid.
@@ -2641,8 +2708,8 @@ When separately qualified findings propose the exact same package plan, the serv
 can associate them with an already-applied edit only while every backed-up
 dependency path still matches its applied hash. The change records `reused_from`;
 it does not rewrite files or repeat the lockfile command. Only this no-write path
-can reuse successful common publisher evidence; each finding's CVE/CWE and
-rule-specific pages are still read freshly. Actual edits always require fresh
+can reuse successful evidence for the same publisher or CVE/CWE page. New
+references, failed receipts, and rule-specific pages are still fetched. Actual edits always require fresh
 publisher reads. Each association still requires its own qualification and final
 validation, and retains guarded rollback evidence.
 
@@ -3152,9 +3219,10 @@ Both `editor-progress/package.json` and
 `<version>`.
 
 A change to the progress extension reaches editors only with a new
-`__version__`. On startup the server skips the extension install when the
-editor already has that version. After an upgrade, the progress view asks for
-**Developer: Reload Window** once.
+`__version__` and an extension install. The Windows installer skips installing
+the VSIX when the editor already reports that version. The MCP server never
+installs the extension at startup. After installing the update, use
+**Developer: Reload Window** in each open window.
 
 ## Installing the local MCP server
 
@@ -3932,7 +4000,12 @@ tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
 one). That line always shows **AI tokens**, with billed and reasoning counts
 marked "not reported" until available. Cache read and cache write follow when
-the hook sent them. The view uses a newer receipt for the same checkout even
+the hook sent them. The view does not show counts timestamped before the current
+workflow started. It explains that final counts arrive after the agent turn ends,
+if the host supplies them. On Windows, the hook normalizes Cursor's slash-prefixed
+drive paths, and the view can recover matching receipts stored under the older
+malformed key. The run ZIP is finalized by the last MCP call, so it
+cannot include a receipt the editor sends later. The view uses a newer receipt for the same checkout even
 if the MCP server has not written another progress update. The extension reads the checkout progress file
 and the per-user mirror in `~/.cache/gitlab-security-mcp/progress/`
 (mirrors older than 12 hours are deleted, and a file without a finite
@@ -3974,7 +4047,7 @@ record and one estimated host-token record. The performance record has wall-cloc
 duration, process CPU time and percent, calling-thread CPU time, memory and its
 change, garbage-collection counts, objects collected, and
 uncollectable objects for each generation, and the thread name. Contended
-engine, command, and registry locks log their wait with that same resource
+engine, command, dependency-tree, and registry locks log their wait with that same resource
 interval, ending at acquisition rather than release. `memory_kind` distinguishes
 the Windows working set from Unix peak RSS. Fan-out batches log worker count,
 item count, duration, the thread
@@ -3988,6 +4061,9 @@ working-set changes to a single request. Use the enclosing batch for aggregate c
 Command readers with full logs also record their own thread CPU, including
 capture and redaction. Command audit hashes labeled `retained_preview` cover
 the capped text returned by the runner, not the full redacted ZIP members.
+Dependency-tree lookups log cache hits and misses so a reused Maven or Gradle
+report can be distinguished from another process invocation. Command progress
+callbacks are scoped to one command, and engine shutdown drops cached reports.
 Intervals shorter than 100 ms retain CPU seconds but set `cpu_percent` to null
 with `cpu_percent_unavailable_reason`; coarse clock ticks must not look like
 runaway CPU on sub-millisecond tasks. `child_resource_scope=not_measured`
@@ -4395,7 +4471,9 @@ configuration/caller file relied on. Leave `sha256` empty; the server hashes
 each path and rejects a supplied hash that does not match. The server validates file
 boundaries, hashes and review completeness; the reasoning remains an audited
 host attestation, not automatic data-flow proof. Status/report refresh retracts
-false positives if reviewed files change. These decisions alone do not dismiss
+false positives if reviewed files change. Status refresh checks saved file hashes
+before rebuilding a stale assessment, so it does not log the same validation
+failure twice. These decisions alone do not dismiss
 GitLab findings; `submit_false_positive_approvals` is required after the human
 finishes verification. The AI continues analysis and records the review in the same user
 request, without deprecated sampling.

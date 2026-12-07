@@ -856,9 +856,7 @@ class CommandRunner:
         self.max_output = max_output
         self.audit_path = audit_path or (repo_root / ".security-mcp" / "audit.jsonl")
         self._lock = threading.Lock()
-        self._command_log_paths: dict[str, Path] = {}
         self.progress_callback = progress_callback or self._print_progress
-        self._command_progress: CommandProgress | None = None
 
     @staticmethod
     def _print_progress(text: str) -> None:
@@ -954,12 +952,12 @@ class CommandRunner:
         """Own child cleanup, cancellable readers, and audit publication."""
         started = time.monotonic()
         total_suites = None
-        self._command_log_paths = {}
+        log_paths: dict[str, Path] = {}
         if tool_name(argv[0]) != "git":
             directory = self.repo_root / ".security-mcp" / "command-logs"
             directory.mkdir(parents=True, exist_ok=True)
             identifier = uuid4().hex
-            self._command_log_paths = {
+            log_paths = {
                 name: directory / f"{identifier}.{name}.log"
                 for name in ("stdout", "stderr")
             }
@@ -979,6 +977,7 @@ class CommandRunner:
         timed_out = False
         process = None
         job = None
+        progress = None
         try:
             if os.name == "nt":
                 job = _WindowsJob()
@@ -998,14 +997,21 @@ class CommandRunner:
             )
             if job is not None:
                 job.attach(process)
-            self._command_progress = CommandProgress(
+            progress = CommandProgress(
                 subprocess.list2cmdline([tool_name(argv[0]), *argv[1:]]),
                 notify,
                 total_suites=total_suites,
                 test_output=False,
             )
             self._start_readers(
-                process, captured, errors, threads, stop_readers, output_lock
+                process,
+                captured,
+                errors,
+                threads,
+                stop_readers,
+                output_lock,
+                log_paths,
+                progress,
             )
             deadline = time.monotonic() + timeout
             while True:
@@ -1053,6 +1059,12 @@ class CommandRunner:
                 ):
                     _close_pipes(process)
         if any(thread.is_alive() for thread in threads):
+            logging.getLogger(_LOGGER_NAME).warning(
+                _LOG_COMMAND_EXECUTION_FAILED_BEFORE_A_RESULT,
+                tool_name(argv[0]),
+                workdir,
+                process.pid if process is not None else None,
+            )
             raise RuntimeError(_RAISE_COMMAND_OUTPUT_READERS_DID_NOT_STOP)
         if errors:
             cause = errors[0]
@@ -1066,16 +1078,13 @@ class CommandRunner:
         if timed_out:
             stderr = f"{stderr}\nTimed out after {timeout}s"
             exit_code = TIMEOUT_EXIT_CODE
-        self._command_progress.finish(exit_code)
+        if progress is not None:
+            progress.finish(exit_code)
         duration_ms = int((time.monotonic() - started) * 1000)
         truncated = stdout_truncated or stderr_truncated
         result = self._finish(argv, exit_code, stdout, stderr, duration_ms, truncated)
-        result.stdout_log_path = (
-            str(self._command_log_paths["stdout"]) if self._command_log_paths else None
-        )
-        result.stderr_log_path = (
-            str(self._command_log_paths["stderr"]) if self._command_log_paths else None
-        )
+        result.stdout_log_path = str(log_paths["stdout"]) if log_paths else None
+        result.stderr_log_path = str(log_paths["stderr"]) if log_paths else None
         if result.exit_code != 0:
             _log_failed_command(result, workdir)
         elif tool_name(argv[0]) == GIT_EXECUTABLE:
@@ -1099,6 +1108,8 @@ class CommandRunner:
         started: list[threading.Thread],
         stop: threading.Event,
         output_lock: threading.Lock,
+        log_paths: dict[str, Path],
+        progress: CommandProgress,
     ) -> None:
         """Start one reader per pipe so a full buffer cannot stall the child.
 
@@ -1108,8 +1119,6 @@ class CommandRunner:
         """
         if process.stdout is None or process.stderr is None:
             raise RuntimeError(_RAISE_COMMAND_PIPES_WERE_NOT_OPENED)
-        log_paths = self._command_log_paths
-        progress = self._command_progress
 
         def read_stream(name: str, pipe) -> None:
             """Capture a capped stream or record its reader exception."""
@@ -1122,9 +1131,7 @@ class CommandRunner:
                         self.max_output,
                         stop,
                         log_path=log_path,
-                        on_output=(lambda block: progress.feed(name, block))
-                        if progress is not None
-                        else None,
+                        on_output=lambda block: progress.feed(name, block),
                     )
             except (Exception, KeyboardInterrupt, SystemExit) as exc:
                 log_concurrency(

@@ -146,9 +146,14 @@ _PNPM_MAJOR_SELECTOR_SUFFIX = r"@\^?(\d+)"
 _PNPM_BOUNDED_OVERRIDE_RANGE = re.compile(r"(?:>=\d+\.\d+\.\d+ )?<\d+\.\d+\.\d+")
 _PNPM_EXACT_OVERRIDE_RANGE = re.compile(r"\d+\.\d+\.\d+")
 _RAISE_PNPM_WORKSPACE_REFLOW = "The pnpm workspace edit would reformat unrelated content; manual review is required."
-_PNPM_SECURITY_OVERRIDE_COMMENT = (
+_OLD_PNPM_SECURITY_OVERRIDE_COMMENT = (
     "Security update; verify affected callers and release-age policy."
 )
+_PINNED_VERSION_NOTE = "Pinned to {}."
+_PIN_PUBLICATION_CLAIM = re.compile(
+    r"\b(?:was published|published at|minimumReleaseAge)\b", re.IGNORECASE
+)
+_PIN_PUBLICATION_CONTINUATION = re.compile(r"^[ \t]*\d{4}-\d{2}-\d{2}T")
 _RAISE_A_GRADLE_RESOLUTION_OVERRIDE_REQUIRES_EXACT_CONFIGURATION_NAMES = (
     "A Gradle resolution override requires exact configuration names"
 )
@@ -1339,13 +1344,18 @@ def _pnpm_update_override_comments(
     overrides: CommentedMap,
     selectors: dict[str, str | None],
     version: str,
+    pin_note: str | None,
 ) -> str:
     """Refresh the selected YAML pins' current-version notes in place."""
     lines = text.splitlines(keepends=True)
+    stale_continuations = set()
+    added_notes = {}
     for selector, previous in selectors.items():
         if previous is None:
             continue
-        rationale = _current_pin_comment(selector, previous.lstrip("^~"), version)
+        rationale = _current_pin_comment(
+            selector, previous.lstrip("^~"), version, pin_note
+        )
         if rationale is None:
             continue
         index, column = overrides.lc.key(selector)
@@ -1357,10 +1367,11 @@ def _pnpm_update_override_comments(
             and lines[start - 1][column:].startswith("#")
         ):
             start -= 1
-        for comment_index in range(start, index):
-            body_start = column + 1
-            line = lines[comment_index]
-            lines[comment_index] = line[:body_start] + rationale(line[body_start:])
+        stale_continuations.update(
+            _refresh_pin_comment_lines(
+                lines, {i: column + 1 for i in range(start, index)}, rationale
+            )
+        )
         value_index, value_column = overrides.lc.value(selector)
         if value_index == index:
             comment = re.search(r"[ \t]+#", lines[index][value_column:])
@@ -1368,7 +1379,21 @@ def _pnpm_update_override_comments(
                 body_start = value_column + comment.end()
                 line = lines[index]
                 lines[index] = line[:body_start] + rationale(line[body_start:])
-    return "".join(lines)
+            if pin_note and not any(
+                pin_note in line for line in lines[start : index + 1]
+            ):
+                line = lines[index]
+                content = line.rstrip("\r\n")
+                if comment:
+                    newline = line[len(content) :] or _YAML_NEWLINE
+                    added_notes[index] = f"{indent}# {pin_note}{newline}"
+                else:
+                    lines[index] = f"{content} # {pin_note}{line[len(content) :]}"
+    return "".join(
+        added_notes.get(index, "") + line
+        for index, line in enumerate(lines)
+        if index not in stale_continuations
+    )
 
 
 def verify_pnpm_lock_overrides(
@@ -1449,6 +1474,7 @@ def add_npm_override(
     *,
     installed: str | None = None,
     selectors: dict[str, str | None] | None = None,
+    pin_note: str | None = None,
 ) -> str:
     """Pin a transitive package with npm overrides, pnpm overrides, or yarn resolutions.
 
@@ -1481,7 +1507,7 @@ def add_npm_override(
                 raise ValueError(_RAISE_PNPM_WORKSPACE_OVERRIDES_MUST_CONTAIN_A_MAPPING)
             if isinstance(overrides, CommentedMap):
                 updated_comments = _pnpm_update_override_comments(
-                    text, overrides, chosen, version
+                    text, overrides, chosen, version, pin_note
                 )
                 if updated_comments != text:
                     text = updated_comments
@@ -1510,7 +1536,9 @@ def add_npm_override(
                         else ""
                     )
                     overrides.yaml_add_eol_comment(
-                        _PNPM_SECURITY_OVERRIDE_COMMENT, selector, column=0
+                        pin_note or _PINNED_VERSION_NOTE.format(version),
+                        selector,
+                        column=0,
                     )
                     overrides.ca.items[selector][_YAML_POST_VALUE_COMMENT].value += gap
             with StringIO() as stream:
@@ -1540,7 +1568,12 @@ def add_npm_override(
 
 
 def update_csproj_version(
-    root: Path, manifest: str, package: str, version: str
+    root: Path,
+    manifest: str,
+    package: str,
+    version: str,
+    *,
+    pin_note: str | None = None,
 ) -> bool:
     """Bump one NuGet pin and update its adjacent current-version rationale."""
     path = _destination(root, manifest)
@@ -1549,7 +1582,7 @@ def update_csproj_version(
     if match is None:
         return False
     prefix = text[: match.start()]
-    rationale = _current_pin_comment(package, match[2].strip(), version)
+    rationale = _current_pin_comment(package, match[2].strip(), version, pin_note)
     if rationale is not None:
         prefix = _nuget_pin_comment_prefix(
             prefix, list(_XML_COMMENT.finditer(prefix)), rationale
@@ -1607,11 +1640,12 @@ def _nuget_pin_comment_prefix(
             prefix[comment.end() : boundary]
         ):
             break
-        prefix = (
-            prefix[: comment.start(1)]
-            + "".join(update(line) for line in comment[1].splitlines(keepends=True))
-            + prefix[comment.end(1) :]
+        lines = comment[1].splitlines(keepends=True)
+        dropped = _refresh_pin_comment_lines(
+            lines, dict.fromkeys(range(len(lines)), 0), update
         )
+        body = "".join(line for i, line in enumerate(lines) if i not in dropped)
+        prefix = prefix[: comment.start(1)] + body + prefix[comment.end(1) :]
         boundary = comment.start()
     return prefix
 
@@ -1620,7 +1654,12 @@ _NUGET_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
 
 
 def add_nuget_reference(
-    root: Path, package: str, version: str, files: list[Path] | None = None
+    root: Path,
+    package: str,
+    version: str,
+    files: list[Path] | None = None,
+    *,
+    pin_note: str | None = None,
 ) -> str | None:
     """Add a direct PackageReference when the repo has exactly one project."""
     # Both values land inside an XML attribute, so they are checked rather
@@ -1641,7 +1680,8 @@ def add_nuget_reference(
     updated, count = re.subn(
         r"^([ \t]*)</ItemGroup>",
         lambda match: (
-            f"{match.group(1)}  {reference}{newline}{match.group(1)}</ItemGroup>"
+            (f"{match[1]}  <!-- {pin_note} -->{newline}" if pin_note else "")
+            + f"{match[1]}  {reference}{newline}{match[1]}</ItemGroup>"
         ),
         text,
         count=1,
@@ -1661,6 +1701,7 @@ def add_java_override(
     *,
     configurations: tuple[str, ...] = (),
     force: bool = False,
+    pin_note: str | None = None,
 ) -> None:
     """Pin one resolved Java coordinate without changing the enclosing BOM."""
     if not re.fullmatch(r"[A-Za-z0-9_.+-]+:[A-Za-z0-9_.+-]+", package):
@@ -1742,7 +1783,7 @@ def add_java_override(
             if matches
             else text.rstrip() + newline * 2 + block + newline
         )
-        property_text = _gradle_property_text(existing, key, version)
+        property_text = _gradle_property_text(existing, key, version, pin_note)
         documentation = _gradle_version_documentation(
             root, key, version, _rel(root, properties)
         )
@@ -2023,12 +2064,16 @@ _CURRENT_PIN_COMMENT = (
     r"^[ \t]*"
     r"(?:(?:(?:(?i:current version|pinned version)|{key})[ \t]*[:=][ \t]*"
     r"|(?i:pinned to|requested minimum is)[ \t]+){old}(?![\w+-]|\.[\w.])"
-    r"|{old}(?=[ \t]+(?i:keeps|retains|preserves|includes|carries|contains)\b))"
+    r"|{old}(?=[ \t]+(?i:keeps|retains|preserves|includes|carries|contains|was published|published)\b))"
+)
+_GENERATED_PIN_COMMENT = (
+    r"^[ \t]*(?:Security pin: |(?:CVE|GHSA)-[^:\r\n]+: "
+    r"(?:advisory floor [^;\r\n]+; )?pinned to ){old}(?!\.[\w.])(?=[.;])"
 )
 
 
 def _current_pin_comment(
-    key: str, old: str, version: str
+    key: str, old: str, version: str, pin_note: str | None = None
 ) -> Callable[[str], str] | None:
     """Return a rewriter for explicit current-pin wording, not historical versions."""
     if old == version or parse_version(old) is None:
@@ -2036,15 +2081,62 @@ def _current_pin_comment(
     pattern = re.compile(
         _CURRENT_PIN_COMMENT.format(key=re.escape(key), old=re.escape(old))
     )
+    generated = re.compile(_GENERATED_PIN_COMMENT.format(old=re.escape(old)))
 
     def update(body: str) -> str:
-        """Replace only the matched version at the end of the current-pin phrase."""
-        return pattern.sub(lambda match: match[0][: -len(old)] + version, body, count=1)
+        """Refresh the pin without transferring publication or unverified fix claims."""
+        stripped = body.strip()
+        match = pattern.match(body)
+        generated_match = generated.match(body)
+        date_claim = bool(
+            (match or generated_match) and _PIN_PUBLICATION_CLAIM.search(body)
+        )
+        if (
+            stripped == _OLD_PNPM_SECURITY_OVERRIDE_COMMENT
+            or date_claim
+            or (pin_note and (generated_match or (match and match[0].lstrip() == old)))
+        ):
+            leading = body[: len(body) - len(body.lstrip(" \t"))]
+            return (
+                leading
+                + (pin_note or _PINNED_VERSION_NOTE.format(version))
+                + body[len(body.rstrip()) :]
+            )
+        return (generated if generated_match else pattern).sub(
+            lambda match: match[0][: -len(old)] + version, body, count=1
+        )
 
     return update
 
 
-def _gradle_property_text(text: str, key: str, version: str) -> str:
+def _refresh_pin_comment_lines(
+    lines: list[str], offsets: dict[int, int], update: Callable[[str], str]
+) -> set[int]:
+    """Refresh adjacent comments and identify continuations of stale dates."""
+    dropped = set()
+    for index, offset in offsets.items():
+        if index in dropped:
+            continue
+        line = lines[index]
+        body = line[offset:]
+        updated = update(body)
+        following = index + 1
+        if (
+            updated != body
+            and _PIN_PUBLICATION_CLAIM.search(body)
+            and following in offsets
+            and _PIN_PUBLICATION_CONTINUATION.match(
+                lines[following][offsets[following] :]
+            )
+        ):
+            dropped.add(following)
+        lines[index] = line[:offset] + updated
+    return dropped
+
+
+def _gradle_property_text(
+    text: str, key: str, version: str, pin_note: str | None = None
+) -> str:
     """Update an exact property and the current pin in its adjacent rationale."""
     key_pattern = re.escape(key)
     pattern = re.compile(
@@ -2057,17 +2149,24 @@ def _gradle_property_text(text: str, key: str, version: str) -> str:
         match = matches[0]
         old = match[2]
         before = text[: match.start()]
-        if rationale := _current_pin_comment(key, old, version):
-            lines = before.splitlines(keepends=True)
-            for index in range(len(lines) - 1, -1, -1):
-                line = lines[index]
-                if not (comment := _GRADLE_PROPERTY_COMMENT.match(line)):
-                    break
-                lines[index] = line[: comment.end()] + rationale(line[comment.end() :])
-            before = "".join(lines)
+        if rationale := _current_pin_comment(key, old, version, pin_note):
+            before = _gradle_pin_comment_prefix(before, rationale)
         return before + match[1] + version + match[3] + text[match.end() :]
     newline = "\r\n" if "\r\n" in text else "\n"
-    return text.rstrip("\r\n") + newline + key + "=" + version + newline
+    note = f"# {pin_note}{newline}" if pin_note else ""
+    return text.rstrip("\r\n") + newline + note + key + "=" + version + newline
+
+
+def _gradle_pin_comment_prefix(text: str, update: Callable[[str], str]) -> str:
+    """Refresh the contiguous comment block before a Gradle property or catalog pin."""
+    lines = text.splitlines(keepends=True)
+    offsets = {}
+    for index in range(len(lines) - 1, -1, -1):
+        if not (comment := _GRADLE_PROPERTY_COMMENT.match(lines[index])):
+            break
+        offsets[index] = comment.end()
+    dropped = _refresh_pin_comment_lines(lines, dict(sorted(offsets.items())), update)
+    return "".join(line for i, line in enumerate(lines) if i not in dropped)
 
 
 def _gradle_version_documentation(
@@ -2105,7 +2204,12 @@ def _gradle_version_documentation(
 
 
 def update_gradle_version(
-    root: Path, manifest: str, package: str, version: str
+    root: Path,
+    manifest: str,
+    package: str,
+    version: str,
+    *,
+    pin_note: str | None = None,
 ) -> bool:
     """Bump one Gradle coordinate or version-catalog entry."""
     path = _destination(root, manifest)
@@ -2120,7 +2224,7 @@ def update_gradle_version(
             documentation = _gradle_version_documentation(
                 root, hit[1], version, manifest
             )
-        updated = _update_toml_version(path, package, version)
+        updated = _update_toml_version(path, package, version, pin_note)
         if updated and documentation is not None:
             _write(root / ".github" / "versions.md", documentation)
         return updated
@@ -2130,7 +2234,7 @@ def update_gradle_version(
             rf"(?m)^[ \t]*{re.escape(key)}[ \t]*=", _read(properties)
         ):
             raise ValueError(_RAISE_REFERENCED_GRADLE_VERSION_PROPERTY_WAS_NOT_FOUND_NO)
-        updated = _gradle_property_text(_read(properties), key, version)
+        updated = _gradle_property_text(_read(properties), key, version, pin_note)
         documentation = _gradle_version_documentation(
             root, key, version, _rel(root, properties)
         )
@@ -2153,14 +2257,16 @@ def update_gradle_version(
     return True
 
 
-def _update_toml_version(path: Path, coordinate: str, version: str) -> bool:
+def _update_toml_version(
+    path: Path, coordinate: str, version: str, pin_note: str | None = None
+) -> bool:
     """Replace only a supported catalog entry or its version reference."""
     hit = _toml_library_version(path, coordinate) or _toml_plugin_version(
         path, coordinate
     )
     if hit is None:
         return False
-    _current, ref = hit
+    current, ref = hit
     text = _read(path)
     if ref == "inline":
         group, artifact = _split_maven_name(coordinate)
@@ -2183,17 +2289,23 @@ def _update_toml_version(path: Path, coordinate: str, version: str) -> bool:
         )
     else:
         patterns = [re.compile(rf'(?m)^({re.escape(ref)}\s*=\s*")[^"]+(")')]
-    updated, count = text, 0
     for pattern in patterns:
-        updated, count = pattern.subn(
-            lambda match: _replace_groups(match, version), text, count=1
-        )
-        if count == 1:
-            break
-    if count != 1:
-        return False
-    _write(path, updated)
-    return True
+        match = pattern.search(text)
+        if match is not None:
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            prefix = text[:line_start]
+            key = coordinate if ref == "inline" else ref
+            if rationale := _current_pin_comment(key, current, version, pin_note):
+                prefix = _gradle_pin_comment_prefix(prefix, rationale)
+            _write(
+                path,
+                prefix
+                + text[line_start : match.start()]
+                + _replace_groups(match, version)
+                + text[match.end() :],
+            )
+            return True
+    return False
 
 
 def _gradle_map_pattern(package: str) -> re.Pattern[str] | None:

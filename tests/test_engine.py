@@ -1116,7 +1116,9 @@ def test_sast_false_positive_review_rejects_incomplete_or_stale_evidence(
     engine.advisory.lookup.assert_not_called()
 
 
-def test_source_false_positive_is_retracted_when_reviewed_config_changes(tmp_path):
+def test_source_false_positive_is_retracted_when_reviewed_config_changes(
+    tmp_path, caplog
+):
     """Invalidate a source assessment if any input file changed after review."""
     # Arrange
     engine, review, config = _source_review_case(tmp_path)
@@ -1134,6 +1136,10 @@ def test_source_false_positive_is_retracted_when_reviewed_config_changes(tmp_pat
     assert status["source_review_required_count"] == 1
     assert "sourceReview" not in engine.state.findings[0]
     assert "changed" in engine.state.decisions["sast-regex"]["reason"]
+    assert (
+        sum("source review validation" in entry.message for entry in caplog.records)
+        == 1
+    )
 
 
 def test_same_title_findings_have_distinct_summary_rows(tmp_path):
@@ -2833,11 +2839,12 @@ def test_nested_node_finding_reaches_advisory_in_dotnet_repo(
         "mutated",
     ],
 )
-def test_gradle_transitive_inspection_preserves_advisory_review(tmp_path, mode):
+def test_gradle_transitive_inspection_preserves_advisory_review(tmp_path, mode, caplog):
     """Resolve real selected versions once without guessing absent or ambiguous trees."""
     # Arrange
     from unittest.mock import Mock
 
+    caplog.set_level("INFO", logger="gitlab_security_mcp")
     (tmp_path / "build.gradle").write_text("dependencies { }\n", encoding="utf-8")
     (tmp_path / "gradle.properties").write_text("platformVersion=1\n", encoding="utf-8")
     finding = _finding("gradle-transitive", "io.example/library", "CVE-TEST", "1.0.0")
@@ -2931,6 +2938,17 @@ def test_gradle_transitive_inspection_preserves_advisory_review(tmp_path, mode):
     reusable_report = successful or mode in {"conflict", "unresolved"}
     assert before_change == (1 if reusable_report else 2)
     assert runner.run.call_count == (2 if reusable_report else 3)
+    cache_misses = [
+        record
+        for record in caplog.records
+        if "Dependency report cache" in record.message
+        and record.message.endswith("outcome=miss")
+    ]
+    assert len(cache_misses) == runner.run.call_count
+    if reusable_report:
+        assert (
+            "manager=gradle configuration=runtimeClasspath outcome=hit" in caplog.text
+        )
     expected_version = "1.1.0" if successful else "1.0.0"
     assert advisory.lookup.call_args.args[1:] == (
         "Maven",

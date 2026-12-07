@@ -2,7 +2,31 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
 
+## 2026-12-07
+
+The screenshot-runners archive showed large numbered-source responses. Audit handoffs now cap inline numbered text at 60,000 UTF-8 bytes, require bounded local reads for oversized files, and refer to unchanged source after partial receipt submissions. An explicit resume can replay the current batch when host context is lost.
+
+Fix selection now discovers checkout-owned AI guardrails, asks the host to review them before human approval, and blocks server-managed edits when the reviewed rules change. Source and audit edit handoffs include a path-only inventory instead of copying rule text into tool results.
+
+The studyservice-core run already showed substantial host prompt-cache reuse. Release-catalog responses now refer to the shared review schema instead of repeating it. Maven and Gradle dependency-tree cache decisions and lock waits are logged, command progress callbacks are released after the command, and engine shutdown clears its release and dependency-report caches.
+
+pnpm override selection now records the npm registry publication timestamp for the exact target and carries it into the pin comment. Missing evidence is reported without inventing a date or changing release-age settings.
+
+Package edits now use recorded advisory facts in generated pin notes, drop recognized stale pnpm publication claims, and report files that actually changed. Host review instructions reconcile pins and lockfiles with the proposed Git diff before describing a commit or merge request.
+
+The task-executor-host archive showed repeated package-review payloads and avoidable retries. Selected-release responses no longer echo saved review receipts. Target mismatches now name the version that needs a fresh review and log a warning without an exception traceback. The local host receipt arrived after the archive closed; billed counts and MCP payload estimates remain distinct.
+
+The patient-web archive showed repeated missing-review checklists during package selection. Identical checklists now appear once per response, and the host instructions distinguish the exact-target fields required by the selection form from the standalone qualification tool. Evidence and approval gates are unchanged.
+
+Cursor's `/c:/...` workspace paths now use the same receipt key as MCP progress on Windows. The progress extension can also recover counts saved under the old duplicate-drive key. Reasoning stays unreported when Cursor omits it.
+
+The con-dev-forms archive showed repeated documentation reads for linked findings and duplicate warnings when source review evidence changed. An unchanged, already-applied dependency edit can now reuse successful receipts for the same CVE/CWE page; new references and physical edits still require fresh reads. Source review refresh checks saved hashes before revalidation so stale evidence is reported once and still invalidates the decision.
+
+The patient-web archive completed cleanly before Cursor supplied its turn token totals. Progress now explains when final counts arrive and does not display receipts timestamped before the workflow started. Cursor did not supply a reasoning count for this run.
+
 ## 2026-12-06
+
+Eligible major package updates remain selectable with a severe warning to rebuild production and unit-test projects and rerun the full existing unit suite before keeping the update. Automated package validation and qualification remain unchanged.
 
 The study-service run finished without a model-usage receipt because Cursor ran the hook outside the server's source checkout and Python could not import the package. The hook now loads the package from the running server's location without changing the editor's working directory, and accepts the host's camelCase reasoning count when supplied.
 

@@ -11,6 +11,7 @@ import pytest
 from gitlab_security_mcp import server
 from gitlab_security_mcp.dependencies.releases import (
     release_catalog,
+    release_published_at,
     reviewed_selection,
     stable_versions,
 )
@@ -152,6 +153,50 @@ def test_large_npm_history_uses_compact_catalog_without_dropping_stable_versions
 
     # Assert
     assert catalog["versions"] == ["3.0.0", "1.0.1"]
+
+
+@pytest.mark.parametrize("full_available", [True, False])
+def test_npm_publication_uses_exact_version_time_or_falls_back(
+    monkeypatch, caplog, full_available
+):
+    """Never use the package modified date or an older release's publication time."""
+    # Arrange
+    package = "example"
+    target = "3.0.0"
+    stamp = "2026-12-04T12:39:21.143Z"
+    headers = []
+
+    def respond(request):
+        """Return the time table only on the bounded full-metadata request."""
+        accept = request.headers["Accept"]
+        headers.append(accept)
+        payload = {"name": package, "versions": {target: {}, "2.0.0": {}}}
+        if accept != _NPM_COMPACT_MEDIA_TYPE:
+            if not full_available:
+                return httpx.Response(503)
+            payload["time"] = {
+                "modified": "2026-12-06T00:00:00.000Z",
+                "2.0.0": "2026-11-04T00:00:00.000Z",
+                target: stamp,
+            }
+        return httpx.Response(200, json=payload)
+
+    new_client = httpx.Client
+    monkeypatch.setattr(
+        "gitlab_security_mcp.dependencies.releases.httpx.Client",
+        lambda **_: new_client(transport=httpx.MockTransport(respond)),
+    )
+
+    # Act
+    catalog = release_catalog("npm", package, include_publish_times=True)
+
+    # Assert
+    assert catalog["versions"][0] == target
+    assert release_published_at(catalog, target) == (stamp if full_available else None)
+    assert release_published_at(catalog, "4.0.0") is None
+    if not full_available:
+        assert headers[-1] == _NPM_COMPACT_MEDIA_TYPE
+        assert "reading npm publication metadata" in caplog.text
 
 
 def test_supported_runtime_and_paid_exclusions_choose_latest_free_eligible_release():
@@ -768,7 +813,7 @@ def test_unknown_fee_warning_is_present_before_approval_and_after_qualification(
     assert "UNVERIFIED LICENSE" in qualified["warnings"][0]
 
 
-def test_new_release_cannot_inherit_an_older_targets_review(release_engine):
+def test_new_release_cannot_inherit_an_older_targets_review(release_engine, caplog):
     """Require a new review if the catalog changes the latest eligible target."""
     # Arrange
     engine = release_engine
@@ -776,10 +821,39 @@ def test_new_release_cannot_inherit_an_older_targets_review(release_engine):
     # Act
     result = engine.select_package_version("one", review)
     # Assert
-    assert result["status"] == "RELEASE_REVIEW_REQUIRED"
+    assert result["status"] == _RELEASE_REVIEW_REQUIRED
     assert "latest eligible target is '3.0.0'" in result["reason"]
+    assert result["required_target"] == _support()["target"]
+    assert any(
+        "target mismatch" in record.message and record.exc_info is None
+        for record in caplog.records
+    )
     with pytest.raises(ValueError, match="select_package_version"):
         engine._require_package_version(engine.state.findings[0]["proposedFix"])
+
+
+def test_selected_release_omits_saved_review_from_mcp_receipt(
+    release_engine, monkeypatch
+):
+    """Send the edit and docs while keeping the reviewed evidence on the server."""
+    # Arrange
+    engine = release_engine
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    review = _support()
+
+    # Act
+    result = server.select_package_version("one", review)
+
+    # Assert
+    stored = engine.state.findings[0]["proposedFix"]
+    assert result["status"] == server._STATUS_VERSION_SELECTED
+    assert result["proposed_fix"]["target"] == review["target"]
+    assert result["proposed_fix"]["files"] == stored["files"]
+    assert result["manager_documentation"]
+    assert "qualifiers" not in result["proposed_fix"]
+    assert "release_selection" not in result["proposed_fix"]
+    assert stored["release_selection"]["review"] == review
+    engine._require_package_version(stored)
 
 
 @pytest.mark.parametrize("corporate", [False, True])

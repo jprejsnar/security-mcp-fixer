@@ -314,9 +314,9 @@ class OfficialDocs:
         prior_sources: list[dict],
         doc_pages: list[dict] | None = None,
     ) -> DocReview:
-        """Reuse successful catalog evidence only for an unchanged, already-applied edit.
+        """Reuse successful exact-page evidence for an unchanged, already-applied edit.
 
-        Issue-specific references and rule pages are still fetched for this finding.
+        New issue references and rule pages are still fetched for this finding.
         This must not authorize another physical write; read_before_fix stays fresh.
         """
         prior = {
@@ -326,12 +326,14 @@ class OfficialDocs:
             and source.get("status_code") == _HTTP_OK
             and source.get("sha256")
         }
-        reusable = {
-            (name, url, (marker,)): DocSource(**prior[(name, url)])
-            for name, url, marker in REQUIRED_DOCS
-            if (name, url) in prior
-        }
-        return self._review(finding, doc_pages or [], reusable)
+        reusable = {}
+        for page in _pages_for(finding, []):
+            identity = (page["name"], page["url"])
+            if identity in prior:
+                reusable[(*identity, tuple(page["markers"]))] = DocSource(
+                    **prior[identity]
+                )
+        return self._review(finding, doc_pages or [], reusable, reuse_records=True)
 
     def _review(
         self,
@@ -364,7 +366,8 @@ class OfficialDocs:
             for index, page in enumerate(pages):
                 cached = (
                     reusable.get((page["name"], page["url"], tuple(page["markers"])))
-                    if page.get("catalog") or reuse_records
+                    if page.get("catalog")
+                    or (reuse_records and not page.get("required", True))
                     else None
                 )
                 if cached is None:
