@@ -636,10 +636,8 @@ def _audit_review_handoff(
 ) -> dict[str, Any]:
     """Return bounded continuation context without discarding recoverable evidence.
 
-    A routine handoff follows an accepted receipt batch: the host already holds
-    the full action and its own exclusions, so both are shortened. The last
-    handoff carries the report-writing sections so the host never recovers the
-    whole prompt and every receipt just to write the report.
+    Routine batches and live resumes point to the audit rules already delivered.
+    The last handoff carries the report-writing sections, not the receipt rules.
     """
     from gitlab_security_mcp import server as mcp_server
 
@@ -673,8 +671,13 @@ def _audit_review_handoff(
             "remaining_file_count": len(remaining),
             "remaining_files_truncated": len(remaining) > len(batch),
         }
-    finished = not remaining and bool(coverage.get("files"))
-    routine = routine and not finished
+    finished = not remaining and (
+        bool(coverage.get("files"))
+        or bool(coverage.get(mcp_server._AUDIT_PREFLIGHT_KEY))
+    )
+    routine = routine and not finished and "generation_preflight" not in handoff
+    if routine:
+        handoff.pop("high_risk_receipt_guidance", None)
     exclusions = coverage.get("generated_exclusions", [])
     report_guide = _audit_report_guide(audit_prompt) if finished else None
     return {
@@ -699,6 +702,8 @@ def _audit_review_handoff(
                 "next_action": (
                     f"{mcp_server._AUDIT_START_PREFLIGHT} {mcp_server._REREAD_SAVED_PROMPT}."
                     if "generation_preflight" in handoff and not finished
+                    else mcp_server._AUDIT_REPORT_ACTION
+                    if finished
                     else mcp_server._AUDIT_ROUTINE_ACTION
                     if routine
                     else mcp_server._AUDIT_HANDOFF_ACTION.format(
@@ -762,13 +767,9 @@ def _software_audit_result(
             "coverage": coverage,
             "requested_at": when.isoformat(),
             "message": (
-                "Write the software audit markdown to output_path and nowhere else. "
-                "Follow audit_prompt exactly, including its selectable-findings section. "
-                "Do not commit or push. "
-                "Send progress.generation_preflight_done=true before numbered source "
-                "arrives. Review next_files from next_sources and do not read those "
-                "paths again. After the last batch, write output_path once from "
-                "candidate_notes and call "
+                "- Follow audit_prompt exactly, including selectable findings. Write only to output_path. Do not commit or push.\n"
+                "- Send progress.generation_preflight_done=true before source delivery. Use next_sources for next_files; no duplicate reads.\n"
+                "- After the last batch, write output_path once from candidate_notes; call "
                 "choose_software_audit_action(repo_root=..., report_ready=True)."
             ),
         }
@@ -888,14 +889,10 @@ def _audit_fix_from_report(
         "report_path": str(report),
         "selected_items": selected,
         "message": (
-            "Fix only selected_items. Follow the fix_rules in this response: "
-            "reproduce the root cause, record the check that failed before the "
-            "change and passed after it, and put the why-comment on each changed "
-            "line. Leave every unchecked item unchanged. Unknown reachability is "
-            "not a false positive. Show the human one unchecked box per false "
-            "positive and record each checked id as failed. Do not call "
-            "submit_false_positive_approvals from this job. Do not commit, push, "
-            "or open a merge request."
+            "- Fix only selected_items per fix_rules: reproduce the root cause, record the before-fail/after-pass check, "
+            "and add a why-comment to each changed line.\n"
+            "- Unknown reachability is not a false positive. Show the human one unchecked box per false positive; record checked IDs as failed.\n"
+            "- No submit_false_positive_approvals, commits, pushes or merge requests."
         ),
     }
 

@@ -850,6 +850,8 @@ def test_selected_release_omits_saved_review_from_mcp_receipt(
     assert result["proposed_fix"]["target"] == review["target"]
     assert result["proposed_fix"]["files"] == stored["files"]
     assert result["manager_documentation"]
+    assert "no build_only" in result["message"]
+    assert "Cite manager_documentation" in result["message"]
     assert "qualifiers" not in result["proposed_fix"]
     assert "release_selection" not in result["proposed_fix"]
     assert stored["release_selection"]["review"] == review

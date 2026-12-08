@@ -576,7 +576,6 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
             "status": "PACKAGE_REVIEW_REQUIRED",
             "required_reviews": required,
             **({"shared_review_reasons": shared} if shared else {}),
-            "next_tool": "select_security_fixes",
             "message": engine_module._PACKAGE_REVIEW_REQUIRED_MESSAGE,
         }
     return {

@@ -64,8 +64,12 @@ def test_owned_audit_continues_and_preserves_receipts_and_native_output(audit, h
     else:
         assert first["hookSpecificOutput"]["decision"] == "block"
         message = first["hookSpecificOutput"]["reason"]
-    assert "live in-memory handoff" in message
-    assert "non-generated" in message
+    assert (
+        f"choose_software_audit_action(repo_root={json.dumps(payload['cwd'])}) only"
+        in message
+    )
+    assert "Follow its live handoff" in message
+    assert "never restart or infer approval" in message
     assert "INCOMPLETE" in report.read_text(encoding="utf-8")
     assert state_path.read_bytes() == before
 
@@ -389,11 +393,6 @@ def test_host_differences_come_only_from_its_profile(audit, host):
     message = _continuation(root)
     assert reply == profile.reply(message)
     assert "choose_software_audit_action" in message
-    for rule in (
-        "run prechecks or create another run",
-        "follow its live in-memory handoff",
-        "fix only checked items",
-        "Do not commit or push",
-    ):
-        assert rule in message
+    assert "Follow its live handoff" in message
+    assert "audit rules" not in message
     assert profile.max_turns <= _MAX_CONTINUATIONS

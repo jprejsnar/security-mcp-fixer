@@ -502,11 +502,11 @@ async def _open_fix_selection(
                 for item in candidates
                 if prepared["reviews"].get(item["id"], {}).get("blocked_reason")
             ],
-            "message": "The Windows selection window is open with no review timeout. "
-            "This tool call is complete. Do not poll, reopen selection, start fixes or complete the run. "
-            "After submission the server automatically qualifies, edits and validates selected package updates, applies and validates "
-            "selected documented Dockerfile, nginx or GitLab CI line fixes, then saves reports and offers separate false-positive approvals. "
-            "Keep the server running. Other selected source-code fixes require the IDE agent to continue.",
+            "message": "- Windows selection is open without timeout; this call is complete. Keep MCP running. "
+            "Do not poll, reopen selection, start fixes or complete the run.\n"
+            "- After submission the server qualifies, edits and validates checked packages; applies and validates "
+            "checked documented Dockerfile, nginx or GitLab CI line fixes; saves reports and offers separate false-positive approvals.\n"
+            "- The IDE agent handles other checked source fixes.",
         }
     except mcp_server.asyncio.CancelledError:
         if task is not None:

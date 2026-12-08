@@ -858,6 +858,10 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
     paths = [
         f"backend/src/main/java/example/Service{index:03}.java" for index in range(495)
     ]
+    for relative in (paths[0], *paths[140 : 140 + server._AUDIT_BATCH_MAX_FILES]):
+        source = engine.repo_root / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("class Service {}\n", encoding="utf-8")
     coverage = {
         "files": paths,
         "reviews": {
@@ -913,10 +917,10 @@ def test_audit_continuation_bounds_context_without_losing_recovery(
     assert "coverage" not in resumed
     assert resumed["continue_review"] is True
     assert resumed["next_files"] == remaining[: server._AUDIT_BATCH_MAX_FILES]
-    assert "Review next_files from next_sources" in resumed["next_action"]
-    assert "do not read those paths again" in resumed["next_action"]
-    assert "Do not request audit_prompt again" in resumed["next_action"]
-    assert "write output_path once" in resumed["next_action"]
+    assert "submit receipts via next_tool" in resumed["next_action"]
+    assert "rejected_leads" not in resumed["next_action"]
+    assert "report_ready" not in resumed["next_action"]
+    assert set(resumed["next_sources"]) == set(resumed["next_files"])
     assert resumed["remaining_file_count"] == len(remaining)
     assert set(resumed["remaining_phases"]) == REVIEW_PHASES - {"entry_points"}
     assert resumed["context_recovery_tool"] == "get_run_status"
@@ -1613,7 +1617,8 @@ def test_first_progress_receipt_delivers_the_prompt_once(tmp_path, monkeypatch):
     assert "next_sources" not in engine.state.software_audit
     assert "included in this response" in first["next_action"]
     assert "audit_prompt" not in second and "coverage" not in second
-    assert "Do not request audit_prompt again" in second["next_action"]
+    assert "submit receipts via next_tool" in second["next_action"]
+    assert "rejected_leads" not in second["next_action"]
     assert engine.state.software_audit["prompt_delivered"] is True
 
 
@@ -1999,15 +2004,19 @@ def test_routine_handoff_is_short_and_last_handoff_carries_the_report_guide(
 ):
     """Repeat full instructions only when the host may need them; end with the report rules."""
     # Arrange
-    for name in ("a.py", "b.py"):
+    for name in ("a.py", "Dockerfile"):
         (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
     prompt = render_audit_prompt(datetime.now(UTC), "abc123")
     exclusion = {"path": "gen.py", "evidence": {}}
     coverage = record_audit_coverage(
         tmp_path, audit_inventory(tmp_path), [_receipt("a.py")], []
     )
+    leads = ", ".join(CHECKLIST_CATEGORIES) + ": line 1 is a constant."
     finished = record_audit_coverage(
-        tmp_path, deepcopy(coverage), [_receipt("b.py")], []
+        tmp_path,
+        deepcopy(coverage),
+        [_receipt("Dockerfile", risk="high", rejected_leads=leads)],
+        [],
     )
     coverage["generated_exclusions"] = [exclusion]
     coverage["generation_preflight_done"] = True
@@ -2030,8 +2039,12 @@ def test_routine_handoff_is_short_and_last_handoff_carries_the_report_guide(
     assert routine["generated_exclusion_count"] == 1
     assert "generated_exclusions" not in routine
     assert "report_guide" not in routine
+    assert "Dockerfile" in routine["required_high_risk"]
+    assert routine["required_high_risk"] == resumed["required_high_risk"]
+    assert "high_risk_receipt_guidance" not in routine
+    assert "path:line" in resumed["high_risk_receipt_guidance"]
     assert resumed["generated_exclusions"] == [exclusion]
-    assert "draft. The server returns" in resumed["next_action"]
+    assert "Do not read the output_path draft." in resumed["next_action"]
     assert len(routine["next_action"]) < len(resumed["next_action"]) / 2
     guide = last["report_guide"]
     assert guide.startswith("## Severity")
@@ -2041,6 +2054,8 @@ def test_routine_handoff_is_short_and_last_handoff_carries_the_report_guide(
     assert "## Guidelines for the auditor" not in guide
     assert len(guide) < len(prompt) / 3
     assert "report_guide" in last["next_action"]
+    assert "report_ready=True" in last["next_action"]
+    assert "one receipt per file" not in last["next_action"]
 
 
 def test_audit_recovery_returns_candidate_notes_instead_of_every_receipt(

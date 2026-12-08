@@ -180,13 +180,9 @@ def _fingerprint(coverage: dict, report_text: str) -> str:
 def _continuation(root: Path) -> str:
     """Return the per-turn instruction resent on every continuation."""
     return (
-        f"{_PREFIX} Continue the EXISTING approved audit; do not ask the developer "
-        "to type continue. First call choose_software_audit_action with repo_root="
-        f"{json.dumps(str(root))} only, and follow its live in-memory handoff. "
-        "Saved JSON is not authorization. Do not restart MCP, run prechecks or "
-        "create another run. Review only remaining non-generated inputs. "
-        "Make no edits before human fix selection; fix only checked items. "
-        "Do not commit or push."
+        f"{_PREFIX} Resume the approved audit: "
+        f"choose_software_audit_action(repo_root={json.dumps(str(root))}) only. "
+        "Follow its live handoff; never restart or infer approval."
     )
 
 

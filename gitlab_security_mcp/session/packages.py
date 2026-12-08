@@ -36,14 +36,17 @@ _LOG_RELEASE_REVIEW_TARGET_MISMATCH = (
 )
 _RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
 _RELEASE_REVIEW_REQUIREMENTS = (
-    "Use the release review schema in the server instructions. Cite publisher support, "
-    "runtime compatibility and fees for the exact target. Document unsupported, incompatible "
-    "or paid exclusions; flag paid releases. If none remain, submit target=null. "
-    "A major bump alone is not an exclusion."
+    "Use the release schema. Cite exact-target support, runtime and fees; flag paid "
+    "releases. A major alone is not an exclusion. None eligible: target=null."
 )
+_SELECTED_TARGET_REVIEW = (
+    "Review exact target; prior qualification is invalid. Obtain fresh human approval."
+)
+_SELECTED_MAJOR_REVIEW = " Major: API/caller evidence required; no build_only."
+_SELECTED_MANAGER_REVIEW = " Cite manager_documentation; explain the strategy."
 _REVIEW_TARGET_RETRY = (
-    "Review required_target before resubmitting. Reopen the catalog only if you "
-    "need to check other versions; do not reuse the prior target's assessment."
+    "Retry only with evidence for required_target. Never resend the prior assessment. "
+    "Reopen the catalog only to check other versions."
 )
 _PIN_ADVISORY_ID = re.compile(
     r"(?:CVE-[0-9]{4}-[0-9]{4,}|GHSA-(?:[a-z0-9]{4}-){2}[a-z0-9]{4})", re.IGNORECASE
@@ -258,11 +261,12 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 finding["assessment"]
             )
         self._remember()
+        manager_docs = engine_module.manager_documentation(proposed)
         return {
             "status": "VERSION_SELECTED",
             "finding_id": finding_id,
             "proposed_fix": engine_module.deepcopy(proposed),
-            "manager_documentation": engine_module.manager_documentation(proposed),
+            "manager_documentation": manager_docs,
             "paid_releases": selection["paid_releases"],
             "warnings": warnings,
             **(
@@ -276,7 +280,11 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 else {}
             ),
             "next_tool": "select_security_fixes",
-            "message": "Review this exact target and obtain fresh human approval; previous target qualification is invalid.",
+            "message": (
+                _SELECTED_TARGET_REVIEW
+                + (_SELECTED_MAJOR_REVIEW if proposed.get("major_upgrade") else "")
+                + (_SELECTED_MANAGER_REVIEW if manager_docs else "")
+            ),
         }
     except (engine_module.httpx.HTTPError, OSError, ValueError, TypeError) as exc:
         engine_module.log_unexpected(exc, f"package release selection {finding_id}")
@@ -689,6 +697,12 @@ def apply_minimal_fix(self, finding_id: str) -> dict:
     }
     if reused_change:
         change["reused_from"] = reused_change["finding_id"]
+    elif (
+        outcome["status"] == "APPLIED"
+        and plan.pnpm_override_selectors
+        and plan.pin_note
+    ):
+        change["pnpm_pin_note"] = plan.pin_note
     if not package_update:
         finding["localFixAttempt"]["applied_dependency_hashes"] = (
             dependency_file_hashes(

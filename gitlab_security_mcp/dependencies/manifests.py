@@ -36,6 +36,7 @@ logger = logging.getLogger("gitlab_security_mcp")
 _LOG_TOML_PLUGIN_CATALOG = "Could not read Gradle plugin catalog %s: %s"
 # ruamel.yaml keeps a key's end-of-line comment and following blank lines here.
 _YAML_POST_VALUE_COMMENT = 2
+_PNPM_YAML_MAPPING_INDENT = 2
 _YAML_NEWLINE = "\n"
 _YAML_CARRIAGE_RETURN = "\r"
 
@@ -1323,9 +1324,12 @@ def _pnpm_outside_overrides(text: str) -> str:
 
 
 def _pnpm_without_selected_overrides(
-    text: str, selectors: dict[str, str | None]
+    text: str,
+    selectors: dict[str, str | None],
+    *,
+    new_comments: dict[str, str] | None = None,
 ) -> str | None:
-    """Keep every line except the single-line selectors being edited."""
+    """Keep every line except the edited selectors and their newly added notes."""
     data = YAML().load(text) if text.strip() else {}
     overrides = data.get("overrides") if isinstance(data, dict) else None
     if not isinstance(overrides, CommentedMap):
@@ -1334,6 +1338,16 @@ def _pnpm_without_selected_overrides(
     selected_lines = {
         overrides.lc.key(selector)[0] for selector in selectors if selector in overrides
     }
+    for selector, note in (new_comments or {}).items():
+        index, column = overrides.lc.key(selector)
+        comment_lines = [f"{' ' * column}# {part}" for part in note.splitlines()]
+        start = index - len(comment_lines)
+        if (
+            start < 0
+            or [line.rstrip("\r\n") for line in lines[start:index]] != comment_lines
+        ):
+            raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+        selected_lines.update(range(start, index))
     return "".join(
         line for index, line in enumerate(lines) if index not in selected_lines
     )
@@ -1346,7 +1360,7 @@ def _pnpm_update_override_comments(
     version: str,
     pin_note: str | None,
 ) -> str:
-    """Refresh the selected YAML pins' current-version notes in place."""
+    """Refresh selected pin notes and move their inline comments above each key."""
     lines = text.splitlines(keepends=True)
     stale_continuations = set()
     added_notes = {}
@@ -1356,8 +1370,6 @@ def _pnpm_update_override_comments(
         rationale = _current_pin_comment(
             selector, previous.lstrip("^~"), version, pin_note
         )
-        if rationale is None:
-            continue
         index, column = overrides.lc.key(selector)
         indent = " " * column
         start = index
@@ -1367,28 +1379,37 @@ def _pnpm_update_override_comments(
             and lines[start - 1][column:].startswith("#")
         ):
             start -= 1
-        stale_continuations.update(
-            _refresh_pin_comment_lines(
-                lines, {i: column + 1 for i in range(start, index)}, rationale
+        if rationale is not None:
+            stale_continuations.update(
+                _refresh_pin_comment_lines(
+                    lines, {i: column + 1 for i in range(start, index)}, rationale
+                )
             )
-        )
-        value_index, value_column = overrides.lc.value(selector)
-        if value_index == index:
-            comment = re.search(r"[ \t]+#", lines[index][value_column:])
-            if comment:
-                body_start = value_column + comment.end()
-                line = lines[index]
-                lines[index] = line[:body_start] + rationale(line[body_start:])
-            if pin_note and not any(
-                pin_note in line for line in lines[start : index + 1]
-            ):
-                line = lines[index]
-                content = line.rstrip("\r\n")
-                if comment:
-                    newline = line[len(content) :] or _YAML_NEWLINE
-                    added_notes[index] = f"{indent}# {pin_note}{newline}"
-                else:
-                    lines[index] = f"{content} # {pin_note}{line[len(content) :]}"
+        line = lines[index]
+        content = line.rstrip("\r\n")
+        ending = line[len(content) :]
+        newline = ending or ("\r\n" if "\r\n" in text else _YAML_NEWLINE)
+        comments = overrides.ca.items.get(selector)
+        token = comments[_YAML_POST_VALUE_COMMENT] if comments else None
+        notes = []
+        if token is not None and token.start_mark.line == index:
+            comment_start = token.start_mark.column
+            body = content[comment_start + 1 :]
+            notes.append(f"{indent}#{rationale(body) if rationale else body}{newline}")
+            lines[index] = content[:comment_start].rstrip(" \t") + ending
+        if (
+            pin_note
+            and rationale is not None
+            and not any(
+                pin_note in lines[i]
+                for i in range(start, index)
+                if i not in stale_continuations
+            )
+            and not any(pin_note in note for note in notes)
+        ):
+            notes.append(f"{indent}# {pin_note}{newline}")
+        if notes:
+            added_notes[index] = "".join(notes)
     return "".join(
         added_notes.get(index, "") + line
         for index, line in enumerate(lines)
@@ -1491,7 +1512,7 @@ def add_npm_override(
             raise ValueError(_RAISE_PNPM_OVERRIDE_PLAN_CHANGED)
         yaml = YAML()
         yaml.preserve_quotes = True
-        yaml.indent(mapping=2, sequence=4, offset=2)
+        yaml.indent(mapping=_PNPM_YAML_MAPPING_INDENT, sequence=4, offset=2)
         line_break = "\r\n" if "\r\n" in text else "\n"
         yaml.line_break = "\n"
         try:
@@ -1523,31 +1544,29 @@ def add_npm_override(
                         _RAISE_CONFLICTING_LEGACY_WORKSPACE_PNPM_OVERRIDES_REQUIRE_REVIEW
                     )
                 overrides.setdefault(name, value)
+            new_comments: dict[str, str] = {}
             for selector in chosen:
                 is_new = selector not in overrides
                 _append_before_trailing_gap(
                     overrides, selector, version, yaml.line_break
                 )
                 if is_new:
-                    prior = overrides.ca.items.get(selector)
-                    gap = (
-                        prior[_YAML_POST_VALUE_COMMENT].value
-                        if prior and prior[_YAML_POST_VALUE_COMMENT] is not None
-                        else ""
-                    )
-                    overrides.yaml_add_eol_comment(
-                        pin_note or _PINNED_VERSION_NOTE.format(version),
+                    note = pin_note or _PINNED_VERSION_NOTE.format(version)
+                    overrides.yaml_set_comment_before_after_key(
                         selector,
-                        column=0,
+                        before=note,
+                        indent=_PNPM_YAML_MAPPING_INDENT,
                     )
-                    overrides.ca.items[selector][_YAML_POST_VALUE_COMMENT].value += gap
+                    new_comments[selector] = note
             with StringIO() as stream:
                 yaml.dump(data, stream)
                 rendered = stream.getvalue().replace("\n", line_break)
             if _pnpm_outside_overrides(text) != _pnpm_outside_overrides(rendered):
                 raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
             before = _pnpm_without_selected_overrides(text, chosen)
-            after = _pnpm_without_selected_overrides(rendered, chosen)
+            after = _pnpm_without_selected_overrides(
+                rendered, chosen, new_comments=new_comments
+            )
             if before is not None and before != after:
                 raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
         except YAMLError as exc:

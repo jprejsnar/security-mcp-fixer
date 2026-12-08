@@ -285,21 +285,17 @@ _CONTAINER_RESULT_GUIDANCE = (
     "locally. A separate image build and scan must verify remediation."
 )
 _SOURCE_FIX_HANDOFF_MESSAGE = (
-    "Implement only these human-selected GitLab source fixes. Leave unchecked "
-    "issues unchanged. Before editing production code, read and follow any "
-    "existing AI guardrail files in the target checkout that apply to the "
-    "files you will change (for example AGENTS.md, .github/copilot-instructions.md, "
-    "and .cursor/rules). Reuse rules already read for this checkout. "
-    "Reuse the source and review already returned by "
-    "verify_security_finding; open callers or changed code when needed. Report "
-    "the current finding with complete_security_run(progress={id,message}). Call "
+    "- Fix only human-selected GitLab issues. Before production edits, read and apply applicable "
+    "existing AI guardrail files in the target checkout (AGENTS.md, .github/copilot-instructions.md, "
+    ".cursor/rules); reuse rules already read.\n"
+    "- Reuse verify_security_finding source/review; open callers or changed code as needed.\n"
+    "- Report progress via complete_security_run(progress={id,message}); submit "
     "complete_security_run(code_results=[{id,status:fixed|failed,reason}]) "
-    "for every selected host fix. Leave validation empty: the server runs and "
-    "records the production build even if a host supplies validation text. "
-    "Do not run that build or paste its log. For an applied container-package recipe update, "
-    "use status=applied_unverified and describe recipe validation; never build "
-    "an image locally. This offers audit "
-    "consent, not an automatic scan. Do not commit or push."
+    "for every selected host fix.\n"
+    "- Leave validation empty: the server runs and records the production build regardless of host text. "
+    "Do not run it or paste its log. Container recipes: use status=applied_unverified "
+    "with recipe checks; no local image build.\n"
+    "- Completing this step offers audit consent, not a scan. Do not commit or push."
 )
 _SOURCE_HANDOFF_FINDING_KEYS = (
     "id",
@@ -349,222 +345,156 @@ _RAISE_AUDIT_FINDINGS_ARE_REQUIRED_FOR_FIX_SELECTION = (
 logger = logging.getLogger("gitlab_security_mcp")
 
 INSTRUCTIONS = """
-Local-only GitLab security remediation. One checkout per run. Pass the same
-absolute repo_root when more than one checkout is active. ${workspaceFolder}
-is not a path. Do not construct a separate Engine or resume from saved JSON.
-If any tool returns PRIOR_RUN_INTERRUPTED, a run was cut off when the IDE
-closed or crashed: ask the user once whether to continue or abort it, then call
-resolve_interrupted_run with that answer. After RUN_RESUMED call its next_tool;
-after PRIOR_RUN_ABORTED the user can start a new run.
-Follow each tool result's next_tool. When next_tool is present it is one
-registered tool. When it is absent, do the work named by that result's status
-and message.
-Do not start a later job before it, combine package and source selections, or
-overlap jobs. Source-fix code_results leave validation empty. The server runs
-the production build and records it. Do not run that build or paste its log.
-A container-package recipe update uses status=applied_unverified and describes
-recipe validation. Failed attempts need
-the real blocker. Empty validation is only for that source job.
-A fixed audit item's code_results include validation: the check that failed
-before the change and passed after it. Do not leave that validation empty, and
-do not substitute the source-job production build. Send the current item or
-stage via progress.message.
-The final handoff displays the unresolved-remediation Markdown, including
-package current/target versions, blockers, and unsuccessful code attempts.
-For SQE diagnostics, share the generated log_archive.path if archived, not
-a ZIP of the checkout's .security-mcp folder.
-A precheck, branch,
-or execution blocker stops edits, not reporting. A package with no safe release
-stays unresolved; continue other findings, save reports, and offer the audit.
-Each tool description is the procedure for that step.
-Call verify_security_finding only for ids a FINDING_REVIEW_REQUIRED result
-   lists; the server verifies package findings itself. That list does not include
-   the cited lines. verify_security_finding returns the cited line and a
-   surrounding window, not the whole file. Open the cited file when the caller,
-   the rest of the enclosing function, or the input is outside that window.
-   A false-positive reason is at most
-   2 everyday sentences about why the warning does not apply.
-For every npm, NuGet (.NET 10), or Maven/Gradle Java package fix, call
-   select_package_version to read the public stable-release catalog, then again
-   with documented support/runtime exclusions. Choose the latest supported stable
-   release compatible with the actual project runtime, including major upgrades.
-   The advisory's minimum fix is not the final target. Never skip a newer release
-   merely to minimize the version bump. Flag all paid releases for user
-   investigation; never automatically upgrade to paid terms. Unverified licensing
-   is allowed only with an explicit warning; configured corporate policy may be stricter.
-   Do not assume an ESM package is incompatible with a CommonJS caller solely
-   from its module format or declared version range. Check the project's actual
-   Node runtimes, module-loading support and synchronous module graph, and review
-   the real production, test and installed dependency callers and APIs. Block
-   a target when the evidence shows incompatibility or does not establish safety.
-   Then call select_security_fixes with package_reviews keyed by finding ID: one
-   qualification review (schema below), including ecosystem, package, and target,
-   for every proposed package update. It
-   opens the unchecked selection form only when every review is present. If
-   select_security_fixes returns PROJECT_GUARDRAILS_REQUIRED, read the listed
-   checkout rules first and resend with project_guardrails_receipt; keep that
-   receipt on subsequent retries for the same selection. Build
-   the reviews from the selected plans; do not call with an empty batch to get
-   a checklist. For transitive npm major upgrades, cite the actual installed
-   dependency callers under this checkout's node_modules, not copies extracted
-   elsewhere. On retry, submit only the requested findings. Do not
-   just read manager_documentation: include every returned URL in
-   documentation.sources and explain the update strategy in documentation.summary.
-   Do not call qualify_package_update before the human selects; it is refused until then.
-   After the human selects, the Windows form qualifies, applies, and validates
-   the selected updates itself. Do not call qualify_package_update,
-   apply_minimal_fix, or run_validation_matrix for that batch. When the result
-   hands off manual package editing, call qualify_package_update once for each
-   selected finding, apply_minimal_fix for each selected eligible fix with no
-   build between package edits, and run_validation_matrix once for that batch.
-   generate_aaa_test applies only to a selected supported base-image change in
-   the source/config job. Do not invent evidence or approval.
-   Release review schema: target:<exact reviewed eligible version or null if none>,
-   supported:true,runtime_compatible:true (honest values when target is null),
-   sources:[official
-   HTTPS URLs],assessment,excluded_releases:[{version,reason:unsupported|
-   runtime_incompatible|paid,sources:[official HTTPS URLs],assessment}].
-   Qualification review schema: ecosystem,package,target,documentation
-   {complete:true,sources,summary},compatible:true,
-   compatible_without_code_changes:true,api_changes,frameworks
-   [{name,version,source_url,assessment}],source_fixes:[].
-   Without corporate policy, license:{expression,sources,
-   commercial_use_permitted:true,no_license_fees:true,obligations,assessment};
-   obligations and assessment must each be a nonempty evidence string, not a list.
-   Explicit null permits unknown license permissions/fees with warnings; false blocks.
-   For proposed major_upgrade=true also provide major_upgrade:
-   {scan_id:proposed_fix.caller_scan.scan_id,compatible_without_code_changes:true,
-   caller_breakages_found:false,migration_sources:[official HTTPS URLs],
-   api_comparison,caller_assessment,dependency_assessment,
-   reviewed_files:[{path,assessment}]}. Do not send sha256; the server hashes
-   each path. Only the standalone qualify_package_update tool may omit ecosystem,
-   package, and target; it fills them from the selected plan.
-Call complete_security_run after each approved batch, even when every finding
-    is blocked or no fix is selected. Source selection follows false-positive
-    review. Audit generation needs human consent.
-If you cannot complete package review and no selection exists, call
-    complete_security_run with defer_package_updates=true. Report the package
-    blockers and continue to job 4; reading false-positive candidates does not
-    open the human form or finish the run.
-If the human accepts the audit, the host scans the checkout; the server does
-   not. Follow the audit_prompt from that response, including on later handoffs.
-   Generate the complete report before its fixes. Do not reuse a previous run's
-   report, skip unreviewed files, or stop before that continuation.
-If select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, do not
-edit or poll. Call choose_software_audit_action with repo_root only: it waits for
-the owned background work and returns its audit handoff to this active AI turn.
-Follow that result; otherwise a background choice cannot start a host AI scan.
-The Windows windows have no review deadline. After the selected package updates
-are validated, the server offers separate false-positive approvals. Job 5 can apply selected
-documented Dockerfile, nginx, or GitLab CI line fixes. Other source fixes are
-host-led. Do not repeat that server-owned work while the handoff waits.
-SOURCE_FIXES_REQUIRED returns only human-selected GitLab source findings.
-The host AI must implement those scoped code fixes, validate and call
-complete_security_run with outcomes before offering the general audit. Never treat a completed
-package batch as completion of selected source work.
-Do not reopen approved selections or start completion, edits or validation while
-selection or server-owned package execution is pending.
-Apply all human-approved, qualified package security updates for Node, .NET/C#
-and Java, including supported transitive dependency overrides. Retain updates
-only after production builds, resolved-version proof and test-free configured
-policy checks pass. Never run unit/integration tests for package-only remediation.
-If a batch fails, isolate
-and revert offending updates while retaining passing updates. Missing tools are not success;
-an already-failing baseline requires explicit investigation, not a green claim.
-Do not modify source, unit tests, or check scripts, and do not weaken code or
-tests, to make an update pass.
-For Node, Gradle, and .NET edits, compare the approved versions with the final
-manifest, central version docs, resolved versions, and any applicable lockfile.
-Keep comments tied to the actual pin: cite the advisory and documented fixed
-floor when known, distinguish that floor from the selected target, and remove
-unverified carry-forward fix, publication-time, or release-age claims and TODOs.
-For an intentional major jump, explain the old and new versions and verify
-every consumer matched by the selector, constraint, or central pin. If scope
-or caller compatibility cannot be established, leave the update unresolved.
-Do not claim tests passed when only a production build ran.
-Before drafting a commit or MR summary, read the actual proposed diff against
-its base (staged diff for a commit) and reconcile every listed version and file.
-If an expected lockfile is absent from that diff, report it as missing rather
-than updated; never stage, commit, or publish without authorization.
-When the host AI edits pnpm-workspace.yaml, pnpm-lock.yaml or package.json:
-  Keep the existing layout, indentation, line endings, comments and unrelated
-  content; do not reflow the file. Keep the blank line between overrides and
-  allowBuilds when both sections are present. package.json must remain strict
-  JSON: no comments or trailing commas. YAML must remain valid for pnpm.
-  For a new transitive override needed by one consumer, use its actual
-  parent>package selector. Use an unscoped override only after verifying every
-  resolved consumer is already on the target major and the target satisfies
-  each consumer's declared range. Do not guess parents, versions or ranges;
-  when the necessary evidence is unavailable, leave the change unresolved.
-  Preserve supported compatibility checks even for scoped overrides. State the
-  installed version or versions, target, and each affected consumer's declared
-  range in the change summary.
-  For a workspace override change, regenerate pnpm-lock.yaml with the project's
-  supported pnpm, not by hand. Both files must be part of the same change and,
-  if a commit is separately authorized, the same commit. If the lockfile cannot
-  be updated, report the blocker rather than claiming it changed. Describe each
-  file only in a diff or review thread that actually includes that file.
-  Validate changed JSON and YAML and use the project's supported pnpm frozen
-  lockfile check. Report unavailable or failed checks; never claim they passed.
-  Remove or adjust only an identified target-package restriction that actually
-  blocks the approved update. Preserve unrelated overrides, release-age settings
-  and minimumReleaseAgeExclude entries. An exclusion permits earlier installs;
-  it is not itself a version ceiling. Do not remove the advisory security floor.
-  Update existing relevant scoped overrides rather than adding an overlapping
-  unscoped pin. Check existing override comments for stale versions or claims,
-  and document the security reason and actual caller-compatibility evidence.
-  Use the selected version's exact npm registry publication timestamp when
-  available; never use the package-wide modified date or an older release's
-  timestamp. A timestamp alone does not prove the checkout's age policy passed.
-  Check the actual MR-base diff for both the workspace and regenerated lockfile;
-  a local file or passing contract test does not establish MR inclusion.
-  If the target is proven blocked by minimumReleaseAge, request separate human
-  approval before adding an exact package@version exclusion; approval of the
-  package update alone does not authorize bypassing the age policy. If approval
-  is unavailable or declined, leave that update unresolved. Do not add a blanket
-  package exclusion or guess that a release is too young.
-  Do not duplicate server-owned work: review its resulting changes and report
-  any violation rather than claiming these host instructions enforce them.
-For Dockerfile package edits, use a stage-scoped version ARG and reference it
-in the quoted package constraint, for example ARG WGET_VERSION=1.25.0 followed by
-"wget>=${WGET_VERSION}". Avoid variable collisions and preserve unrelated
-instructions. Build arguments can be overridden. Never build container images
-locally; a separate image build and scan are needed to verify the result.
-For an approved container-package finding with a missing, unpublished,
-package-unmatched or version-inconclusive CVE CNA record, preserve the warning,
-use GitLab's recommended target when supplied and identify the image's Dockerfile. Apply the approved
-recipe update without a local image build. Report status=applied_unverified with
-the actual recipe validation; do not claim the vulnerability is resolved until
-a separately built image has been checked.
-For a non-major update, unknown transitive caller behavior is not a proven
-incompatibility. After reading current package/manager docs and license terms,
-use review.validation_mode="build_only", compatible=null,
-compatible_without_code_changes=null, known_incompatibilities=[] and
-compatibility_limitations describing what remains unverified. Keep all normal
-documentation, api_changes, frameworks, license and source_fixes=[] evidence.
-Disclose the trial before human approval; retain only after production builds
-and exact dependency checks pass. This does not verify runtime/test compatibility.
-Never use this mode for a known incompatibility, required source changes or a
-major upgrade. Assess the exact finding: an unrelated advisory on the same
-package may still need code changes and must remain unresolved independently.
-Blocked packages are disabled in the form, not selectable promises of an update.
-Do not open an approval form during finding verification. Only the human may
-select or submit. Do not infer approval, poll AWAITING_HUMAN, or commit, push,
-or open a merge request. When a response names a single waiting call as
-next_tool (for example after the false-positive window opens), make that one
-call and wait for it; it is not polling. Only the human form may dismiss a finding. Unknown
-reachability is not a false positive, and a missing CVE does not prove safety.
-Do not invent a version, a corporate approval, or a source patch. Missing advisory data does not block a
-concrete GitLab package recommendation; failed validation rejects that fix.
-Fuzzing needs local reproduction and must not be replayed against the remote
-host. Copy final_summary_markdown once. Completed source review is not a
-GitLab dismissal. Count a dismissal as confirmed only after independent GitLab
-read-back verifies DISMISSED with FALSE_POSITIVE reason. A mutation acknowledgement
-alone is not proof; do not retry an uncertain write automatically. Do not change
-GitLab project tags, notes, labels or remote branches. The approved vulnerability
-dismissal still records its displayed reason in GitLab's vulnerability audit.
-On corporate DNS failure, ask the user to connect to VPN
-and stop.
+Workflow
+- Local remediation, one checkout per run. With multiple active checkouts, pass the
+  same absolute repo_root; ${workspaceFolder} is not a path. Never create a separate
+  Engine or resume from saved JSON.
+- Follow the tool description and returned next_tool (one registered tool), or
+  status/message if absent. Never advance early, overlap jobs, or mix package/source selections.
+- Never replay unchanged inputs after rejection. Retry only with new evidence,
+  corrected input or explicit human action. If blocked, report why and stop that step.
+- PRIOR_RUN_INTERRUPTED (IDE closed/crashed): ask once whether to continue or abort;
+  call resolve_interrupted_run. RUN_RESUMED: follow next_tool. PRIOR_RUN_ABORTED: user may restart.
+- On corporate DNS failure, ask the user to connect to VPN and stop. Precheck, branch
+  or execution blockers stop edits, not reports. Leave unsafe updates unresolved,
+  continue other findings, save reports and offer the audit.
+- Never invent evidence, versions, corporate approvals or patches. No unauthorized
+  staging or publishing. Do not commit, push, open an MR or change GitLab project
+  tags, notes, labels or remote branches during the run.
+
+Finding review and approval
+- verify_security_finding only the IDs in FINDING_REVIEW_REQUIRED; the server reviews
+  packages. The list omits source; the tool returns a cited window. Open the file
+  when the caller, enclosing function or input extends beyond it.
+- Explain a false positive in <=2 everyday sentences. Unknown reachability or a
+  missing CVE does not prove safety. Keep fuzzing reproduction local, never remote.
+- Only humans select or submit; never infer approval or open forms during verification.
+  Blocked packages are disabled. Windows forms have no deadline.
+- Never poll AWAITING_HUMAN. If next_tool is a waiting call, call it once and wait.
+  After select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, call
+  choose_software_audit_action(repo_root only) now. Follow its handoff in this turn:
+  background work cannot start a host audit. While waiting, do not edit, validate,
+  complete, reopen approved selections or repeat server-owned work.
+- After package validation, false-positive approval precedes source selection.
+  Only the human form dismisses findings and records its displayed reason in GitLab's audit.
+  A source verdict or mutation acknowledgement is not dismissal: require independent
+  read-back of DISMISSED with FALSE_POSITIVE. Never auto-retry an uncertain write.
+
+Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
+- Call select_package_version for the public stable catalog, then again with
+  documented support/runtime exclusions. Pick the newest supported, runtime-compatible
+  stable release, including majors. The advisory floor is not the target; never prefer
+  a smaller bump for its own sake. Flag every paid release for investigation; never
+  auto-upgrade to paid terms. Warn explicitly about unknown licensing; corporate policy may be stricter.
+- ESM/CommonJS format or declared ranges alone do not establish incompatibility.
+  Check actual Node runtimes, module-loading support, synchronous module graph and production,
+  test and installed-dependency callers/APIs. Block incompatibility or unproven safety,
+  except the limited build_only trial below. For npm transitive majors, cite callers
+  in this checkout's node_modules, not extracted copies.
+- Submit select_security_fixes(package_reviews keyed by finding ID) for every proposed
+  package update, using the plans, never an empty checklist request. The unchecked form
+  needs all reviews. For PROJECT_GUARDRAILS_REQUIRED, read the listed checkout rules;
+  resend and retain project_guardrails_receipt for that selection. Retry only requested
+  findings. Include every manager_documentation URL in documentation.sources and the
+  strategy in documentation.summary.
+- Release review: target:<exact reviewed eligible version or null if none>,
+  supported:true,runtime_compatible:true (honest values if target=null),
+  sources:[official HTTPS URLs],assessment,excluded_releases:[{version,
+  reason:unsupported|runtime_incompatible|paid,sources:[official HTTPS URLs],assessment}].
+- Qualification: ecosystem,package,target,documentation:{complete:true,sources,summary},
+  compatible:true,compatible_without_code_changes:true,api_changes,
+  frameworks:[{name,version,source_url,assessment}],source_fixes:[].
+  Only standalone qualify_package_update may infer ecosystem/package/target from the selected plan.
+- Without corporate policy add license:{expression,sources,commercial_use_permitted:true,
+  no_license_fees:true,obligations,assessment}. Obligations and assessment are nonempty
+  evidence strings, not lists. Explicit null for permissions/fees warns; false blocks.
+- If proposed major_upgrade=true add major_upgrade:{scan_id:proposed_fix.caller_scan.scan_id,
+  compatible_without_code_changes:true,caller_breakages_found:false,
+  migration_sources:[official HTTPS URLs],api_comparison,caller_assessment,
+  dependency_assessment,reviewed_files:[{path,assessment}]}. Omit sha256; the server hashes files.
+- Non-major trial only for unknown transitive caller behavior, not known incompatibility,
+  required source changes or majors. Read current package/manager docs and license;
+  keep normal documentation, api_changes, frameworks, license and source_fixes=[] evidence.
+  Set review.validation_mode="build_only", compatible=null, compatible_without_code_changes=null,
+  known_incompatibilities=[] and describe unknowns in compatibility_limitations.
+  Disclose before approval; retain only after production builds and exact resolution.
+  This proves neither runtime nor test compatibility. Assess each advisory separately;
+  another finding on the same package may still require unresolved source work.
+
+Execution and validation
+- Never call qualify_package_update before selection. After selection the Windows form
+  qualifies, applies and validates: do not replay those tools. Only on manual handoff:
+  call qualify_package_update once per selected finding, apply_minimal_fix per eligible fix without intermediate
+  builds, then run_validation_matrix once.
+- Apply all approved, qualified Node, .NET/C# and Java updates, including supported
+  transitive overrides. Require production builds, exact resolved versions and test-free
+  policy checks. Never run unit/integration tests for package-only work or claim tests
+  passed from a build. Isolate/revert failures, retain passes; missing tools are not
+  success. Investigate failing baselines. Never change source, tests or check scripts
+  or weaken code/tests to pass.
+- Call complete_security_run after each approved batch, even when all findings are blocked
+  or none selected. If review cannot finish before selection, call it with
+  defer_package_updates=true; report blockers and continue to job 4. Reading false-positive
+  candidates neither opens approval nor finishes the run.
+- Job 5 may apply selected documented Dockerfile, nginx or GitLab CI line fixes.
+  generate_aaa_test is only for a selected supported base-image change in that source/config job.
+  SOURCE_FIXES_REQUIRED: implement and validate only selected GitLab source fixes;
+  complete_security_run with outcomes before offering the audit. Package completion is not source completion.
+- Send current item/stage via progress.message. Report real blockers for failures.
+  Ordinary source code_results leave validation empty: the server runs and records
+  the production build; never rerun it or paste its log. Container recipes use
+  status=applied_unverified and actual recipe checks. Fixed audit items require validation:
+  the check that failed before and passed after, never the source-job build.
+- Audit needs human consent. On acceptance, the host scans now, following audit_prompt
+  through later handoffs. Recover lost context only via get_run_status(include_audit_details=True).
+  Finish the report before fixes; never reuse an earlier report,
+  skip unreviewed files or stop before continuation.
+- Show final_summary_markdown once, including unresolved current/target versions,
+  blockers and failed code attempts. For SQE share archived log_archive.path, not a
+  .security-mcp ZIP.
+
+Pin edits and summaries
+- For Node, Gradle and .NET, reconcile approved versions with final manifests,
+  central version docs, resolution and applicable lockfiles. Cite advisory and known
+  fixed floor separately from the actual pin; remove unsupported inherited fix,
+  publication/age claims and TODOs. Explain intentional major changes (old/new);
+  verify every matched consumer. Unknown scope or compatibility leaves the fix unresolved.
+- Before commit/MR summaries, reconcile files and versions against the staged/MR-base
+  diff. Report a missing lockfile as missing; local files and contract tests prove no MR inclusion.
+- For pnpm-workspace.yaml, pnpm-lock.yaml and package.json, preserve layout, indentation,
+  line endings, comments, unrelated content and the blank line between overrides and allowBuilds. Keep pnpm
+  YAML valid and JSON strict (no comments/trailing commas).
+- One transitive consumer: use its actual parent>package selector. Update relevant
+  scoped pins; no overlapping unscoped pin. Unscoped is allowed only if every resolved
+  consumer is on the target major and the target satisfies each declared range. Never guess scope or
+  ranges; keep compatibility checks even for scoped pins. Summarize installed version(s),
+  target and each affected caller's declared range.
+- Regenerate pnpm-lock.yaml with the project's supported pnpm, never by hand. Include both pnpm files
+  in the same change and, if authorized, the same commit; verify both in the MR-base diff. Report
+  blockers. Mention a file only in a diff/thread that includes it. Validate changed
+  JSON/YAML and run the supported frozen-lockfile check; report missing or failing checks.
+- Put all changed override comments above the selector on separate lines. Refresh stale
+  rationale; document security and actual caller evidence. Use change.pnpm_pin_note
+  from apply_minimal_fix for the MR; verify it and retained citations in the workspace
+  diff. Resolve discrepancies with verified advisories, never swap CVEs or omit distinct fixes.
+- Use the exact selected release's npm registry publication timestamp when available,
+  never package-wide modified time or another release's date. A timestamp does not prove age compliance.
+- Adjust only a proven target-package blocker. Preserve unrelated overrides, age settings,
+  minimumReleaseAgeExclude and the advisory floor. An exclusion allows early installs;
+  it is not a ceiling. Only a proven minimumReleaseAge block with separate approval
+  permits an exact package@version exclusion. No blanket exclusion or guessed age;
+  without approval leave unresolved. Review server-owned changes and report violations,
+  never redo them or claim these instructions enforce them.
+
+Container package recipes
+- Use stage-scoped version ARGs in quoted constraints (e.g. ARG WGET_VERSION=1.25.0
+  and "wget>=${WGET_VERSION}").
+  ARGs can be overridden; avoid collisions and preserve unrelated instructions.
+- If the CVE CNA record is absent, unpublished, unmatched or version-inconclusive,
+  keep the warning. Missing advisory data does not block a concrete GitLab recommendation;
+  use it when supplied. Identify the image's Dockerfile and apply only the approved recipe.
+- Never build container images locally. Report applied_unverified with actual recipe
+  checks; only a separate image build and scan can verify resolution. Failed validation rejects the fix.
 """
 
 
@@ -912,14 +842,11 @@ _AUDIT_PROMPT_UNDELIVERED_LABEL = "Software audit: send a chat message to start"
 # The server cannot start an AI turn, so the AI must hold one waiting request open
 # while the human answers this window and the windows that follow it.
 _FALSE_POSITIVE_WINDOW_OPEN = (
-    "The Windows checkbox approval window is open and has no selection timeout. Only "
-    "checked human submissions can dismiss findings. Now call "
-    'choose_software_audit_action(repo_root="{repo_root}") once, with no other '
-    "arguments, and wait for it. That call stays open with heartbeats while the human "
-    "answers this window and any window that follows, such as source-fix selection and "
-    "software-audit consent. It then returns the next job's work, including the audit "
-    "prompt when the human accepts the audit. Do not call other tools, poll, or end "
-    "your turn before it returns."
+    "- Windows approval has no timeout. Only checked human submissions dismiss findings.\n"
+    '- Call choose_software_audit_action(repo_root="{repo_root}") once, with no other arguments. '
+    "Wait through heartbeats and later forms (source selection, audit consent). "
+    "It returns the next job and the prompt if audit is approved.\n"
+    "- Do not call other tools, poll, or end your turn while waiting."
 )
 _AUDIT_PROMPT_UNDELIVERED = (
     "The software audit is approved, but the AI has not received its instructions: "
@@ -934,11 +861,10 @@ _AUDIT_PREFLIGHT_WAIT_MESSAGE = (
     "choose_software_audit_action; do not restart the run."
 )
 _AUDIT_FORMAT_REQUIRED = (
-    "The report does not follow the prompt's required output format; see format_issues. "
-    "Rewrite the same report at output_path into sections 1-9 with the exact titles from "
-    "'Output format', and make every source location a Markdown link to the file with "
-    "#L<line>. Do not add, drop, or change findings, and do not review files again. Then "
-    "call choose_software_audit_action with report_ready=True. This format check runs once."
+    "- Fix format_issues at output_path: exact 'Output format' titles for sections 1-9; "
+    "Markdown file links with #L<line> for every source location.\n"
+    "- Do not add, drop or change findings or rereview files.\n"
+    "- Call choose_software_audit_action with report_ready=True. This format check runs once."
 )
 
 
@@ -1496,14 +1422,11 @@ _offer_recovery_window = run_recovery._offer_recovery_window
 
 
 _FINDING_INDEX_NOTE = (
-    "Read-only index of findings that need host source review. Descriptions, "
-    "solutions, and scanner bodies stay on the server. Dependency, container, "
-    "and other scanner findings are counted in server_verified. Dependency ids "
-    "are also in package_finding_ids for select_package_version, which verifies "
-    "each unassessed dependency on the server. select_security_fixes verifies "
-    "remaining findings on the server and names any id it "
-    "could not decide. Call verify_security_finding for a host-review id when "
-    "requested to load that record."
+    "- Read-only host-review index; descriptions, solutions and scanner bodies stay server-side.\n"
+    "- server_verified counts dependency, container and other server-owned findings. "
+    "Use IDs from package_finding_ids with select_package_version; it verifies unassessed dependencies.\n"
+    "- select_security_fixes verifies remaining findings and lists undecided IDs. "
+    "Call verify_security_finding for host-review IDs only when requested."
 )
 _FINDING_INDEX_LOCATION_KEYS = ("file", "startLine", "endLine", "image")
 _UNKNOWN_FINDING_CATEGORY = "unknown"
@@ -1709,7 +1632,6 @@ async def verify_security_finding(
             "status": "HOST_REVIEW_REQUIRED",
             "reason": reason,
             "cited_source": cited_lines(cited, cited["content"]),
-            "next_tool": _TOOL_VERIFY_SECURITY_FINDING,
         }
         # cited_source carries the same validated lines; send them once.
         (result.get("source_workflow") or {}).pop(_WORKFLOW_SOURCE, None)
@@ -1798,11 +1720,9 @@ _DEFER_PACKAGE_UPDATES_GUIDANCE = (
     "to leave unapproved updates unresolved and continue to false-positive approval."
 )
 _NATIVE_SELECTION_HANDOFF_MESSAGE = (
-    "Do not end the host AI turn here. Call choose_software_audit_action once "
-    "with repo_root only to await the owned native work and collect the live "
-    "source/audit handoff. Follow the returned instructions: source fixes and "
-    "an approved software audit require the host AI, not the MCP server. "
-    "Do not poll, reopen selection, restart MCP, or create another run."
+    "- Stay in this turn: call choose_software_audit_action once with repo_root only. "
+    "Wait for native work and follow the source/audit handoff as host AI.\n"
+    "- Do not poll, reopen selection, restart MCP or start another run."
 )
 
 
@@ -1813,10 +1733,10 @@ _HOST_REVIEW_CATEGORIES = frozenset(
 _STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
 _HOST_SOURCE_REVIEW_REASON = (
     f"{_CITED_WINDOW_INSTRUCTION} "
-    "Call verify_security_finding with source_review. Do not send sha256; "
+    "Call verify_security_finding again only with an evidence-backed source_review. Do not send sha256; "
     "the server hashes each reviewed path. Write reason in everyday words, "
     "at most 2 sentences and 400 characters: what was flagged and what the "
-    "review established. No false-positive conclusion has been recorded."
+    "review established. If evidence is missing, leave unresolved. No false-positive conclusion has been recorded."
 )
 _FINDING_REVIEW_MESSAGE = (
     "Call verify_security_finding for each id, all in this turn; do not end the "
@@ -3254,62 +3174,43 @@ _AUDIT_START_PREFLIGHT = (
     "call a report tool before review is complete."
 )
 _AUDIT_REVIEW_CONTRACT = (
-    "A candidate note names the reachable path, the input, and one caller as "
-    'path:line or line N. A high-risk "none" in a deep-review category cites '
-    "a real line in rejected_leads that rules it out."
+    "- Candidate note: reachable path, input and one caller (path:line or line N). "
+    'High-risk deep-review "none": cite a real ruling-out line in rejected_leads.'
 )
 _AUDIT_PREFLIGHT_REQUIRED = (
-    "Source is withheld until the generation preflight is done, so generated code "
-    "never enters the prompt. Read generator configuration from generator_sources "
-    "(numbered <line>|<code>). Read each read_generator_locally path in bounded "
-    "sections. Do not open a file whose text is already there, and do not walk the "
-    "tree. Then call choose_software_audit_action with "
-    "progress.generation_preflight_done=true and every generated output in "
-    "progress.generated_exclusions. The next handoff returns next_sources without "
-    "generated files. A file already sent in generator_sources is listed in "
-    "reuse_sources instead of being sent again."
+    "- Before source review, use generator_sources (<line>|<code>); read only "
+    "read_generator_locally paths in bounded sections. No duplicate reads or tree walk.\n"
+    "- Call choose_software_audit_action with progress.generation_preflight_done=true "
+    "and all generated outputs in progress.generated_exclusions.\n"
+    "- Next: next_sources excludes generated code; reuse_sources names already sent files."
 )
 _LOG_AUDIT_SOURCES_UNREADABLE = (
     "Audit batch could not read %d inventory file(s) under %s as UTF-8; "
     "the host reads them: %s"
 )
 _AUDIT_HANDOFF_ACTION = (
-    "Continue the read-only audit now; do not end the turn or ask the developer to "
-    "type continue. Review next_files from next_sources (<line>|<code>) where supplied "
-    "and do not read those paths again. Those paths are the next_files whose text "
-    "is already in next_sources. Open a caller, template, test, or contract outside "
-    "that text when evidence needs it, and reopen a reviewed file when a new caller "
-    "depends on it. "
+    "- Continue read-only now; do not end the turn or ask the developer to continue.\n"
+    "- Review next_files from next_sources (<line>|<code>) where supplied; do not read those paths again. "
+    "Open outside callers/templates/tests/contracts when needed. Reopen files a new caller depends on; "
+    "replace the receipt with revised risk for security/failure decisions.\n"
     + _AUDIT_REVIEW_CONTRACT
-    + " When a later caller depends on a reviewed file for a security or failure "
-    "decision, replace that file's receipt with the revised risk. Submit one "
-    "receipt per file in one call, using the audit prompt's checklist, risk, "
-    "rejected_leads, and phases. Checklist keys are not phases. "
-    "Cite source lines for rejected deep-review leads on high-risk files. "
-    "{reread}. The server returns "
-    "candidate_notes and report_guide when remaining_file_count is zero. Complete a "
-    "phase only with receipts that record it or a not_applicable_phases reason. Then "
-    "write output_path once from candidate_notes and report_guide and call "
-    "choose_software_audit_action with the same repo_root and report_ready=True. "
-    "After context loss, recover the prompt with get_run_status(include_audit_details=True) "
+    + " Cite source for rejected high-risk deep-review leads.\n"
+    "- Submit one receipt per file in one call: checklist, risk, rejected_leads, phases. "
+    "Checklist keys are not phases. Complete phases only with receipts naming them or a not_applicable_phases reason.\n"
+    "- {reread}.\n"
+    "- After context loss, recover via get_run_status(include_audit_details=True) "
     "and request the current batch with choose_software_audit_action(repo_root only)."
 )
-# Sent after each accepted receipt batch; the full action above arrives on the
-# first source batch, every resume, and the final handoff.
-_AUDIT_ROUTINE_ACTION = (
-    "Continue now; do not end the turn. Review next_files under the audit rules and use next_tool "
-    "to submit all batch receipts together. "
-    + _AUDIT_REVIEW_CONTRACT
-    + " When a later caller depends on a reviewed file for a security or failure "
-    "decision, replace that file's receipt with the revised risk. After context "
-    "loss, recover the prompt with get_run_status(include_audit_details=True), then "
-    "call next_tool with repo_root only."
+_AUDIT_ROUTINE_ACTION = "Continue now; do not end the turn. Review next_files under the saved audit rules; submit receipts via next_tool."
+_AUDIT_REPORT_ACTION = (
+    "Finish remaining_phases per audit_prompt. Write output_path once using candidate_notes, "
+    "rejected_leads and report_guide (or the audit prompt's report rules). Do not read the draft. "
+    "Call next_tool with the same repo_root and report_ready=True."
 )
 _AUDIT_RECEIPTS_REJECTED = (
-    "The other receipts in this call were saved. Fix and resend only "
-    "rejected_receipts (and any listed phase) from the source already in context; "
-    "do not reread those files or resend accepted receipts. The next batch follows "
-    "once they are accepted."
+    "Accepted receipts are saved. Correct and resend only rejected receipts or phases "
+    "using context. Never retry unchanged, reread supplied source or restart. "
+    "If you cannot correct the evidence, report the blocker."
 )
 _LOG_AUDIT_RECEIPTS_REJECTED = (
     "Software audit coverage rejected %d receipt(s) or phase(s) and saved %d: %s"
@@ -3659,7 +3560,9 @@ async def choose_software_audit_action(
                     selected.repo_root,
                     {key: result[key] for key in ("status", "output_path", "progress")},
                     coverage,
-                    routine=bool(details.files)
+                    routine=bool(
+                        (previous.get("coverage") or {}).get(_AUDIT_PREFLIGHT_KEY)
+                    )
                     and not _prompt_pending(selected.state.software_audit),
                     audit_prompt=previous.get("audit_prompt"),
                 ),
@@ -3769,6 +3672,7 @@ async def choose_software_audit_action(
                     selected.repo_root,
                     previous,
                     previous.get("coverage") or {},
+                    routine=not _prompt_pending(previous),
                     audit_prompt=previous.get("audit_prompt"),
                 ),
                 allow_reuse=False,

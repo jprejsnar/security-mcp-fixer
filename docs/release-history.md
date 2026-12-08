@@ -2,6 +2,22 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
 
+## 2026-12-08
+
+Shortened package catalog guidance and clarified the exact-target handoff: major upgrades require reviewed API and caller evidence, not build-only trials. Selection retries retain the major flag, and selected plans remind reviewers to cite manager documentation and explain the update strategy.
+
+Fixed a guardrail inventory limit that prevented package approval in checkouts with both editor mirrors. The larger inventory retains per-file limits and adds an aggregate byte budget; the human approval gate is unchanged.
+
+Stopped automatic same-tool routing for guardrail, package and cited-source review requests. Retries now require corrected input or new evidence; audit continuations retain their existing limits.
+
+Routine audit batches and hook-triggered resumes no longer repeat the review contract. The final handoff gives report-writing instructions only, and explicit context recovery remains available.
+
+Shortened the MCP startup instructions and Python host handoffs without changing schemas, approval gates or validation.
+
+pnpm override edits now write generated rationale on standalone lines above the changed selector and move its existing inline comments there without reformatting unrelated entries. Lockfile regeneration and verification are unchanged.
+
+Successful pnpm override edits now return the generated rationale so the host can reconcile advisory citations in merge request descriptions against the actual workspace diff.
+
 ## 2026-12-07
 
 The task-executor-host archive exposed false audit receipt rejections for valid CI dotfile citations and unrecognized extensionless Dockerfile citations. Citation validation now preserves leading dots and checks container file lines without reopening the reviewed file or rereading the same source for repeated citations in one receipt.

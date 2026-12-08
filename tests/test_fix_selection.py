@@ -852,6 +852,11 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     # Act
     first = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
     inventory = first["project_guardrails"]
+    mismatched = asyncio.run(
+        server.select_security_fixes(
+            _context(), str(tmp_path), project_guardrails_receipt="stale-receipt"
+        )
+    )
     prepare.assert_not_called()
     next_step = asyncio.run(
         server.select_security_fixes(
@@ -867,6 +872,9 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
 
     # Assert
     assert first["status"] == REVIEW_REQUIRED
+    assert mismatched["status"] == REVIEW_REQUIRED
+    assert "next_tool" not in first and "next_tool" not in mismatched
+    assert inventory["instructions"] not in first["message"]
     assert inventory["rules"] == [rule.name]
     assert rule_text not in str(first)
     assert next_step["status"] == prepare.return_value["status"]
@@ -874,6 +882,71 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     assert allowed == apply.return_value
     assert stale["status"] == REVIEW_REQUIRED
     apply.assert_called_once_with(candidate["id"])
+
+
+def test_large_mirrored_rule_inventory_reaches_package_approval(tmp_path, monkeypatch):
+    """A checkout with two editor mirrors above the old 128-file cap can ask for approval."""
+    # Arrange
+    from gitlab_security_mcp.review.project_guardrails import REVIEW_REQUIRED
+
+    mirror_file_count = 71
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    for directory, suffix in (
+        (".cursor/rules", ".mdc"),
+        (".github/instructions", ".instructions.md"),
+    ):
+        root = tmp_path / directory
+        root.mkdir(parents=True)
+        for index in range(mirror_file_count):
+            (root / f"rule-{index}{suffix}").write_text(
+                f"Rule {index}\n", encoding="utf-8"
+            )
+    monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
+    prepare = Mock(return_value={"status": "READY", "reviews": {}})
+    monkeypatch.setattr(engine, "prepare_package_updates", prepare)
+    approval = AsyncMock(return_value={"status": "AWAITING_HUMAN"})
+    monkeypatch.setattr(server, "_open_fix_selection", approval)
+    ctx = _context()
+
+    # Act
+    first = asyncio.run(server.select_security_fixes(ctx, str(tmp_path)))
+    assert first["status"] == REVIEW_REQUIRED
+    inventory = first["project_guardrails"]
+    approval.assert_not_awaited()
+    prepared = asyncio.run(
+        server.select_security_fixes(
+            ctx, str(tmp_path), project_guardrails_receipt=inventory["receipt"]
+        )
+    )
+
+    # Assert
+    assert len(inventory["rules"]) == 2 * mirror_file_count
+    assert prepared["status"] == "AWAITING_HUMAN"
+    approval.assert_awaited_once()
+    assert not engine.state.changes
+
+
+def test_guardrail_inventory_rejects_aggregate_overflow(tmp_path, monkeypatch):
+    """Reject a complete receipt when individually small rules exceed the byte budget."""
+    # Arrange
+    from gitlab_security_mcp.review import project_guardrails
+
+    rule = "Rule\n"
+    byte_budget = len(rule.encode("utf-8"))
+    monkeypatch.setattr(project_guardrails, "_MAX_RULE_INVENTORY_BYTES", byte_budget)
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        (tmp_path / name).write_text(rule, encoding="utf-8")
+
+    # Act
+    result = project_guardrails.discover_project_guardrails(tmp_path, ())
+
+    # Assert
+    assert result["status"] == project_guardrails._DISCOVERY_FAILED
+    assert (
+        result["reason"]
+        == f"Project AI guardrail inventory exceeds {byte_budget} bytes."
+    )
+    assert "receipt" not in result
 
 
 def test_source_handoff_keeps_selected_locations_without_repeated_scanner_bodies(
@@ -1941,6 +2014,7 @@ def test_native_packages_require_real_reviews_before_opening_selection(
     """A missing AI review must request evidence rather than strand approved choices."""
     # Arrange
     engine = _engine(tmp_path)
+    engine.state.findings[0]["proposedFix"]["major_upgrade"] = True
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
     opened = AsyncMock()
@@ -1951,6 +2025,7 @@ def test_native_packages_require_real_reviews_before_opening_selection(
 
     # Assert
     assert result["status"] == "PACKAGE_REVIEW_REQUIRED"
+    assert "next_tool" not in result
     assert {item["finding_id"] for item in result["required_reviews"]} == {"one", "two"}
     (checklist,) = result["shared_review_reasons"].values()
     assert "complete official package documentation" in checklist
@@ -1958,6 +2033,8 @@ def test_native_packages_require_real_reviews_before_opening_selection(
     for item in result["required_reviews"]:
         assert "reason" not in item
         assert result["shared_review_reasons"][item["reason_ref"]] == checklist
+        if item["finding_id"] == "one":
+            assert item["plan"]["major_upgrade"] is True
     assert (
         sum("needs exact-target evidence" in row.message for row in caplog.records) == 1
     )

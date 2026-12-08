@@ -138,19 +138,15 @@ _CONTAINER_CNA_WARNINGS = {
     ),
 }
 _CONTAINER_PACKAGE_INSTRUCTIONS = (
-    "Use GitLab's recommended version when supplied; otherwise verify a "
-    "distribution-specific target. Identify the Dockerfile for this image. "
-    "After human approval, use a stage-scoped ARG for each changed "
-    "package version and reference it in the quoted package constraint. Avoid "
-    "variable collisions and preserve unrelated instructions. Do not build an "
-    "image locally. Record the recipe update as unverified until the image is "
-    "built and scanned separately. Build arguments can be overridden."
+    "\n- Identify the image's Dockerfile. Prefer GitLab's recommendation; otherwise verify the distribution target.\n"
+    "- After approval, use overridable stage-scoped version ARGs in quoted constraints; "
+    "avoid collisions and preserve unrelated instructions.\n"
+    "- No local image build. Record unverified until a separate build and scan."
 )
 _RELEASE_RUNTIME_REVIEW_GUIDANCE = (
-    " Do not infer incompatibility solely from ESM/CommonJS format or a declared "
-    "version range; assess actual supported runtimes, module-loading conditions "
-    "and production and test callers. Exclude only documented incompatibilities; "
-    "do not select a release whose compatibility cannot be established."
+    " Check supported runtimes, module loading and production and test callers. "
+    "Do not infer incompatibility solely from ESM/CommonJS or declared ranges. "
+    "Document exclusions; require proven compatibility."
 )
 _VALIDATION_NOT_RUN_APPLICATION_FAILED = "NOT_RUN_FIX_APPLICATION_FAILED"
 _ROLLBACK_RESTORED = "ROLLED_BACK"
@@ -225,23 +221,18 @@ _REVIEW_RETRY_PLAN_KEYS = (
     "package",
     "installed",
     "target",
+    "major_upgrade",
     "files",
 )
 _PROBLEM_SEPARATOR = " "
 # A review that passed in a batch with other rejected reviews; reused on retry.
 _ACCEPTED_PACKAGE_REVIEW = "acceptedPackageReview"
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
-    "Before the unchecked selection form opens, write one review per listed finding "
-    "in the qualification review schema from the server instructions (official docs, "
-    "framework/API compatibility, license terms), then call select_security_fixes with "
-    "package_reviews keyed by finding ID. Send reviews only for the listed findings; "
-    "accepted reviews are kept. Read reason, or resolve reason_ref in "
-    "shared_review_reasons. Copy ecosystem, package, and target from each plan. "
-    "Do not call qualify_package_update now: it is refused until the human selects, and "
-    "the Windows form qualifies, applies, and validates the selected updates itself. "
-    "For a package that cannot safely qualify, send its exact ecosystem/package/target "
-    "and an honest blocked_reason; it is labeled blocked and never edited. A major "
-    "upgrade also needs its major_upgrade evidence. Do not invent evidence."
+    "- Resolve reason or shared_review_reasons[reason_ref]. Keep accepted reviews; copy each requested plan's ecosystem/package/target.\n"
+    "- Retry select_security_fixes only with new or corrected package_reviews keyed by finding ID. "
+    "Use the startup qualification schema. If unsafe, submit those exact fields and blocked_reason. Do not invent evidence.\n"
+    "- No unchanged retries. If review cannot finish, use the returned deferral guidance. "
+    "Do not call qualify_package_update now; the Windows form handles selected updates."
 )
 _UNVERIFIED_TARGET_WARNING = (
     "Public advisory bounds could not verify target {target} as unaffected. "

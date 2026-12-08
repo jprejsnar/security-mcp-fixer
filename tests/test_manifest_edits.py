@@ -480,10 +480,7 @@ def test_pnpm_override_goes_before_the_blank_line_that_ends_its_block(
         "    typescript: '6'",
     ]
     workspace.write_bytes((newline.join(lines) + newline).encode("utf-8"))
-    lines.insert(
-        3,
-        "  glob@14: 15.0.0 # Pinned to 15.0.0.",
-    )
+    lines[3:3] = ["  # Pinned to 15.0.0.", "  glob@14: 15.0.0"]
 
     # Act
     add_npm_override(
@@ -624,9 +621,8 @@ def test_pnpm_updates_existing_range_or_adds_disjoint_scope(
     # Assert
     assert selected == {expected_selector: previous}
     updated = workspace.read_text(encoding="utf-8")
-    assert updated.startswith(
-        "overrides:\n" + retained + f"  {expected_selector}: 8.0.3"
-    )
+    assert updated.startswith("overrides:\n" + retained)
+    assert f"  {expected_selector}: 8.0.3\n" in updated
 
 
 @pytest.mark.parametrize(
@@ -697,7 +693,7 @@ def test_pnpm_override_updates_only_explicit_current_pin_comments(tmp_path):
         "  # Originally fixed in 11.0.4.\r\n"
         "  'minimatch@9': '11.0.4' # Pinned to 11.0.4.\r\n"
         "  # A separate consumer still needs its override.\r\n"
-        "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
+        "  other@1: 'github:example/other#v1.0.0' # Unrelated note mentions 11.0.4.\r\n"
         "  # This is about 11.0.40, not the current pin.\r\n"
         "  minimatch@10: 11.0.4 # Keep scoped to this consumer major.\r\n"
     )
@@ -712,11 +708,13 @@ def test_pnpm_override_updates_only_explicit_current_pin_comments(tmp_path):
         "overrides:\r\n"
         "  # 11.0.10 keeps the 10.0.0 fixes.\r\n"
         "  # Originally fixed in 11.0.4.\r\n"
-        "  'minimatch@9': '11.0.10' # Pinned to 11.0.10.\r\n"
+        "  # Pinned to 11.0.10.\r\n"
+        "  'minimatch@9': '11.0.10'\r\n"
         "  # A separate consumer still needs its override.\r\n"
-        "  other@1: 1.0.0 # Unrelated note also mentions 11.0.4.\r\n"
+        "  other@1: 'github:example/other#v1.0.0' # Unrelated note mentions 11.0.4.\r\n"
         "  # This is about 11.0.40, not the current pin.\r\n"
-        "  minimatch@10: 11.0.10 # Keep scoped to this consumer major.\r\n"
+        "  # Keep scoped to this consumer major.\r\n"
+        "  minimatch@10: 11.0.10\r\n"
     )
 
 
@@ -750,8 +748,9 @@ def test_pnpm_override_drops_old_publication_claim_and_todo(tmp_path):
     assert "2026-10-21" not in text and "minimumReleaseAge" not in text
     assert "verify affected callers" not in text
     assert "# Originally fixed in 8.3.3." in text
-    assert "vite: '8.4.1'" in first and note in first
-    assert "vite: '8.4.2'" in text and next_note in text and "8.4.1" not in text
+    assert f"  # {note}\n  vite: '8.4.1'\n" in first
+    assert f"  # {next_note}\n  vite: '8.4.2'\n" in text
+    assert "8.4.1" not in text
     assert "\n\nallowBuilds:\n  esbuild: true\n" in text
 
 

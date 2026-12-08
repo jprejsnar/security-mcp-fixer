@@ -175,10 +175,15 @@ flowchart TD
 
 ### Audit prompt and token counts
 
+MCP startup instructions and Python handoffs use short bullets. This reduces
+the text sent to the host without changing approval, evidence or validation gates.
+
 The deep-audit instructions are one markdown file,
 `gitlab_security_mcp/audit/software_audit_prompt.md`. VS Code and Cursor receive
-that same file. It is sent once. Later handoffs name the next files and do not
-paste the prompt again. The fix rules are a second markdown file, sent once
+that same file. It is sent once. Routine batches and live resumes name the next
+files and request receipts without repeating the review rules. Recover the
+prompt and inventory only after context loss. The final handoff gives the
+report-writing step instead of replaying the batch rules. The fix rules are a second markdown file, sent once
 with the first response that carries the human's checked audit items.
 
 ```mermaid
@@ -620,6 +625,7 @@ Running alongside every job:
 - **Audit continuation hooks (opt-in):** Cursor and Copilot stop hooks continue
   an unfinished approved audit for the same session, up to 24 turns (8 for
   Copilot), and stop after the bounded number of turns without new progress.
+  The hook sends only a short request to resume the same live audit, not its rules.
 
 ### Workflow job states
 
@@ -1520,7 +1526,18 @@ consent follows source outcomes. Repeated completion does not repeat completed j
 
 Follow each completion response's `status` and `next_tool`. When `next_tool` is
 present it is one registered tool. When it is absent, do the work named by
-`status` and `message`. Only after the human
+`status` and `message`. Guardrail acknowledgment, package review and cited-source
+review requests do not automatically route back to the same tool. Read the
+required evidence first; retry only with the current receipt or corrected review.
+If evidence remains missing, report the blocker rather than repeating the call.
+Package catalogs use concise review guidance. A selected major explicitly
+requires API and caller evidence, not a build-only trial; review retries retain
+the major flag. Cite the listed official manager documentation and explain the
+update strategy before requesting human approval.
+Checkout guardrail discovery covers both editor mirrors. It hashes up to 512
+rule and skill files, with an 8 MiB aggregate limit, and rejects an over-limit
+inventory without approving edits or issuing a partial receipt.
+Only after the human
 accepts auditing on the Windows dialog or the MCP form does `GENERATE_AUDIT_REPORT`
 provide `audit_prompt` and `output_path`. Passing `choice` or `selected_ids` does
 not consent and does not select findings. A host that cannot display a form
@@ -2412,6 +2429,10 @@ ignore commented-out declarations.
 Review the actual staged or MR-base diff before describing an update for any
 package manager. A successfully verified lockfile, including one read by
 contract tests, is not an MR change unless the MR-base diff includes it.
+For an applied pnpm override, the edit receipt exposes the generated rationale
+as `change.pnpm_pin_note`. Use it and the actual workspace diff to align the MR
+description with the override comment. Verify retained advisory citations before
+including them, and distinguish aliases from distinct advisories fixed by the same pin.
 Report the actual selector and old and new versions;
 an intentional major jump requires review of every affected consumer, and a
 production build does not prove unit tests passed.
@@ -2430,8 +2451,10 @@ regenerate the pnpm lockfile for workspace override changes, validate formats
 and frozen-lockfile compatibility, and report installed versions, target,
 consumer ranges and any blockers. Both workspace and lockfile changes belong
 together if a commit is later authorized; descriptions must match the files
-actually shown in a diff or review thread. The host checks existing comments
-for stale versions and records the security reason and actual caller evidence.
+actually shown in a diff or review thread. The server and host place comments
+for every added or updated pnpm override on their own lines above the selector.
+Unrelated entries are left intact. The host checks existing comments for stale
+versions and records the security reason and actual caller evidence.
 If an age gate is proven to block the target, a separate human approval is
 required before a host adds an exact package-and-version release-age exception.
 The server does not automatically bypass that policy or open a dedicated

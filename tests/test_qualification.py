@@ -2353,12 +2353,13 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
         "frontend/pnpm-lock.yaml",
     }
     edited_workspace = (frontend / "pnpm-workspace.yaml").read_text(encoding="utf-8")
-    assert (
-        f"{advisory_id}: advisory floor {target}; pinned to {target}."
-        in edited_workspace
+    pin_note = (
+        f"{advisory_id}: advisory floor {target}; pinned to {target}. "
+        f"Intentional major upgrade from {installed}. "
+        f"Published at {published_at} (npm registry)."
     )
-    assert f"Intentional major upgrade from {installed}." in edited_workspace
-    assert f"Published at {published_at} (npm registry)." in edited_workspace
+    assert applied["change"]["pnpm_pin_note"] == pin_note
+    assert f"  # {pin_note}\n  {selector}: {target}\n" in edited_workspace
     if reintroduced:
         assert validated["status"] == "VALIDATION_FAILED"
         assert validated["build_skipped"]
@@ -2369,7 +2370,6 @@ def test_nested_transitive_pnpm_major_update_preserves_callers(
         )
         return
     assert validated["status"] == "VALIDATION_COMPLETE", validated
-    assert f"  {selector}: {target}" in edited_workspace
     assert engine.state.changes[0]["qualification_status"] == "VALIDATED"
     assert all(path.read_bytes() == contents for path, contents in original.items())
     assert policy_path.exists() is corporate_policy

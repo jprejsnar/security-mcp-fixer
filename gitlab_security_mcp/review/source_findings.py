@@ -179,13 +179,11 @@ def cited_lines(row: dict, source: str) -> dict:
 # (typescript-util-types, Web Dev Simplified). These are compile-time types,
 # not runtime checks.
 TYPESCRIPT_UTILITY_REVIEW = (
-    "Apply the TypeScript utility-type reference before a TypeScript verdict: "
-    "Pick and Omit drop fields, Partial makes every property optional, Required "
-    "is the opposite, Readonly does not freeze nested objects, Record does not "
-    "prove an allowlist, NonNullable only removes null and undefined, Awaited "
-    "unwraps Promises but does not catch rejection, and Parameters, ReturnType, "
-    "ConstructorParameters, InstanceType, Extract, Exclude, Uppercase, Lowercase, "
-    "Capitalize and Uncapitalize do not sanitize runtime values."
+    "- Before a TypeScript verdict, apply the utility-type reference: Pick/Omit select/drop fields; "
+    "Partial/Required make all properties optional/required; Readonly never freezes objects; "
+    "Record is not an allowlist; NonNullable removes only null/undefined; Awaited unwraps, never catches rejection.\n"
+    "- Parameters, ReturnType, ConstructorParameters, InstanceType, Extract, Exclude, Uppercase, "
+    "Lowercase, Capitalize and Uncapitalize never sanitize runtime values."
 )
 
 
@@ -435,14 +433,11 @@ def assess_source(root: Path, finding: dict, review: dict | None = None) -> dict
             "For nginx, read includes and the active server. For Dockerfiles, read "
             "the stages and the final image. For a non-literal pattern, read the "
             "values that reach it and their bounds.",
-            "Write source_review.reason for a non-developer: at most 2 sentences "
-            "and 400 characters, saying what was flagged and what the review "
-            "established. Do not put the file path or line number in that text. "
-            "Put the trace, every CVE and CWE GitLab named, input_origin, "
-            "finding_analysis, reachability_analysis, and reviewed_files entries "
-            "with path and assessment. Do not send sha256; the server hashes "
-            "each path. Do not invent a patch or dismiss "
-            "the finding.",
+            "source_review.reason: what was flagged and established, in <=2 plain sentences "
+            "and <=400 characters. No path or line number.",
+            "Include the trace, every GitLab CVE/CWE, input_origin, finding_analysis, "
+            "reachability_analysis and reviewed_files:{path,assessment} entries. "
+            "Omit sha256; the server hashes files. Do not invent patches or dismiss findings.",
             *(
                 (TYPESCRIPT_UTILITY_REVIEW,)
                 if "typescript" in source_languages(str(location.get("file") or ""))
