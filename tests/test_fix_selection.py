@@ -897,7 +897,7 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     assert inventory["skills"] == [duo_skill.relative_to(tmp_path).as_posix()]
     assert inventory["agents"] == [agent.relative_to(tmp_path).as_posix()]
     assert rule_text not in str(first)
-    assert next_step["status"] == prepare.return_value["status"]
+    assert next_step["status"] == "AWAITING_HUMAN"
     prepare.assert_called_once()
     assert allowed == apply.return_value
     assert stale["status"] == REVIEW_REQUIRED
@@ -2056,39 +2056,30 @@ def test_native_startup_interruption_closes_owned_window_and_releases_selection(
 def test_native_packages_require_real_reviews_before_opening_selection(
     tmp_path, monkeypatch, caplog
 ):
-    """A missing AI review must request evidence rather than strand approved choices."""
+    """A missing AI review opens native selection and defers package execution."""
     # Arrange
     engine = _engine(tmp_path)
     engine.state.findings[0]["proposedFix"]["major_upgrade"] = True
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
-    opened = AsyncMock()
-    monkeypatch.setattr(server.desktop_approval, "open_dialog", opened)
+    opened = AsyncMock(
+        return_value={
+            "status": "AWAITING_HUMAN",
+            "request_id": "native-review-gate",
+        }
+    )
+    monkeypatch.setattr(server, "_open_fix_selection", opened)
 
     # Act
     result = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
 
     # Assert
-    assert result["status"] == "PACKAGE_REVIEW_REQUIRED"
+    assert result["status"] == "AWAITING_HUMAN"
     assert "next_tool" not in result
-    assert {item["finding_id"] for item in result["required_reviews"]} == {"one", "two"}
-    (checklist,) = result["shared_review_reasons"].values()
-    assert "complete official package documentation" in checklist
-    assert "review.license" in checklist
-    for item in result["required_reviews"]:
-        assert "reason" not in item
-        assert result["shared_review_reasons"][item["reason_ref"]] == checklist
-        if item["finding_id"] == "one":
-            assert item["plan"]["major_upgrade"] is True
-    assert (
-        sum("needs exact-target evidence" in row.message for row in caplog.records) == 1
-    )
-    assert "package_reviews keyed by finding ID" in result["message"]
-    assert "Do not call qualify_package_update now" in result["message"]
-    assert "Do not invent evidence" in result["message"]
-    opened.assert_not_called()
-    assert not engine.state.fix_selection
-    assert not engine.state.changes
+    opened.assert_awaited_once()
+    prepared = opened.await_args.args[4]
+    assert prepared["status"] == "PACKAGE_REVIEW_REQUIRED"
+    assert prepared["reviews"] == {}
 
 
 def test_native_shutdown_waits_for_its_owned_package_worker(tmp_path, monkeypatch):

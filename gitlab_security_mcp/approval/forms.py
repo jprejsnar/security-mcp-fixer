@@ -297,6 +297,34 @@ async def _finish_desktop_fix_selection(
             else {}
         )
         chosen = _checked(candidates, values)
+        if prepared.get("status") == "PACKAGE_REVIEW_REQUIRED":
+            ids = [item["id"] for item in chosen]
+            result = await mcp_server.asyncio.to_thread(
+                selected.record_fix_selection,
+                candidates,
+                ids,
+                "APPROVED" if ids else "SKIPPED",
+                "" if ids else "The human did not approve any package updates.",
+                request_id=request_id,
+                presentation="WINDOWS_DIALOG",
+            )
+            if ids:
+                owner_state.fix_selection["package_execution"] = {
+                    "status": "PACKAGE_REVIEW_REQUIRED",
+                    "selected_ids": ids,
+                    "required_reviews": [
+                        row
+                        for row in prepared["required_reviews"]
+                        if row["finding_id"] in ids
+                    ],
+                }
+                selected._remember()
+            mcp_server.logger.info(
+                mcp_server._LOG_FIX_SELECTION_FINISHED,
+                result["status"],
+                len(result.get("selected_ids", [])),
+            )
+            return
         if any(
             prepared["reviews"].get(item["id"], {}).get("blocked_reason")
             for item in chosen

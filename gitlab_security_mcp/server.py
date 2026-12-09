@@ -1434,6 +1434,7 @@ _UNKNOWN_FINDING_CATEGORY = "unknown"
 _CATEGORY_DEPENDENCY_SCANNING = "dependency_scanning"
 _TOOL_SELECT_PACKAGE_VERSION = "select_package_version"
 _TOOL_SELECT_SECURITY_FIXES = "select_security_fixes"
+_STATUS_PACKAGE_REVIEW_REQUIRED = "PACKAGE_REVIEW_REQUIRED"
 _TOOL_GENERATE_LOCAL_REPORT = "generate_local_report"
 _DECISION_CHANGE_REQUIRED = "CHANGE_REQUIRED"
 _SELECTED_PLAN_RECEIPTS = frozenset({"qualifiers", "release_selection"})
@@ -1904,6 +1905,24 @@ async def select_security_fixes(
             guardrails=reviewed_guardrails,
         )
         if prepared["status"] != "READY":
+            if prepared["status"] == _STATUS_PACKAGE_REVIEW_REQUIRED:
+                prepared = {
+                    "status": _STATUS_PACKAGE_REVIEW_REQUIRED,
+                    "required_reviews": prepared.get("required_reviews") or [],
+                    "reviews": {},
+                    "warnings": {},
+                    "all_blocked": False,
+                    "tree": {},
+                    "guardrails": reviewed_guardrails,
+                }
+                result = await _open_fix_selection(
+                    ctx,
+                    selected,
+                    candidates,
+                    schema,
+                    prepared,
+                )
+                return _native_selection_handoff(result, selected)
             if job == JOB_PACKAGES and not selected.state.fix_selection:
                 prepared["defer_package_updates"] = _DEFER_PACKAGE_UPDATES_GUIDANCE
             return prepared

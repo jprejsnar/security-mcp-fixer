@@ -4,6 +4,13 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-08
 
+Shortened the README while preserving architecture diagrams and detailed
+descriptions of all seven security-remediation jobs.
+
+Native Windows package selection now opens when package reviews are still required.
+Human selections are preserved and package execution remains deferred until the
+server receives the exact target reviews.
+
 Rebuilt the Windows release artifacts with the patched 2026-12-08 checkout
 and refreshed the progress extension fallback package for that release.
 
