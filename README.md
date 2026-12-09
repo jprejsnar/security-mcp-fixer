@@ -75,7 +75,7 @@ flowchart TD
 |---|---|---|
 | **1. Pre-checks** | Verifies Git safety, the checkout, the configured branch, and required tools before any remediation starts. Creates or reuses today's `security-fixes-YYYY-MM-DD` branch when appropriate. | Server performs checks and branch preparation. A dirty or unsafe worktree blocks edits until it is resolved. |
 | **2. Download findings** | Retrieves active GitLab vulnerability findings, normalizes them, and separates package findings from source/config findings. | Server reads GitLab and retains full finding records locally. The human or host does not invent findings. |
-| **3. Package updates** | Qualifies exact package targets and shows every eligible package choice as an unchecked native or MCP form. | Human selects updates. Server qualifies, edits, resolves dependencies, and validates selected package batches. Unit/integration tests remain out of package validation. |
+| **3. Package updates** | Shows eligible updates for unchecked approval after exact-target review. If Windows needs more review evidence, it opens a shortlist first. | Host reviews requested targets. Human approves reviewed updates. Server edits, resolves dependencies, and validates the approved batch without running unit or integration tests. |
 | **4. False-positive review** | Groups candidate false positives and asks for independent, evidence-backed approval. | Human checks only findings to dismiss. Server submits only checked entries and verifies persisted GitLab `DISMISSED` / `FALSE_POSITIVE` state. |
 | **5. Source and config fixes** | Shows unchecked GitLab source/config findings after package and false-positive work. | Human selects findings. Host AI applies selected source patches. Server records outcomes, validation, and unresolved work. |
 | **6. Optional deep-dive audit** | Asks Yes/No before scanning additional source. A Yes run generates a coverage-checked report, then an unchecked finding-fix form. | Human consents and selects audit fixes. Host AI supplies reproduced defects and tests/checks. Server keeps report and coverage evidence. |
@@ -90,10 +90,6 @@ manager evidence. Major updates require caller/API review. Unit and integration
 tests are not substituted for package build and resolution validation. Source
 findings require a cited source window and an explicit host review.
 
-The Windows package/source dialogs have no selection deadline. Opening the
-dialog is not approval. A package window can open while review evidence is still
-pending; package execution stays deferred until exact-target reviews are ready.
-
 ## Native Windows selection
 
 The native dialog implementation is in
@@ -101,10 +97,17 @@ The native dialog implementation is in
 Selection handoffs are in
 [gitlab_security_mcp/approval/forms.py](gitlab_security_mcp/approval/forms.py).
 
-Every checkbox starts unchecked. Cancel or close changes nothing. Selection
-completion starts only server-owned package or configuration work. Source fixes
-remain for the host AI. Native startup failures are saved to run state and do
-not authorize edits.
+Every checkbox starts unchecked, and the dialogs have no selection deadline.
+If Job 3 starts with a shortlist, submitting it authorizes no edits. The host
+waits on the returned `next_tool` and receives the missing reviews for just
+those choices in the same turn. It then submits those reviews to open final
+approval; no chat message is needed between dialogs. Canceling or leaving the
+shortlist empty moves on to false-positive review without package edits. The
+host can also defer the shortlist if it cannot complete the reviews.
+
+Final approval shows the reviewed risks before authorizing server-owned package
+or configuration work. Source fixes remain for the host AI. Native startup
+failures are saved to run state and do not authorize edits.
 
 ## Architecture
 

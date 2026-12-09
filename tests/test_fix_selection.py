@@ -2055,33 +2055,147 @@ def test_native_startup_interruption_closes_owned_window_and_releases_selection(
     assert not server._desktop_fix_selection_tasks
 
 
-def test_native_packages_require_real_reviews_before_opening_selection(
-    tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("outcome", ["approve", "cancel", "empty", "defer"])
+def test_native_shortlist_continues_job_three_without_another_chat_message(
+    tmp_path, monkeypatch, outcome
 ):
-    """A missing AI review opens native selection and defers package execution."""
+    """Wait for the shortlist, deliver exact review work, and require final consent."""
     # Arrange
-    engine = _engine(tmp_path)
-    engine.state.findings[0]["proposedFix"]["major_upgrade"] = True
-    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    for candidate in engine.fix_selection_candidates()["candidates"]:
+        engine._finding(candidate["id"])["proposedFix"]["manager"] = "npm"
     monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
-    opened = AsyncMock(
-        return_value={
-            "status": "AWAITING_HUMAN",
-            "request_id": "native-review-gate",
-        }
+    ctx = _context(supported=False)
+    root = str(tmp_path)
+    resume = (
+        AsyncMock()
+        if outcome == "approve"
+        else AsyncMock(wraps=server._resume_desktop_workflow)
     )
-    monkeypatch.setattr(server, "_open_fix_selection", opened)
+    monkeypatch.setattr(server, "_resume_desktop_workflow", resume)
+    false_positives = AsyncMock(return_value={"status": "AWAITING_HUMAN"})
+    monkeypatch.setattr(server, "submit_false_positive_approvals", false_positives)
+    first = Mock(close=AsyncMock())
+    final = Mock(close=AsyncMock())
+    opened = AsyncMock(side_effect=[first, final])
+    monkeypatch.setattr(server.desktop_approval, "open_dialog", opened)
+    execute = Mock(return_value={"status": "COMPLETED"})
+    monkeypatch.setattr(engine, "execute_selected_package_updates", execute)
+    evidence = {"one": {"documentation": {"summary": "Reviewed exact trial target"}}}
+    reviewed = {
+        "status": "READY",
+        "reviews": {
+            "one": {
+                "validation_mode": "build_only",
+                "compatibility_limitations": "Unknown transitive runtime callers.",
+            }
+        },
+        "tree": {},
+    }
+
+    async def exercise():
+        """Drive the registered MCP handoff while both window responses are gated."""
+        shortlist_ready = asyncio.Event()
+        approval_ready = asyncio.Event()
+
+        async def shortlist_response():
+            """Release the first window only after the host starts waiting."""
+            await shortlist_ready.wait()
+            return {
+                "action": "cancel" if outcome == "cancel" else "accept",
+                "content": {"finding_0": outcome != "empty"},
+            }
+
+        async def approval_response():
+            """Keep edits unauthorized until the final approval is submitted."""
+            await approval_ready.wait()
+            return {"action": "accept", "content": {"finding_0": True}}
+
+        first.wait = shortlist_response
+        final.wait = approval_response
+        opening = await server.select_security_fixes(ctx, root)
+        assert opening["status"] == "AWAITING_HUMAN"
+        assert opening["message"].startswith(
+            server.approval_forms._SHORTLIST_OPEN_MESSAGE
+        )
+        assert opening["next_tool"] == "choose_software_audit_action"
+        handoff = asyncio.create_task(server.choose_software_audit_action(ctx, root))
+        await asyncio.sleep(0)
+        assert not handoff.done()
+        shortlist_ready.set()
+        review_request = await asyncio.wait_for(handoff, 5)
+        execute.assert_not_called()
+        if outcome in {"cancel", "empty"}:
+            assert review_request["status"] == "AWAITING_HUMAN"
+            return
+
+        assert review_request["status"] == "PACKAGE_REVIEW_REQUIRED"
+        assert review_request["repo_root"] == root
+        assert review_request["next_tool"] == "select_security_fixes"
+        (required,) = review_request["required_reviews"]
+        assert required["finding_id"] == "one"
+        assert review_request["shared_review_reasons"][required["reason_ref"]]
+        assert review_request["shared_manager_documentation"][
+            required["manager_docs_ref"]
+        ]
+        assert not engine.state.fix_selection["approved_findings"]
+        assert (
+            server.apply_minimal_fix("one", root)["status"] == "FIX_APPROVAL_REQUIRED"
+        )
+        if outcome == "defer":
+            await server.complete_security_run(ctx, root, defer_package_updates=True)
+            return
+
+        retry = await server.select_security_fixes(ctx, root)
+        assert retry["status"] == "PACKAGE_REVIEW_REQUIRED"
+        assert [row["finding_id"] for row in retry["required_reviews"]] == ["one"]
+        opened.assert_awaited_once()
+
+        prep = Mock(return_value=reviewed)
+        monkeypatch.setattr(engine, "prepare_package_updates", prep)
+        approval = await server.select_security_fixes(
+            ctx, root, package_reviews=evidence
+        )
+        task = server._desktop_fix_selection_tasks[approval["request_id"]]
+        assert approval["next_tool"] == "choose_software_audit_action"
+        candidates, submitted = prep.call_args.args
+        assert [candidate["id"] for candidate in candidates] == ["one"]
+        assert submitted == evidence
+        fields = opened.call_args.args[1]
+        assert list(fields) == ["finding_0"]
+        assert fields["finding_0"]["default"] is False
+        assert (
+            reviewed["reviews"]["one"]["compatibility_limitations"]
+            in fields["finding_0"]["description"]
+        )
+        execute.assert_not_called()
+        approval_ready.set()
+        await asyncio.wait_for(task, 5)
 
     # Act
-    result = asyncio.run(server.select_security_fixes(_context(), str(tmp_path)))
+    asyncio.run(exercise())
 
     # Assert
-    assert result["status"] == "AWAITING_HUMAN"
-    assert "next_tool" not in result
-    opened.assert_awaited_once()
-    prepared = opened.await_args.args[4]
-    assert prepared["status"] == "PACKAGE_REVIEW_REQUIRED"
-    assert prepared["reviews"] == {}
+    first.close.assert_awaited_once()
+    assert (
+        opened.await_args_list[0].kwargs["submit_label"]
+        == server.approval_forms._SHORTLIST_SUBMIT_LABEL
+    )
+    if outcome == "approve":
+        execute.assert_called_once()
+        assert engine.state.fix_selection["selected_ids"] == ["one"]
+        resume.assert_awaited_once()
+        final.close.assert_awaited_once()
+    else:
+        opened.assert_awaited_once()
+        execute.assert_not_called()
+        assert engine.state.workflow["current"] == workflow.JOB_FALSE_POSITIVES
+        assert engine.state.workflow["package_selection"]["candidate_ids"] == [
+            "one",
+            "two",
+        ]
+        assert engine.state.workflow["package_selection"]["selected_ids"] == []
+        false_positives.assert_awaited()
 
 
 def test_native_shutdown_waits_for_its_owned_package_worker(tmp_path, monkeypatch):

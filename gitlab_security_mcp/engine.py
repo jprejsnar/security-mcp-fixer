@@ -206,9 +206,7 @@ _REUSED_PACKAGE_EDIT_DETAIL = (
     "package commands rerun. Final validation is still required."
 )
 _STATUS_PACKAGE_DEFERRAL_UNAVAILABLE = "PACKAGE_DEFERRAL_UNAVAILABLE"
-_PACKAGE_DEFERRAL_UNAVAILABLE_REASON = (
-    "Only job 3 with no existing package selection can be deferred."
-)
+_PACKAGE_DEFERRAL_UNAVAILABLE_REASON = "Only job 3 without a pending approval window or an approved selection can be deferred."
 _PACKAGE_DEFERRAL_REASON = (
     "Unapproved package updates were deferred and remain unresolved."
 )
@@ -1028,6 +1026,7 @@ class Engine:
         request_id: str | None = None,
         presentation: str = "HOST_FORM",
         guardrails: tuple[tuple[str, ...], str | None] | None = None,
+        package_review_request: dict | None = None,
     ) -> dict:
         """Record only host-form selections against an unchanged candidate snapshot."""
         from gitlab_security_mcp.session.fix_selection import (
@@ -1043,6 +1042,7 @@ class Engine:
             request_id=request_id,
             presentation=presentation,
             guardrails=guardrails,
+            package_review_request=package_review_request,
         )
 
     @_serialized

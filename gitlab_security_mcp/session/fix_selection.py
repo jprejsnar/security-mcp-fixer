@@ -33,6 +33,7 @@ from gitlab_security_mcp.util import log_unexpected, utc_now_iso
 from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
 
 _SELECTION_WAITING = frozenset({"REQUESTED", "AWAITING_HUMAN"})
+PACKAGE_SHORTLISTED = "PACKAGE_SHORTLISTED"
 _LOG_PACKAGE_REVIEWS_MISSING_OR_MISMATCHED = (
     "Package review preparation needs exact-target evidence for %s finding(s)"
 )
@@ -169,6 +170,9 @@ def fix_selection_candidates(self) -> dict:
                 },
             }
         )
+    shortlist = self.state.fix_selection.get("shortlisted_ids")
+    if shortlist is not None:
+        candidates = [item for item in candidates if item["id"] in shortlist]
     return {"status": "OK", "candidates": candidates}
 
 
@@ -256,10 +260,13 @@ def pending_fix_selection(self, request_id: str) -> dict:
 
 
 def defer_package_updates(self) -> dict:
-    """Close a package job that has no selection without authorizing edits."""
+    """Close a package job that has no approval without authorizing edits."""
     from gitlab_security_mcp import engine as engine_module
 
-    if self.state.workflow.get("current") != JOB_PACKAGES or self.state.fix_selection:
+    selection = self.state.fix_selection
+    if self.state.workflow.get("current") != JOB_PACKAGES or (
+        selection and selection.get("status") != PACKAGE_SHORTLISTED
+    ):
         return {
             "status": engine_module._STATUS_PACKAGE_DEFERRAL_UNAVAILABLE,
             "reason": engine_module._PACKAGE_DEFERRAL_UNAVAILABLE_REASON,
@@ -282,6 +289,7 @@ def record_fix_selection(
     request_id: str | None = None,
     presentation: str = "HOST_FORM",
     guardrails: tuple[tuple[str, ...], str | None] | None = None,
+    package_review_request: dict | None = None,
 ) -> dict:
     """Record only host-form selections against an unchanged candidate snapshot."""
     from gitlab_security_mcp import engine as engine_module
@@ -337,19 +345,33 @@ def record_fix_selection(
     approved = {
         item["id"]: item["identity"]
         for item in candidates
-        if item["id"] in selected_ids
+        if status != PACKAGE_SHORTLISTED and item["id"] in selected_ids
     }
+    shortlist = (
+        selected_ids
+        if status == PACKAGE_SHORTLISTED
+        else previous.get("shortlisted_ids")
+    )
+    candidate_ids = (
+        previous["candidate_ids"]
+        if previous.get("shortlisted_ids") is not None
+        else [item["id"] for item in candidates]
+    )
     if status == "REQUESTED" and guardrails is not None:
         self._reviewed_project_guardrails = guardrails
     self.state.fix_selection = {
         "request_id": uuid4().hex if status == "REQUESTED" else request_id,
         "status": status,
         "presentation": presentation,
-        "candidate_ids": [item["id"] for item in candidates],
-        "selected_ids": selected_ids,
+        "candidate_ids": candidate_ids,
+        "selected_ids": [] if status == PACKAGE_SHORTLISTED else selected_ids,
         "approved_findings": approved,
         "reason": reason,
     }
+    if shortlist is not None:
+        self.state.fix_selection["shortlisted_ids"] = shortlist
+    if package_review_request is not None:
+        self.state.fix_selection["package_review_request"] = package_review_request
     if (
         status == "APPROVED"
         and presentation == "WINDOWS_DIALOG"
@@ -373,13 +395,11 @@ def record_fix_selection(
         "status": status,
         "created": status == "REQUESTED",
         "request_id": self.state.fix_selection["request_id"],
-        "selected_ids": selected_ids,
+        "selected_ids": self.state.fix_selection["selected_ids"],
         "server_execution_queued": "package_execution" in self.state.fix_selection,
-        "skipped_ids": [
-            item["id"] for item in candidates if item["id"] not in approved
-        ],
+        "skipped_ids": [item for item in candidate_ids if item not in approved],
         "reason": reason,
-        **_recorded_handoff(self, status, selected_ids),
+        **_recorded_handoff(self, status, self.state.fix_selection["selected_ids"]),
     }
 
 

@@ -2,6 +2,14 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md).
 
+## 2026-12-09
+
+Fixed the Windows Job 3 handoff: a shortlist now returns only its required
+package reviews to the waiting host instead of stalling after submission.
+Reviewed updates require final unchecked approval. Canceling, submitting an
+empty shortlist, or deferring incomplete reviews continues to false-positive
+review without authorizing package edits.
+
 ## 2026-12-08
 
 The final remediation report is returned once, as the tool text. Audit tool

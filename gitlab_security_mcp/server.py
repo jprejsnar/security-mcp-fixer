@@ -88,6 +88,7 @@ from gitlab_security_mcp.review.source_findings import (
     SourceReview,
     cited_lines,
 )
+from gitlab_security_mcp.session.fix_selection import PACKAGE_SHORTLISTED
 from gitlab_security_mcp.state import REPORT_GENERATED
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
@@ -373,7 +374,8 @@ Finding review and approval
 - Never poll AWAITING_HUMAN. If next_tool is a waiting call, call it once and wait.
   After select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, call
   choose_software_audit_action(repo_root only) now. Follow its handoff in this turn:
-  background work cannot start a host audit. While waiting, do not edit, validate,
+  it may return exact-target package reviews to complete before final approval.
+  Background work cannot start a host audit. While waiting, do not edit, validate,
   complete, reopen approved selections or repeat server-owned work.
 - After package validation, false-positive approval precedes source selection.
   Only the human form dismisses findings and records its displayed reason in GitLab's audit.
@@ -391,9 +393,11 @@ Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
   test and installed-dependency callers/APIs. Block incompatibility or unproven safety,
   except the limited build_only trial below. For npm transitive majors, cite callers
   in this checkout's node_modules, not extracted copies.
-- Submit select_security_fixes(package_reviews keyed by finding ID) for every proposed
-  package update, using the plans, never an empty checklist request. The unchecked form
-  needs all reviews. For PROJECT_GUARDRAILS_REQUIRED, read the listed checkout rules;
+- Submit select_security_fixes(package_reviews keyed by finding ID) using the exact plans.
+  Windows may first ask the human to shortlist updates without authorizing edits.
+  Follow PACKAGE_REVIEW_REQUIRED in the same turn: review only the returned findings
+  and call select_security_fixes again. The final unchecked approval shows eligible
+  choices and warnings. For PROJECT_GUARDRAILS_REQUIRED, read the listed checkout rules;
   resend and retain project_guardrails_receipt for that selection. Retry only requested
   findings. Include every manager_documentation URL in documentation.sources and the
   strategy in documentation.summary.
@@ -433,7 +437,7 @@ Execution and validation
   success. Investigate failing baselines. Never change source, tests or check scripts
   or weaken code/tests to pass.
 - Call complete_security_run after each approved batch, even when all findings are blocked
-  or none selected. If review cannot finish before selection, call it with
+  or none selected. If review cannot finish before final approval, call it with
   defer_package_updates=true; report blockers and continue to job 4. Reading false-positive
   candidates neither opens approval nor finishes the run.
 - Job 5 may apply selected documented Dockerfile, nginx or GitLab CI line fixes.
@@ -1755,11 +1759,48 @@ _DEFER_PACKAGE_UPDATES_GUIDANCE = (
     "complete_security_run with defer_package_updates=true and the same repo_root "
     "to leave unapproved updates unresolved and continue to false-positive approval."
 )
+_PACKAGE_APPROVAL_REQUIRED = "PACKAGE_APPROVAL_REQUIRED"
+_PACKAGE_APPROVAL_MESSAGE = (
+    "The shortlisted packages have no outstanding review requests. Call select_security_fixes "
+    "with the same checkout to show the reviewed approval window. Do not edit before approval."
+)
 _NATIVE_SELECTION_HANDOFF_MESSAGE = (
     "- Stay in this turn: call choose_software_audit_action once with repo_root only. "
-    "Wait for native work and follow the source/audit handoff as host AI.\n"
+    "Wait for native work and follow the package review, source or audit handoff as host AI.\n"
     "- Do not poll, reopen selection, restart MCP or start another run."
 )
+
+
+def _package_review_handoff(
+    selected: Engine, prepared: dict, shortlisted_ids: list[str] | None = None
+) -> dict:
+    """Return only the actionable review evidence, not internal execution data."""
+    rows = [
+        row
+        for row in prepared.get("required_reviews", [])
+        if shortlisted_ids is None or row["finding_id"] in shortlisted_ids
+    ]
+    result = {
+        "status": _STATUS_PACKAGE_REVIEW_REQUIRED
+        if rows
+        else _PACKAGE_APPROVAL_REQUIRED,
+        "repo_root": str(selected.repo_root),
+        "next_tool": _TOOL_SELECT_SECURITY_FIXES,
+        "defer_package_updates": _DEFER_PACKAGE_UPDATES_GUIDANCE,
+        "message": prepared["message"] if rows else _PACKAGE_APPROVAL_MESSAGE,
+    }
+    if rows:
+        result["required_reviews"] = rows
+        for key, reference in (
+            ("shared_review_reasons", "reason_ref"),
+            ("shared_manager_documentation", "manager_docs_ref"),
+        ):
+            refs = {row[reference] for row in rows if reference in row}
+            if refs:
+                result[key] = {
+                    ref: value for ref, value in prepared[key].items() if ref in refs
+                }
+    return result
 
 
 # These categories need the host AI's source review; others are decided on the server.
@@ -1906,21 +1947,17 @@ async def select_security_fixes(
         )
         if prepared["status"] != "READY":
             if prepared["status"] == _STATUS_PACKAGE_REVIEW_REQUIRED:
-                prepared = {
-                    "status": _STATUS_PACKAGE_REVIEW_REQUIRED,
-                    "required_reviews": prepared.get("required_reviews") or [],
-                    "reviews": {},
-                    "warnings": {},
-                    "all_blocked": False,
-                    "tree": {},
-                    "guardrails": reviewed_guardrails,
-                }
+                if (
+                    job != JOB_PACKAGES
+                    or selected.state.fix_selection.get("status") == PACKAGE_SHORTLISTED
+                ):
+                    return _package_review_handoff(selected, prepared)
                 result = await _open_fix_selection(
                     ctx,
                     selected,
                     candidates,
                     schema,
-                    prepared,
+                    {**prepared, "reviews": {}, "guardrails": reviewed_guardrails},
                 )
                 return _native_selection_handoff(result, selected)
             if job == JOB_PACKAGES and not selected.state.fix_selection:
@@ -2403,7 +2440,7 @@ async def complete_security_run(
     progress: dict[str, Any] | None = None,
     defer_package_updates: bool = False,
 ) -> CallToolResult | InputRequiredResult:
-    """Advance jobs; defer_package_updates leaves job 3 updates unresolved when no selection exists."""
+    """Advance jobs; defer_package_updates leaves unapproved job 3 updates unresolved."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
     if not selected.state.workflow and not defer_package_updates:
         return await _complete_legacy(ctx, repo_root)
@@ -2728,6 +2765,8 @@ async def _continue_workflow(
         }
     if job == JOB_PACKAGES:
         selection = state.fix_selection
+        if selection.get("status") == PACKAGE_SHORTLISTED:
+            return selection["package_review_request"]
         if not selection or selection.get("status") in {"REQUESTED", "AWAITING_HUMAN"}:
             return {
                 "status": "PACKAGE_SELECTION_REQUIRED",

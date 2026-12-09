@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, create_model
 from gitlab_security_mcp.approval import windows as desktop_approval
 from gitlab_security_mcp.dependencies.versions import is_major_upgrade
 from gitlab_security_mcp.engine import Engine
+from gitlab_security_mcp.session.fix_selection import PACKAGE_SHORTLISTED
 from gitlab_security_mcp.state import RunState
 
 _MODERN_ELICITATION_PROTOCOL = "2026-07-28"
@@ -36,6 +37,17 @@ _FORM_AUDIT_CONSENT = "audit_consent"
 _FORM_AUDIT_CHOICE = "audit_choice"
 _FORM_AUDIT_ITEMS = "audit_items"
 _LEGACY_FORM_REQUEST = "legacy"
+_SHORTLIST_DIALOG_MESSAGE = (
+    "Choose which package updates the host should review. All boxes start unchecked. "
+    "This does not authorize edits. After review, eligible choices will appear in a "
+    "separate approval window. Cancel or leave all boxes unchecked to skip package updates."
+)
+_SHORTLIST_SUBMIT_LABEL = "Review checked packages"
+_SHORTLIST_OPEN_MESSAGE = (
+    "The Windows package shortlist is open without timeout. No edits are authorized."
+)
+_NO_SHORTLISTED_PACKAGES = "The human did not shortlist any package updates."
+_LOG_PACKAGE_SHORTLIST = "Desktop package shortlist finished: %s; %s shortlisted."
 _MAJOR_UPDATE_WARNING_LABEL = "SEVERE WARNING: MAJOR UPDATE"
 _MAJOR_UPDATE_WARNING = (
     "Major-version change. After the update, you must rebuild production code "
@@ -297,33 +309,29 @@ async def _finish_desktop_fix_selection(
             else {}
         )
         chosen = _checked(candidates, values)
-        if prepared.get("status") == "PACKAGE_REVIEW_REQUIRED":
+        if prepared.get("status") == mcp_server._STATUS_PACKAGE_REVIEW_REQUIRED:
             ids = [item["id"] for item in chosen]
             result = await mcp_server.asyncio.to_thread(
                 selected.record_fix_selection,
                 candidates,
                 ids,
-                "APPROVED" if ids else "SKIPPED",
-                "" if ids else "The human did not approve any package updates.",
+                PACKAGE_SHORTLISTED if ids else "SKIPPED",
+                "" if ids else _NO_SHORTLISTED_PACKAGES,
                 request_id=request_id,
                 presentation="WINDOWS_DIALOG",
+                package_review_request=(
+                    mcp_server._package_review_handoff(selected, prepared, ids)
+                    if ids
+                    else None
+                ),
             )
-            if ids:
-                owner_state.fix_selection["package_execution"] = {
-                    "status": "PACKAGE_REVIEW_REQUIRED",
-                    "selected_ids": ids,
-                    "required_reviews": [
-                        row
-                        for row in prepared["required_reviews"]
-                        if row["finding_id"] in ids
-                    ],
-                }
-                selected._remember()
             mcp_server.logger.info(
-                mcp_server._LOG_FIX_SELECTION_FINISHED,
+                _LOG_PACKAGE_SHORTLIST,
                 result["status"],
-                len(result.get("selected_ids", [])),
+                len(ids) if result["status"] == PACKAGE_SHORTLISTED else 0,
             )
+            if result["status"] == "SKIPPED":
+                await mcp_server._resume_desktop_workflow(ctx, selected, owner_state)
             return
         if any(
             prepared["reviews"].get(item["id"], {}).get("blocked_reason")
@@ -447,6 +455,7 @@ async def _open_fix_selection(
     dialog = None
     task = None
     started = mcp_server.asyncio.Event()
+    shortlisting = prepared.get("status") == mcp_server._STATUS_PACKAGE_REVIEW_REQUIRED
     try:
         properties = schema.model_json_schema()["properties"]
         for index, item in enumerate(candidates):
@@ -485,12 +494,16 @@ async def _open_fix_selection(
                 if selected.state.workflow.get("current") == mcp_server.JOB_SOURCE
                 else ""
             )
-            + "Select only the package updates or scoped code fixes you authorize. All boxes start unchecked. "
-            "Review current/proposed versions, file scope, risk and acceptance requirements. "
-            "There is no selection deadline. Cancel or close authorizes nothing. "
-            "After submission, the server applies checked package updates and documented Dockerfile, nginx or GitLab CI line fixes, "
-            "then runs production builds/dependency checks, never unit/integration tests. "
-            "Keep the server running; no second continue request is needed for these. Other source-code fixes still require your IDE agent.",
+            + (
+                _SHORTLIST_DIALOG_MESSAGE
+                if shortlisting
+                else "Select only the package updates or scoped code fixes you authorize. All boxes start unchecked. "
+                "Review current/proposed versions, file scope, risk and acceptance requirements. "
+                "There is no selection deadline. Cancel or close authorizes nothing. "
+                "After submission, the server applies checked package updates and documented Dockerfile, nginx or GitLab CI line fixes, "
+                "then runs production builds/dependency checks, never unit/integration tests. "
+                "Keep the server running; no second continue request is needed for these. Other source-code fixes still require your IDE agent."
+            ),
             properties,
             title=(
                 "GitLab security: choose package updates"
@@ -500,7 +513,9 @@ async def _open_fix_selection(
                 else "GitLab security: choose updates and code fixes"
             ),
             detail_header="Proposed change and decision details",
-            submit_label="Approve checked fixes",
+            submit_label=_SHORTLIST_SUBMIT_LABEL
+            if shortlisting
+            else "Approve checked fixes",
         )
         result = await mcp_server.asyncio.to_thread(
             selected.record_fix_selection,
@@ -531,7 +546,9 @@ async def _open_fix_selection(
                 for item in candidates
                 if prepared["reviews"].get(item["id"], {}).get("blocked_reason")
             ],
-            "message": "- Windows selection is open without timeout; this call is complete. Keep MCP running. "
+            "message": _SHORTLIST_OPEN_MESSAGE
+            if shortlisting
+            else "- Windows selection is open without timeout; this call is complete. Keep MCP running. "
             "Do not poll, reopen selection, start fixes or complete the run.\n"
             "- After submission the server qualifies, edits and validates checked packages; applies and validates "
             "checked documented Dockerfile, nginx or GitLab CI line fixes; saves reports and offers separate false-positive approvals.\n"
