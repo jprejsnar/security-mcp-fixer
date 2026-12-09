@@ -85,6 +85,10 @@ _WINDOWS_EDITOR_DRIVE_PATH = re.compile(r"^/[A-Za-z]:/")
 _LOG_USAGE_WITHOUT_CHECKOUT = (
     "Host model usage had no workspace path, so it was not stored for a checkout"
 )
+_LOG_RUN_MODEL_USAGE = "Run model usage %s"
+_HOST_USAGE_REPORTED = "HOST_RECEIPT_AVAILABLE"
+_HOST_USAGE_UNAVAILABLE = "HOST_RECEIPT_NOT_AVAILABLE"
+_HOST_USAGE_SCOPE = "latest_reported_host_turn"
 _LOG_MODEL_USAGE_HOOKS = "Could not install the host model-usage hook: %s"
 _LOG_UNSUPPORTED_USAGE_HOOK = (
     "Host model-usage hook was not installed because %s is not hook version %s"
@@ -422,6 +426,23 @@ def host_usage_for_log(root: Path | None = None) -> dict[str, int | None]:
     """Return one checkout's host counts, with nulls when that checkout has not reported."""
     usage = current_run_model_usage(root) or {}
     return {field: usage.get(field) for field in _COUNT_FIELDS}
+
+
+def log_run_model_usage(root: Path) -> None:
+    """Archive the latest attributed receipt, or explicitly mark missing counts."""
+    usage = current_run_model_usage(root) or {}
+    logger.info(
+        _LOG_RUN_MODEL_USAGE,
+        json.dumps(
+            {
+                "status": _HOST_USAGE_REPORTED if usage else _HOST_USAGE_UNAVAILABLE,
+                "scope": _HOST_USAGE_SCOPE,
+                **{field: usage.get(field) for field in _COUNT_FIELDS},
+                _RECORDED_AT: usage.get(_RECORDED_AT),
+            },
+            ensure_ascii=True,
+        ),
+    )
 
 
 def usage_root_from_arguments(arguments: object) -> Path | None:

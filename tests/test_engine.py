@@ -28,6 +28,11 @@ _PROGRESS_PRECHECK_PASSED = "PRECHECK_PASSED"
 _PROGRESS_PRECHECK_FAILED = "PRECHECK_FAILED"
 _PROGRESS_FAILED_STATE = "FAILED"
 _ROUTINE_PROGRESS_TOOL = "run_prechecks"
+_PACKAGE_QUALIFICATION_TOOL = "qualify_package_update"
+_PROGRESS_QUALIFIED = "QUALIFIED"
+_PROGRESS_ERROR = "ERROR"
+_TOOL_DISCOVERY_BYTES_MAX = 10_400
+_SERVER_INSTRUCTIONS_BYTES_MAX = 11_100
 _TOOLS_CALL_METHOD = "tools/call"
 
 
@@ -1514,7 +1519,9 @@ def test_mcp_progress_is_delivered_while_tool_is_running(monkeypatch):
             return await Tool.from_function(work).run({}, Context())
 
         context = SimpleNamespace(
-            method="tools/call", session=SimpleNamespace(report_progress=report)
+            method="tools/call",
+            meta=SimpleNamespace(progress_token="live"),
+            session=SimpleNamespace(report_progress=report),
         )
         return await server._progress_middleware(context, call_next)
 
@@ -1522,7 +1529,7 @@ def test_mcp_progress_is_delivered_while_tool_is_running(monkeypatch):
     result = asyncio.run(exercise())
 
     # Assert
-    assert result == {"status": "DONE", "progress_output": updates}
+    assert result == {"status": "DONE"}
     assert updates == ["Tests [##########..........] 1/2 tests (50%)"]
     assert progress_sink.get() is None
 
@@ -1808,12 +1815,18 @@ def test_package_selection_compacts_completed_verification_only(scenario, compac
 
 
 @pytest.mark.parametrize(
-    "status", [_PROGRESS_PRECHECK_PASSED, _PROGRESS_PRECHECK_FAILED]
+    "tool,status,failed",
+    [
+        (_ROUTINE_PROGRESS_TOOL, _PROGRESS_PRECHECK_PASSED, False),
+        (_ROUTINE_PROGRESS_TOOL, _PROGRESS_PRECHECK_FAILED, True),
+        (_PACKAGE_QUALIFICATION_TOOL, _PROGRESS_QUALIFIED, False),
+        (_PACKAGE_QUALIFICATION_TOOL, _PROGRESS_ERROR, True),
+    ],
 )
 def test_routine_progress_summary_preserves_live_updates_and_failed_diagnostics(
-    tmp_path, monkeypatch, status
+    tmp_path, monkeypatch, tool, status, failed
 ):
-    """Successful prechecks return a summary; failed ones retain evidence and fail the UI task."""
+    """Successful calls return a summary; failed calls retain evidence and fail the UI task."""
     # Arrange
     import asyncio
     from types import SimpleNamespace
@@ -1827,7 +1840,6 @@ def test_routine_progress_summary_preserves_live_updates_and_failed_diagnostics(
     messages = ["Checking DNS", "Inspecting checkout", "Finished prechecks"]
     delivered = []
     payload = {"status": status, "reason": "Checkout inspection result."}
-    failed = status == _PROGRESS_PRECHECK_FAILED
     root = tmp_path.resolve()
     engine = Engine(root, gitlab=Mock(), advisory=Mock())
     published = Mock()
@@ -1850,7 +1862,7 @@ def test_routine_progress_summary_preserves_live_updates_and_failed_diagnostics(
 
     context = SimpleNamespace(
         method=_TOOLS_CALL_METHOD,
-        params={"name": _ROUTINE_PROGRESS_TOOL, "arguments": {"repo_root": str(root)}},
+        params={"name": tool, "arguments": {"repo_root": str(root)}},
         session=SimpleNamespace(report_progress=report),
     )
 
@@ -4686,7 +4698,7 @@ def test_mcp_discovery_catalog_stays_within_context_budget():
     # Arrange
     import asyncio
 
-    from gitlab_security_mcp.server import mcp
+    from gitlab_security_mcp.server import INSTRUCTIONS, mcp
 
     # Act
     tools = asyncio.run(mcp.list_tools())
@@ -4696,10 +4708,12 @@ def test_mcp_discovery_catalog_stays_within_context_budget():
             for tool in tools
         ],
         ensure_ascii=False,
+        separators=(",", ":"),
     )
     # Assert
     assert "generate_local_report" not in {tool.name for tool in tools}
-    assert len(catalog) < 12_500
+    assert len(catalog.encode("utf-8")) <= _TOOL_DISCOVERY_BYTES_MAX
+    assert len(INSTRUCTIONS.encode("utf-8")) <= _SERVER_INSTRUCTIONS_BYTES_MAX
 
 
 def test_tool_schema_compaction_preserves_validation_and_explicit_titles():
@@ -4710,9 +4724,17 @@ def test_tool_schema_compaction_preserves_validation_and_explicit_titles():
     schema = {
         "title": "exampleArguments",
         "properties": {
-            "repo_root": {"title": "Repo Root", "type": "string"},
-            "choice": {"title": "Choose a finding", "enum": ["one", "two"]},
+            "repo_root": {
+                "title": "Repo Root",
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+            },
+            "choice": {
+                "title": "Choose a finding",
+                "anyOf": [{"$ref": "#/$defs/Choice"}, {"type": "null"}],
+            },
         },
+        "$defs": {"Choice": {"title": "Choice", "enum": ["one", "two"]}},
         "required": ["choice"],
     }
 
@@ -4722,9 +4744,10 @@ def test_tool_schema_compaction_preserves_validation_and_explicit_titles():
     # Assert
     assert compact == {
         "properties": {
-            "repo_root": {"type": "string"},
-            "choice": {"title": "Choose a finding", "enum": ["one", "two"]},
+            "repo_root": {"type": ["string", "null"], "default": None},
+            "choice": schema["properties"]["choice"],
         },
+        "$defs": {"Choice": {"enum": ["one", "two"]}},
         "required": ["choice"],
     }
     assert schema["title"] == "exampleArguments"

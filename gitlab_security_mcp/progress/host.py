@@ -20,7 +20,10 @@ _SUMMARY_PROGRESS_BY_TOOL = {
     "pull_main_twice": {"PULLS_SUCCEEDED"},
     "create_security_branch": {"BRANCH_CREATED"},
     "list_security_findings": {"OK"},
-    "select_security_fixes": {"SKIPPED"},
+    "select_security_fixes": {"AWAITING_HUMAN", "SKIPPED"},
+    "qualify_package_update": {"QUALIFIED"},
+    "apply_minimal_fix": {"APPLIED"},
+    "run_validation_matrix": {"VALIDATION_COMPLETE"},
     "complete_security_run": {
         "PACKAGE_SELECTION_REQUIRED",
         "SOURCE_SELECTION_REQUIRED",
@@ -255,6 +258,8 @@ async def _progress_middleware(
             arguments=params.get("arguments"),
         )
         return recovery
+    arguments = params.get("arguments")
+    root = arguments.get("repo_root") if isinstance(arguments, dict) else None
     with mcp_server._progress_console_lock:
         mcp_server._progress_calls += 1
         name = (getattr(context, "params", None) or {}).get("name")
@@ -271,6 +276,10 @@ async def _progress_middleware(
         maxsize=mcp_server._MAX_QUEUED_PROGRESS_MESSAGES
     )
     transcript: deque[str] = mcp_server.deque(maxlen=mcp_server._TRANSCRIPT_LINES)
+    delivered: deque[str] = mcp_server.deque(maxlen=mcp_server._TRANSCRIPT_LINES)
+    progress_requested = (
+        getattr(getattr(context, "meta", None), "progress_token", None) is not None
+    )
     finished = mcp_server.threading.Event()
     editor_task = mcp_server.uuid4().hex
     latest = "Starting " + str(name or "MCP task")
@@ -279,8 +288,6 @@ async def _progress_middleware(
         """Resolve registered checkouts without constructing an engine for UI output."""
         from gitlab_security_mcp import server as mcp_server
 
-        arguments = (getattr(context, "params", None) or {}).get("arguments") or {}
-        root = arguments.get("repo_root")
         with mcp_server._registry_lock:
             selected = (
                 mcp_server._engines.get(mcp_server.Path(root).expanduser().resolve())
@@ -351,6 +358,8 @@ async def _progress_middleware(
             try:
                 sequence += 1
                 await context.session.report_progress(sequence, None, text)
+                if progress_requested:
+                    delivered.append(text[: mcp_server._TRANSCRIPT_CHARS])
             except (*mcp_server.PROGRESS_PUBLISH_FAILURES, mcp_server.MCPError):
                 mcp_server.logger.warning(
                     mcp_server._LOG_PROGRESS_SEND_FAILED, exc_info=True
@@ -485,7 +494,9 @@ async def _progress_middleware(
                 )
             )
         )
-        if (
+        if progress_requested and tool_outcome == mcp_server._PROGRESS_FINISHED:
+            output = [line for line in transcript if line not in delivered]
+        elif (
             (
                 name == mcp_server._TOOL_VERIFY_SECURITY_FINDING
                 and isinstance(payload, dict)
@@ -500,9 +511,9 @@ async def _progress_middleware(
             output = [transcript[-1]]
         else:
             output = list(transcript)
-        if isinstance(result, dict):
+        if output and isinstance(result, dict):
             result["progress_output"] = output
-        elif isinstance(result, mcp_server.CallToolResult):
+        elif output and isinstance(result, mcp_server.CallToolResult):
             if isinstance(result.structured_content, dict):
                 result.structured_content["progress_output"] = output
             result.content.insert(
@@ -514,8 +525,17 @@ async def _progress_middleware(
                 ),
             )
     if result is not None:
-        arguments = (getattr(context, "params", None) or {}).get("arguments")
-        mcp_server.log_ai_tokens(str(name or "tools/call"), result, arguments=arguments)
+        usage_root = None
+        if arguments is None or (isinstance(arguments, dict) and root is None):
+            with mcp_server._registry_lock:
+                if len(mcp_server._engines) == 1:
+                    usage_root = next(iter(mcp_server._engines))
+        mcp_server.log_ai_tokens(
+            str(name or "tools/call"),
+            result,
+            arguments=arguments,
+            usage_root=usage_root,
+        )
         archive = payload.get("log_archive") if isinstance(payload, dict) else None
         if (
             status == _COMPLETED_WORKFLOW_STATUS
@@ -524,7 +544,7 @@ async def _progress_middleware(
         ):
             refreshed = await mcp_server.asyncio.to_thread(
                 mcp_server._refresh_final_tool_archive,
-                arguments.get("repo_root") if isinstance(arguments, dict) else None,
+                root,
                 archive,
             )
             payload["log_archive"] = refreshed

@@ -906,8 +906,11 @@ def test_native_preparation_keeps_accepted_reviews_for_the_retry(
     assert "API-change analysis" in required["reason"]
     if retry_mode in {"checkout_changed", "target_changed"}:
         assert retried["status"] == "PACKAGE_REVIEW_REQUIRED"
-        (rejected,) = retried["required_reviews"]
-        assert rejected["finding_id"] == "bad"
+        rejected_by_id = {row["finding_id"]: row for row in retried["required_reviews"]}
+        assert set(rejected_by_id) == (
+            {"good", "bad"} if retry_mode == "checkout_changed" else {"bad"}
+        )
+        rejected = rejected_by_id["bad"]
         assert "stale or unknown" in rejected["reason"]
         assert "review_id" not in rejected
     elif retry_mode == "invalid_documentation":

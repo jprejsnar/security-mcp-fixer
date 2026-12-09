@@ -4,11 +4,28 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-09
 
+Rebuilt the Windows installer bundle and wheel with the audit fixes below.
+The Study Service archives showed NVD pacing dominating the slowest advisory
+batch. Concurrent NVD misses now share bounded requests through `cveIds`,
+without changing provider limits or treating failed lookups as clean evidence.
+Archives explicitly report whether host model usage was available at completion,
+and per-tool logs can attribute usage when only one checkout is open.
+
 Fixed the Windows Job 3 handoff: a shortlist now returns only its required
 package reviews to the waiting host instead of stalling after submission.
 Reviewed updates require final unchecked approval. Canceling, submitting an
 empty shortlist, or deferring incomplete reviews continues to false-positive
 review without authorizing package edits.
+
+Shortened static MCP instructions and tool discovery schemas. Routine package
+calls now return a single progress line on success, and status previews package
+outcomes rather than repeating full review and execution receipts. Live
+progress, failure diagnostics and full local evidence remain available.
+
+Successful replies now omit progress already sent live, and status clients can
+skip an unchanged snapshot using its revision. Package qualification can reuse
+a current receipt without resending the review; changed inputs still require
+fresh validation and the normal human approval.
 
 ## 2026-12-08
 

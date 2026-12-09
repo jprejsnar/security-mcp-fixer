@@ -295,6 +295,40 @@ archive under `~/softwareSecurityAuditReports/`. Typical files:
 | `lint-issues.json` | Lint findings |
 | `run-state.json` | Final run state |
 
+Concurrent NVD lookups share a small batch. Batches preserve per-CVE evidence,
+the shared API rate limit, and retry cooldowns. HTTP timing records identify
+NVD requests, and server diagnostics record the batch size, separately from
+the network duration. CPU, memory, and GC samples describe the server process,
+not compiler or build subprocesses.
+
+### AI context size
+
+Tool discovery advertises only the supported workflow, including recovery and
+approval tools. The legacy report endpoint still works by name but stays hidden.
+The server sends static instructions on initialization and keeps discovery
+schemas compact. Prompt caching is controlled by the editor and model provider;
+repeated tool listings are not evidence of cache hits.
+The final server log records the latest attributed host-turn usage or explicitly
+says the host receipt was unavailable at archive time. A receipt written after
+the archive closes remains in the editor's local usage store. Neither a missing
+receipt nor the server's payload estimates say what was billed.
+
+The local stdio server compacts JSON text without a proxy. Successful replies
+don't repeat progress already sent as notifications. If the editor didn't
+request notifications, routine package steps return their final line. Missed
+notifications and failure diagnostics remain available in the bounded transcript.
+
+Status shows recent package outcomes and a total. A client holding a status
+snapshot can pass its `status_revision` as `previous_revision` to get an
+`UNCHANGED` reply instead of another copy. Follow `next_tool` for outstanding
+work; request full audit context only to recover a lost audit.
+
+During manual package execution, omit `review` from `qualify_package_update`
+only to reuse an existing exact-target qualification. A changed checkout,
+target, or policy requires fresh evidence. New review input is validated in
+full. Reuse never grants human approval or replaces build and resolution checks.
+Full receipts remain in local run state and reports.
+
 ## Building and releasing
 
 ### Wheel

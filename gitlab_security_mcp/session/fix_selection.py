@@ -28,6 +28,7 @@ from gitlab_security_mcp.review.qualification import (
     PACKAGE_REVIEW_IDENTITY,
     review_major_upgrade,
 )
+from gitlab_security_mcp.session.packages import _require_current_qualification
 from gitlab_security_mcp.state import PackageReviewDraft
 from gitlab_security_mcp.util import log_unexpected, utc_now_iso
 from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
@@ -50,6 +51,10 @@ _UNCHANGED_REVIEW_DRAFT = (
     "No review fields changed. Correct the reported gaps before retrying."
 )
 _REVIEW_DRAFT_SNAPSHOT = "binding a package review draft to the checkout"
+_STALE_ACCEPTED_REVIEW = (
+    "The saved review no longer matches checkout or policy. Submit current evidence."
+)
+_CHECKING_SAVED_QUALIFICATION = "checking a saved package qualification"
 _SELECTION_AUTHORIZATION_MESSAGE = (
     "Only selected issues authorize remediation edits. Authorization is not proof of a safe fix. "
     "Skipped issues remain unresolved, not false positives. False-positive dismissal requires separate human approval."
@@ -533,6 +538,7 @@ def prepare_package_updates(
     license_required = self._license_review_required()
     drafts = self.state.package_review_drafts
     scope = guardrails if guardrails is not None else self._reviewed_project_guardrails
+    scope_record = [list(scope[0]), scope[1]] if scope is not None else None
     digest: str | None = None
     review_tree: dict[str, str] | None = None
     snapshot_failed = False
@@ -569,6 +575,7 @@ def prepare_package_updates(
             }
             continue
         review = reviews.get(finding_id)
+        accepted = None
         retry = {
             "finding_id": finding_id,
             "plan": engine_module._review_retry_plan(plan),
@@ -624,11 +631,24 @@ def prepare_package_updates(
                 )
                 continue
         elif not isinstance(review, dict):
-            stored = (finding.get("packageQualification") or {}).get(
-                "review"
-            ) or finding.get(engine_module._ACCEPTED_PACKAGE_REVIEW)
-            if isinstance(stored, dict):
-                review = stored
+            qualification = finding.get("packageQualification") or {}
+            stored = finding.get(engine_module._ACCEPTED_PACKAGE_REVIEW)
+            if (
+                isinstance(stored, dict)
+                and stored.get("plan") == plan
+                and stored.get("guardrails") == scope_record
+                and (tree_digest := checkout_digest()) is not None
+                and stored.get("tree_digest") == tree_digest
+            ):
+                accepted = stored
+                review = stored["review"]
+            elif qualification.get("status") == "QUALIFIED":
+                try:
+                    _require_current_qualification(self, plan, qualification)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    log_unexpected(exc, _CHECKING_SAVED_QUALIFICATION)
+                else:
+                    review = qualification["review"]
         if not isinstance(review, dict) or any(
             review.get(key) != plan.get(key) for key in PACKAGE_REVIEW_IDENTITY
         ):
@@ -636,6 +656,7 @@ def prepare_package_updates(
             missing_exact_review.append((retry, plan))
             continue
         try:
+            policy_sha256 = None
             if "blocked_reason" in review:
                 if (
                     not isinstance(review["blocked_reason"], str)
@@ -644,22 +665,25 @@ def prepare_package_updates(
                     raise ValueError(
                         engine_module._RAISE_A_BLOCKED_PACKAGE_REQUIRES_AN_EXPLICIT_EVIDENCE_BASED
                     )
-                prepared[item["id"]] = deepcopy(review)
-                finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
-                drafts.pop(finding_id, None)
-                continue
-            problems = engine_module._package_review_problems(
-                plan, review, license_required=license_required
-            )
-            try:
-                review_major_upgrade(self.repo_root, plan, review)
-            except ValueError as exc:
-                problems.append(str(exc))
-            if problems:
-                raise ValueError(engine_module._PROBLEM_SEPARATOR.join(problems))
-            policy = self._package_policy(plan, review)
-            self._require_package_version(plan)
-            warnings[item["id"]] = policy.get("warnings", [])
+            else:
+                problems = engine_module._package_review_problems(
+                    plan, review, license_required=license_required
+                )
+                try:
+                    review_major_upgrade(self.repo_root, plan, review)
+                except ValueError as exc:
+                    problems.append(str(exc))
+                if problems:
+                    raise ValueError(engine_module._PROBLEM_SEPARATOR.join(problems))
+                policy = self._package_policy(plan, review)
+                self._require_package_version(plan)
+                policy_sha256 = policy["policy_sha256"]
+                if (
+                    accepted is not None
+                    and accepted.get("policy_sha256") != policy_sha256
+                ):
+                    raise ValueError(_STALE_ACCEPTED_REVIEW)
+                warnings[item["id"]] = policy.get("warnings", [])
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             log_unexpected(exc, f"package review preparation {item['id']}")
             retry["reason"] = str(exc)
@@ -680,8 +704,14 @@ def prepare_package_updates(
         else:
             drafts.pop(finding_id, None)
             prepared[item["id"]] = deepcopy(review)
-            # A later retry may resend only the rejected reviews.
-            finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
+            if (snapshot_digest := checkout_digest()) is not None:
+                finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = {
+                    "review": deepcopy(review),
+                    "plan": deepcopy(plan),
+                    "tree_digest": snapshot_digest,
+                    "guardrails": scope_record,
+                    "policy_sha256": policy_sha256,
+                }
     if required:
         grouped = {}
         if missing_exact_review:

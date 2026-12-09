@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ from gitlab_security_mcp.util import (
     atomic_write_text,
     cross_process_lock,
     json_object,
+    log_concurrency,
     log_unexpected,
     read_bounded_response,
     redact,
@@ -93,6 +95,14 @@ _NVD_LOCK = threading.Lock()
 _nvd_next_at = 0.0
 _nvd_retry_until = 0.0
 _NVD_ATTEMPTS = 3
+_NVD_BATCH_LIMIT = 16
+_NVD_BATCH_WINDOW_SECONDS = 0.05
+_NVD_BATCH_KIND = "batch"
+_NVD_CVE_IDS_PARAMETER = "cveIds"
+_NVD_HTTP_OPERATION = "NvdCveLookup"
+_NVD_INVALID_BATCH = "NVD batch response does not map to the requested CVE IDs"
+_NVD_BATCH_FALLBACK = "reading NVD batch; retrying individually"
+_NVD_BATCH_REJECTED_STATUS = 400
 _MAX_NVD_RETRY_WAIT = 60.0
 _NVD_INTERVAL_WITH_KEY_SECONDS = 0.61
 _NVD_INTERVAL_WITHOUT_KEY_SECONDS = 6.1
@@ -317,6 +327,8 @@ class AdvisoryClient:
         self._active_lookups = 0
         self._cache_ready = threading.Condition(self._cache_lock)
         self._pending: set[str] = set()
+        self._nvd_batch_ready = threading.Condition()
+        self._nvd_batch: dict[str, Future[dict | None]] = {}
         self._validation_sites: ContextVar[set[str] | None] = ContextVar(
             "advisory_validation_sites", default=None
         )
@@ -668,43 +680,130 @@ class AdvisoryClient:
 
     def _nvd(self, cve: str, errors: list[str], sources: list[str]) -> dict | None:
         """Recover bounded transient NVD failures or explicitly retain the final error."""
-        headers = {"apiKey": self.nvd_api_key} if self.nvd_api_key else {}
+        cve = cve.upper()
+        self._record_site(NVD_CVE)
         try:
-            for attempt in range(_NVD_ATTEMPTS):
-                try:
-                    payload = self._get_json(
-                        NVD_CVE, params={"cveId": cve}, headers=headers
-                    )
-                    break
-                except httpx.HTTPError as exc:
-                    delay = _nvd_retry_delay(exc, attempt)
-                    if delay is not None:
-                        _extend_nvd_cooldown(delay)
-                        if delay > _MAX_NVD_RETRY_WAIT:
-                            raise httpx.RequestError(
-                                _RAISE_NVD_REQUESTED_A_1F_S_RETRY_AFTER_COOLDOWN.format(
-                                    delay
-                                )
-                            ) from exc
-                    if delay is None or attempt == _NVD_ATTEMPTS - 1:
-                        raise
-                    logger.warning(
-                        _LOG_NVD_TRANSIENT_REQUEST_FAILURE_RETRYING_ATTEMPT_OF,
-                        type(exc).__name__,
-                        exc,
-                        attempt + 2,
-                        _NVD_ATTEMPTS,
-                        exc_info=exc,
-                    )
+            record = self._cached_json(
+                f"{NVD_CVE}#{cve}", lambda: self._batched_nvd(cve)
+            )
+            if record is not None and not isinstance(record, dict):
+                raise ValueError(_NVD_INVALID_BATCH)
         except ADVISORY_READ_FAILURES as exc:
             log_unexpected(exc, f"NVD advisory read {cve}")
             errors.append(self._clean(f"nvd:{cve}: {exc}"))
             return None
-        vulnerabilities = (payload or {}).get("vulnerabilities") or []
-        if not vulnerabilities:
-            return None
-        sources.append(f"nvd:{cve}")
-        return vulnerabilities[0]
+        if record is not None:
+            sources.append(f"nvd:{cve}")
+        return record
+
+    def _batched_nvd(self, cve: str) -> dict | None:
+        """Gather concurrent cache misses; never wait for HTTP while holding the batch lock."""
+        ticket: Future[dict | None] = Future()
+        with self._nvd_batch_ready:
+            batch = self._nvd_batch
+            leader = not batch
+            batch[cve] = ticket
+            if len(batch) == _NVD_BATCH_LIMIT:
+                self._nvd_batch = {}
+                self._nvd_batch_ready.notify_all()
+            if leader:
+                self._nvd_batch_ready.wait_for(
+                    lambda: self._nvd_batch is not batch, _NVD_BATCH_WINDOW_SECONDS
+                )
+                if self._nvd_batch is batch:
+                    self._nvd_batch = {}
+        if not leader:
+            return ticket.result()
+        try:
+            records = self._nvd_batch_records(tuple(batch))
+        except BaseException as exc:
+            for pending in batch.values():
+                pending.set_exception(exc)
+            raise
+        for ident, pending in batch.items():
+            record = records.get(ident)
+            if isinstance(record, BaseException):
+                pending.set_exception(record)
+            else:
+                pending.set_result(record)
+        return ticket.result()
+
+    def _nvd_batch_records(
+        self, ids: tuple[str, ...]
+    ) -> dict[str, dict | BaseException]:
+        """Split only rejected, oversized or incomplete batches, not rate-limit errors."""
+        records: dict[str, dict | BaseException] = {}
+        try:
+            records.update(self._request_nvd(ids))
+        except httpx.HTTPStatusError as exc:
+            if len(ids) == 1 or exc.response.status_code != _NVD_BATCH_REJECTED_STATUS:
+                raise
+            log_unexpected(exc, _NVD_BATCH_FALLBACK)
+        except ValueError as exc:
+            if len(ids) == 1:
+                raise
+            log_unexpected(exc, _NVD_BATCH_FALLBACK)
+        if len(ids) > 1:
+            for index, ident in enumerate(ids):
+                if ident not in records:
+                    try:
+                        records.update(self._request_nvd((ident,)))
+                    except ADVISORY_READ_FAILURES as exc:
+                        records[ident] = exc
+                        if isinstance(exc, httpx.HTTPError) and not (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code == _NVD_BATCH_REJECTED_STATUS
+                        ):
+                            for remaining in ids[index + 1 :]:
+                                records.setdefault(remaining, exc)
+                            break
+        return records
+
+    def _request_nvd(self, ids: tuple[str, ...]) -> dict[str, dict]:
+        """Request the current NVD API, respecting its shared pacing and retries."""
+        headers = {"apiKey": self.nvd_api_key} if self.nvd_api_key else {}
+        log_concurrency(_NVD_BATCH_KIND, _NVD_HTTP_OPERATION, items=len(ids))
+        for attempt in range(_NVD_ATTEMPTS):
+            try:
+                _nvd_wait(bool(self.nvd_api_key))
+                payload = self._fetch_json(
+                    NVD_CVE, {_NVD_CVE_IDS_PARAMETER: ",".join(ids)}, headers
+                )
+                break
+            except httpx.HTTPError as exc:
+                delay = _nvd_retry_delay(exc, attempt)
+                if delay is not None:
+                    _extend_nvd_cooldown(delay)
+                    if delay > _MAX_NVD_RETRY_WAIT:
+                        raise httpx.RequestError(
+                            _RAISE_NVD_REQUESTED_A_1F_S_RETRY_AFTER_COOLDOWN.format(
+                                delay
+                            )
+                        ) from exc
+                if delay is None or attempt == _NVD_ATTEMPTS - 1:
+                    raise
+                logger.warning(
+                    _LOG_NVD_TRANSIENT_REQUEST_FAILURE_RETRYING_ATTEMPT_OF,
+                    type(exc).__name__,
+                    exc,
+                    attempt + 2,
+                    _NVD_ATTEMPTS,
+                    exc_info=exc,
+                )
+        if payload is None:
+            return {}
+        if not isinstance(payload, dict) or not isinstance(
+            rows := payload.get("vulnerabilities"), list
+        ):
+            raise ValueError(_NVD_INVALID_BATCH)
+        results = {}
+        for row in rows:
+            cve = row.get("cve") if isinstance(row, dict) else None
+            ident = cve.get("id") if isinstance(cve, dict) else None
+            if not isinstance(ident, str) or ident not in ids or ident in results:
+                raise ValueError(_NVD_INVALID_BATCH)
+            results[ident] = row
+        return results
 
     def _github_headers(self) -> dict[str, str]:
         """Set API media/version headers and optional bearer authentication."""
@@ -733,25 +832,26 @@ class AdvisoryClient:
         )
         self._record_site(url)
 
-        def fetch() -> dict | list | None:
-            """Read one uncached record after any required NVD pacing."""
-            if url == NVD_CVE:
-                _nvd_wait(bool(self.nvd_api_key))
-            with timed_http_stream(
-                self.http,
-                "GET",
-                url,
-                source="advisory",
-                log_path=self.http_log_path,
-                params=params,
-                headers=headers,
-            ) as response:
-                if response.status_code == _HTTP_NOT_FOUND:
-                    return None
-                response.raise_for_status()
-                return _decode_advisory(response)
+        return self._cached_json(key, lambda: self._fetch_json(url, params, headers))
 
-        return self._cached_json(key, fetch)
+    def _fetch_json(
+        self, url: str, params: dict | None, headers: dict | None
+    ) -> dict | list | None:
+        """Close the HTTP response and keep a missing record distinct from a failure."""
+        with timed_http_stream(
+            self.http,
+            "GET",
+            url,
+            source="advisory",
+            log_path=self.http_log_path,
+            operation=_NVD_HTTP_OPERATION if url == NVD_CVE else None,
+            params=params,
+            headers=headers,
+        ) as response:
+            if response.status_code == _HTTP_NOT_FOUND:
+                return None
+            response.raise_for_status()
+            return _decode_advisory(response)
 
     def _cached_json(
         self, key: str, fetch: Callable[[], dict | list | None]

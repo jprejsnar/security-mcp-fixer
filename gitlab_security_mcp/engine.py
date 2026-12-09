@@ -1126,7 +1126,7 @@ class Engine:
             )
 
     @_serialized
-    def qualify_package_update(self, finding_id: str, review: dict) -> dict:
+    def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
         """Require reviewed APIs/license terms; defer product checks to the batch.
 
         The hosting AI supplies its complete official-documentation review

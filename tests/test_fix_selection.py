@@ -1106,15 +1106,21 @@ def test_final_archive_retry_and_late_logs_reuse_one_zip(
     assert engine.state.workflow["final_result"]["log_archive"] == third["log_archive"]
 
 
+@pytest.mark.parametrize("has_current_usage", [False, True])
 def test_final_tool_token_record_is_included_in_the_same_archive(
-    tmp_path, monkeypatch, isolated_log_archives
+    tmp_path, monkeypatch, isolated_log_archives, has_current_usage
 ):
     """Middleware diagnostics emitted after completion must not fall outside the zip."""
     # Arrange
     import zipfile
 
-    from gitlab_security_mcp.progress.model_usage import record_model_usage
-    from gitlab_security_mcp.util import mark_server_log_start
+    from gitlab_security_mcp.progress.model_usage import (
+        _HOST_USAGE_REPORTED,
+        _HOST_USAGE_UNAVAILABLE,
+        _LOG_RUN_MODEL_USAGE,
+        record_model_usage,
+    )
+    from gitlab_security_mcp.util import _LOG_AI_TOKENS, mark_server_log_start
 
     engine = _ordered_engine(tmp_path, monkeypatch, job=6)
     engine.state.software_audit = {"status": "DONE"}
@@ -1122,14 +1128,18 @@ def test_final_tool_token_record_is_included_in_the_same_archive(
     monkeypatch.setenv(
         "GITLAB_SECURITY_MODEL_USAGE", str(tmp_path / "model-usage.json")
     )
-    record_model_usage({"input_tokens": 30, "cwd": str(tmp_path)})
+    receipt = {"input_tokens": 30, "cwd": str(tmp_path)}
+    if not has_current_usage:
+        record_model_usage(receipt)
     mark_server_log_start(tmp_path)
+    if has_current_usage:
+        record_model_usage(receipt)
     monkeypatch.setattr(engine, "generate_local_report", Mock(return_value={}))
     context = SimpleNamespace(
         method=_TOOLS_CALL_METHOD,
         params={
             "name": _COMPLETION_TOOL_NAME,
-            "arguments": {"repo_root": str(tmp_path)},
+            "arguments": {},
         },
         session=SimpleNamespace(report_progress=AsyncMock()),
     )
@@ -1149,13 +1159,28 @@ def test_final_tool_token_record_is_included_in_the_same_archive(
         lines = zipped.read(_ARCHIVED_SERVER_LOG).decode("utf-8").splitlines()
         snapshot = json.loads(zipped.read("progress.json"))
         state = json.loads(zipped.read("run-state.json"))
-    assert any(
-        '"event": "' + _AI_TOKEN_LOG_EVENT + '"' in line
-        and '"task": "' + _COMPLETION_TOOL_NAME + '"' in line
-        and '"billed_tokens": null' in line
+    tool_prefix = _LOG_AI_TOKENS.removesuffix("%s")
+    tool_record = next(
+        json.loads(line.split(tool_prefix, 1)[1])
         for line in lines
+        if '"event": "' + _AI_TOKEN_LOG_EVENT + '"' in line
+        and '"task": "' + _COMPLETION_TOOL_NAME + '"' in line
     )
-    assert "model_usage" not in snapshot
+    prefix = _LOG_RUN_MODEL_USAGE.removesuffix("%s")
+    usage_records = [
+        json.loads(line.split(prefix, 1)[1]) for line in lines if prefix in line
+    ]
+    (usage,) = usage_records
+    assert usage["status"] == (
+        _HOST_USAGE_REPORTED if has_current_usage else _HOST_USAGE_UNAVAILABLE
+    )
+    assert (
+        usage["input_tokens"]
+        == tool_record["input_tokens"]
+        == (receipt["input_tokens"] if has_current_usage else None)
+    )
+    assert tool_record["billed_tokens"] is None
+    assert ("model_usage" in snapshot) is has_current_usage
     task = next(
         item for item in snapshot["tasks"] if item["label"] == _COMPLETION_TOOL_NAME
     )
@@ -2139,6 +2164,10 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
             required["manager_docs_ref"]
         ]
         assert not engine.state.fix_selection["approved_findings"]
+        status = server.get_run_status(root)
+        assert status["next_tool"] == "choose_software_audit_action"
+        assert status["fix_selection"]["shortlisted_ids"] == ["one"]
+        assert "package_review_request" not in status["fix_selection"]
         assert (
             server.apply_minimal_fix("one", root)["status"] == "FIX_APPROVAL_REQUIRED"
         )
@@ -2196,6 +2225,60 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
         ]
         assert engine.state.workflow["package_selection"]["selected_ids"] == []
         false_positives.assert_awaited()
+
+
+def test_run_status_limits_package_results_without_losing_saved_evidence(
+    tmp_path, monkeypatch
+):
+    """Keep the live snapshot small while preserving the original execution receipt."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    limit = server._PACKAGE_EXECUTION_PREVIEW_LIMIT
+    results = [{"finding_id": f"package-{index}"} for index in range(limit + 1)]
+    engine.state.fix_selection = {
+        "status": "APPROVED",
+        "selected_ids": ["one"],
+        "approved_findings": {"one": {"documentation": "Full approval evidence"}},
+        "package_execution": {"status": "COMPLETED", "results": results},
+    }
+
+    # Act
+    status = server.get_run_status(str(tmp_path))
+
+    # Assert
+    selection = status["fix_selection"]
+    assert selection["selected_ids"] == ["one"]
+    assert "approved_findings" not in selection
+    assert selection["package_execution"] == {
+        "status": "COMPLETED",
+        "results": results[-limit:],
+        "result_count": len(results),
+    }
+    assert engine.state.fix_selection["package_execution"]["results"] == results
+
+
+def test_run_status_revision_skips_unchanged_detail_and_returns_changes(
+    tmp_path, monkeypatch
+):
+    """Only callers retaining the matching snapshot get an unchanged response."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch)
+    root = str(tmp_path)
+    first = server.get_run_status(root)
+    revision = first["status_revision"]
+
+    # Act
+    unchanged = server.get_run_status(root, previous_revision=revision)
+    workflow.advance(engine)
+    changed = server.get_run_status(root, previous_revision=revision)
+
+    # Assert
+    assert unchanged == {
+        "status": server._STATUS_UNCHANGED,
+        "status_revision": revision,
+    }
+    assert changed["status_revision"] != revision
+    assert changed["workflow"]["current"] == workflow.JOB_FALSE_POSITIVES
 
 
 def test_native_shutdown_waits_for_its_owned_package_worker(tmp_path, monkeypatch):

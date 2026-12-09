@@ -60,6 +60,9 @@ _MISSING_PNPM_PUBLICATION_WARNING = (
     "The npm registry did not provide a valid publication time for {}. "
     "Do not claim a publication date or release age; pnpm still checks the configured policy."
 )
+_QUALIFICATION_CONTRACT = "production-build-resolution-no-tests-v6"
+_QUALIFIED = "QUALIFIED"
+_QUALIFICATION_REQUIRED = "QUALIFICATION_REQUIRED"
 
 
 def _package_pin_note(finding: dict, proposed: dict) -> str:
@@ -300,7 +303,30 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
         }
 
 
-def qualify_package_update(self, finding_id: str, review: dict) -> dict:
+def _require_current_qualification(self, plan: dict, receipt: dict) -> None:
+    """Recheck the same eligibility, policy and checkout bindings for reuse and edits."""
+    from gitlab_security_mcp import engine as engine_module
+
+    if (
+        receipt.get("status") != _QUALIFIED
+        or receipt.get("plan") != plan
+        or receipt.get("check_contract") != _QUALIFICATION_CONTRACT
+    ):
+        raise ValueError(
+            engine_module._RAISE_CALL_QUALIFY_PACKAGE_UPDATE_WITH_DOCUMENTATION_LICENSE_REVIEW
+        )
+    policy = self._package_policy(plan, receipt["review"])
+    self._require_package_version(plan)
+    if receipt["policy_sha256"] != policy["policy_sha256"] or receipt[
+        "tree"
+    ] != engine_module.tree_snapshot(self.repo_root):
+        raise ValueError(
+            engine_module._RAISE_CHECKOUT_OR_QUALIFICATION_POLICY_CHANGED_REQUALIFY_THE_EXACT
+        )
+    engine_module.review_major_upgrade(self.repo_root, plan, receipt["review"])
+
+
+def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
     """Require reviewed APIs/license terms; defer product checks to the batch.
 
     The hosting AI supplies its complete official-documentation review
@@ -338,11 +364,37 @@ def qualify_package_update(self, finding_id: str, review: dict) -> dict:
             "status": "ERROR",
             "reason": "An applied update must retain its original qualification; run post-update validation",
         }
-    finding.pop("packageQualification", None)
+    previous = finding.get("packageQualification") or {}
     baseline = {"results": []}
     try:
         if isinstance(review, dict):
             review = identify_package_review(review, plan)
+        if review is None or (
+            previous.get("status") == _QUALIFIED and previous.get("review") == review
+        ):
+            try:
+                _require_current_qualification(self, plan, previous)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                RuntimeError,
+            ) as exc:
+                if review is None:
+                    raise
+                engine_module.log_unexpected(
+                    exc, f"rechecking package qualification {finding_id}"
+                )
+            else:
+                if review is None:
+                    return {
+                        "status": _QUALIFIED,
+                        "finding_id": finding_id,
+                        "eligible_for_auto_fix": True,
+                        "reused_qualification": True,
+                    }
+                return _qualification_response(self, finding_id, previous)
         if not isinstance(review, dict) or any(
             review.get(key) != plan.get(key) for key in PACKAGE_REVIEW_IDENTITY
         ):
@@ -380,8 +432,8 @@ def qualify_package_update(self, finding_id: str, review: dict) -> dict:
             [],
         )
         receipt = {
-            "check_contract": "production-build-resolution-no-tests-v6",
-            "status": "QUALIFIED",
+            "check_contract": _QUALIFICATION_CONTRACT,
+            "status": _QUALIFIED,
             "plan": engine_module.deepcopy(plan),
             "review": engine_module.deepcopy(review),
             "major_review": major_review,
@@ -405,7 +457,7 @@ def qualify_package_update(self, finding_id: str, review: dict) -> dict:
             )
         self._remember()
         return {
-            "status": "QUALIFICATION_REQUIRED",
+            "status": _QUALIFICATION_REQUIRED,
             "finding_id": finding_id,
             "reason": str(exc),
             "eligible_for_auto_fix": False,
@@ -413,13 +465,19 @@ def qualify_package_update(self, finding_id: str, review: dict) -> dict:
         }
     finding["packageQualification"] = receipt
     self._remember()
+    return _qualification_response(self, finding_id, receipt)
+
+
+def _qualification_response(self, finding_id: str, receipt: dict) -> dict:
+    """Return the normal qualification outcome without echoing the submitted review."""
+    review = receipt["review"]
     return {
-        "status": "QUALIFIED",
+        "status": _QUALIFIED,
         "finding_id": finding_id,
         "eligible_for_auto_fix": True,
-        "approval": policy["approval"],
-        "policy_mode": policy["policy_mode"],
-        "warnings": policy.get("warnings", []),
+        "approval": receipt["approval"],
+        "policy_mode": receipt["policy_mode"],
+        "warnings": receipt.get("warnings", []),
         "validation_mode": review.get("validation_mode", "reviewed"),
         "compatibility_limitations": review.get("compatibility_limitations"),
         "baseline_results": receipt["baseline_results"],
@@ -506,26 +564,7 @@ def apply_minimal_fix(self, finding_id: str) -> dict:
         self._refresh_package_validation()
         receipt = finding.get("packageQualification") or {}
         try:
-            if (
-                receipt.get("status") != "QUALIFIED"
-                or receipt.get("plan") != proposed
-                or receipt.get("check_contract")
-                != "production-build-resolution-no-tests-v6"
-            ):
-                raise ValueError(
-                    engine_module._RAISE_CALL_QUALIFY_PACKAGE_UPDATE_WITH_DOCUMENTATION_LICENSE_REVIEW
-                )
-            policy = self._package_policy(proposed, receipt["review"])
-            self._require_package_version(proposed)
-            if receipt["policy_sha256"] != policy["policy_sha256"] or receipt[
-                "tree"
-            ] != engine_module.tree_snapshot(self.repo_root):
-                raise ValueError(
-                    engine_module._RAISE_CHECKOUT_OR_QUALIFICATION_POLICY_CHANGED_REQUALIFY_THE_EXACT
-                )
-            engine_module.review_major_upgrade(
-                self.repo_root, proposed, receipt["review"]
-            )
+            _require_current_qualification(self, proposed, receipt)
             receipt["dependency_before"] = backup_dependency_files(
                 self.repo_root, proposed
             )
@@ -1225,10 +1264,7 @@ def _validate_current_batch(
         try:
             if not receipt.get("plan"):
                 raise ValueError(engine_module._RAISE_PACKAGE_QUALIFICATION_IS_MISSING)
-            if (
-                receipt.get("check_contract")
-                != "production-build-resolution-no-tests-v6"
-            ):
+            if receipt.get("check_contract") != _QUALIFICATION_CONTRACT:
                 raise ValueError(
                     engine_module._RAISE_PACKAGE_QUALIFICATION_PREDATES_BUILD_ONLY_NO_CODE_CHECKS
                 )

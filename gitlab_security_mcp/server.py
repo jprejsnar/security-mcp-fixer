@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -347,40 +348,31 @@ logger = logging.getLogger("gitlab_security_mcp")
 
 INSTRUCTIONS = """
 Workflow
-- Local remediation, one checkout per run. With multiple active checkouts, pass the
-  same absolute repo_root; ${workspaceFolder} is not a path. Never create a separate
-  Engine or resume from saved JSON.
-- Follow the tool description and returned next_tool (one registered tool), or
-  status/message if absent. Never advance early, overlap jobs, or mix package/source selections.
-- Never replay unchanged inputs after rejection. Retry only with new evidence,
-  corrected input or explicit human action. If blocked, report why and stop that step.
-- PRIOR_RUN_INTERRUPTED (IDE closed/crashed): ask once whether to continue or abort;
-  call resolve_interrupted_run. RUN_RESUMED: follow next_tool. PRIOR_RUN_ABORTED: user may restart.
-- On corporate DNS failure, ask the user to connect to VPN and stop. Precheck, branch
-  or execution blockers stop edits, not reports. Leave unsafe updates unresolved,
-  continue other findings, save reports and offer the audit.
-- Never invent evidence, versions, corporate approvals or patches. No unauthorized
-  staging or publishing. Do not commit, push, open an MR or change GitLab project
-  tags, notes, labels or remote branches during the run.
+- One checkout per run. Pass the same absolute repo_root, not ${workspaceFolder}.
+  Never create another Engine or resume from saved JSON.
+- Follow next_tool or status/message. Do not overlap jobs or mix package and source selections.
+  Retry only with new evidence, corrected inputs or explicit human action.
+- PRIOR_RUN_INTERRUPTED: ask once, then call resolve_interrupted_run. RUN_RESUMED:
+  follow next_tool. PRIOR_RUN_ABORTED: the user may restart.
+- DNS failure: ask the user to connect to VPN and stop. Precheck, branch or execution
+  blockers stop edits, not reports. Report blockers, leave unsafe updates unresolved,
+  continue independent findings and offer the audit.
+- Never invent evidence, versions, approvals or patches. No unauthorized staging or
+  publishing. Do not commit, push, open MRs or change GitLab tags, notes, labels or remote branches.
 
 Finding review and approval
 - verify_security_finding only the IDs in FINDING_REVIEW_REQUIRED; the server reviews
-  packages. The list omits source; the tool returns a cited window. Open the file
-  when the caller, enclosing function or input extends beyond it.
+  packages. Open the cited file when the caller, function or input is outside the returned window.
 - Explain a false positive in <=2 everyday sentences. Unknown reachability or a
   missing CVE does not prove safety. Keep fuzzing reproduction local, never remote.
-- Only humans select or submit; never infer approval or open forms during verification.
-  Blocked packages are disabled. Windows forms have no deadline.
-- Never poll AWAITING_HUMAN. If next_tool is a waiting call, call it once and wait.
-  After select_security_fixes returns AWAITING_HUMAN or REMEDIATION_RUNNING, call
-  choose_software_audit_action(repo_root only) now. Follow its handoff in this turn:
-  it may return exact-target package reviews to complete before final approval.
-  Background work cannot start a host audit. While waiting, do not edit, validate,
-  complete, reopen approved selections or repeat server-owned work.
-- After package validation, false-positive approval precedes source selection.
-  Only the human form dismisses findings and records its displayed reason in GitLab's audit.
-  A source verdict or mutation acknowledgement is not dismissal: require independent
-  read-back of DISMISSED with FALSE_POSITIVE. Never auto-retry an uncertain write.
+- Only humans select and submit; never infer approval or open forms during verification.
+  Windows forms have no deadline and disable blocked packages.
+- AWAITING_HUMAN or REMEDIATION_RUNNING after selection: call
+  choose_software_audit_action(repo_root only) once and follow its handoff in this turn.
+  Do not poll, edit, validate, complete, reopen forms or replay server work while waiting.
+- False-positive approval follows package validation and precedes source selection.
+  Only checked human approvals submit the displayed reason to GitLab's audit.
+  Require independent read-back of DISMISSED with FALSE_POSITIVE; never retry uncertain writes.
 
 Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
 - Call select_package_version for the public stable catalog, then again with
@@ -393,14 +385,11 @@ Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
   test and installed-dependency callers/APIs. Block incompatibility or unproven safety,
   except the limited build_only trial below. For npm transitive majors, cite callers
   in this checkout's node_modules, not extracted copies.
-- Submit select_security_fixes(package_reviews keyed by finding ID) using the exact plans.
-  Windows may first ask the human to shortlist updates without authorizing edits.
-  Follow PACKAGE_REVIEW_REQUIRED in the same turn: review only the returned findings
-  and call select_security_fixes again. The final unchecked approval shows eligible
-  choices and warnings. For PROJECT_GUARDRAILS_REQUIRED, read the listed checkout rules;
-  resend and retain project_guardrails_receipt for that selection. Retry only requested
-  findings. Include every manager_documentation URL in documentation.sources and the
-  strategy in documentation.summary.
+- Use exact plans for select_security_fixes(package_reviews keyed by finding ID).
+  A Windows shortlist is not approval. On PACKAGE_REVIEW_REQUIRED, review only returned
+  findings and retry in this turn. Final unchecked approval shows eligible choices and risks.
+  On PROJECT_GUARDRAILS_REQUIRED, read the rules and retain project_guardrails_receipt.
+  Cite every manager_documentation URL in documentation.sources and the strategy in documentation.summary.
 - Release review: target:<exact reviewed eligible version or null if none>,
   supported:true,runtime_compatible:true (honest values if target=null),
   sources:[official HTTPS URLs],assessment,excluded_releases:[{version,
@@ -409,6 +398,7 @@ Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
   compatible:true,compatible_without_code_changes:true,api_changes,
   frameworks:[{name,version,source_url,assessment}],source_fixes:[].
   Only standalone qualify_package_update may infer ecosystem/package/target from the selected plan.
+  Omit review only to reuse a prior qualification; if stale, supply fresh evidence.
 - Without corporate policy add license:{expression,sources,commercial_use_permitted:true,
   no_license_fees:true,obligations,assessment}. Obligations and assessment are nonempty
   evidence strings, not lists. Explicit null for permissions/fees warns; false blocks.
@@ -430,12 +420,11 @@ Execution and validation
   qualifies, applies and validates: do not replay those tools. Only on manual handoff:
   call qualify_package_update once per selected finding, apply_minimal_fix per eligible fix without intermediate
   builds, then run_validation_matrix once.
-- Apply all approved, qualified Node, .NET/C# and Java updates, including supported
-  transitive overrides. Require production builds, exact resolved versions and test-free
-  policy checks. Never run unit/integration tests for package-only work or claim tests
-  passed from a build. Isolate/revert failures, retain passes; missing tools are not
-  success. Investigate failing baselines. Never change source, tests or check scripts
-  or weaken code/tests to pass.
+- Apply approved, qualified Node, .NET/C# and Java updates, including supported transitive
+  overrides. Require production builds, exact resolution and test-free policy checks.
+  Never run unit/integration tests for package-only work or infer test passes from builds.
+  Investigate failing baselines; isolate/revert failures and retain passes. Missing tools
+  are not success. Do not change source, tests or check scripts to force a pass.
 - Call complete_security_run after each approved batch, even when all findings are blocked
   or none selected. If review cannot finish before final approval, call it with
   defer_package_updates=true; report blockers and continue to job 4. Reading false-positive
@@ -449,10 +438,9 @@ Execution and validation
   the production build; never rerun it or paste its log. Container recipes use
   status=applied_unverified and actual recipe checks. Fixed audit items require validation:
   the check that failed before and passed after, never the source-job build.
-- Audit needs human consent. On acceptance, the host scans now, following audit_prompt
-  through later handoffs. Recover lost context only via get_run_status(include_audit_details=True).
-  Finish the report before fixes; never reuse an earlier report,
-  skip unreviewed files or stop before continuation.
+- With human consent, the host follows audit_prompt through each handoff. Recover lost
+  context only via get_run_status(include_audit_details=True). Finish the current report
+  before fixes; never reuse an old report, skip unreviewed files or stop before continuation.
 - Show final_summary_markdown once, including unresolved current/target versions,
   blockers and failed code attempts. For SQE share archived log_archive.path, not a
   .security-mcp ZIP.
@@ -628,6 +616,7 @@ _TOOL_VERIFY_SECURITY_FINDING = "verify_security_finding"
 _TOOL_QUALIFY_PACKAGE_UPDATE = "qualify_package_update"
 _TOOL_COMPLETE_SECURITY_RUN = "complete_security_run"
 _STATUS_ERROR = "ERROR"
+_STATUS_UNCHANGED = "UNCHANGED"
 _STATUS_OK = "OK"
 _STATUS_REMEDIATION_RUNNING = "REMEDIATION_RUNNING"
 _STATUS_BRANCH_CREATED = "BRANCH_CREATED"
@@ -752,19 +741,42 @@ _install_host_logging()
 def _compact_tool_schema(
     schema: dict[str, Any] | None, *, auto_titles: tuple[str, ...]
 ) -> dict[str, Any] | None:
-    """Drop redundant generated titles without mutating SDK-owned validation schemas."""
+    """Trim generated titles and flatten scalar null unions on a discovery-only copy."""
     if schema is None:
         return None
-    compact = deepcopy(schema)
-    if compact.get("title") in auto_titles:
-        compact.pop("title")
-    for name, field in compact.get("properties", {}).items():
-        if (
-            isinstance(field, dict)
-            and field.get("title") == name.replace("_", " ").title()
-        ):
-            field.pop("title")
-    return compact
+
+    def compact(node: dict[str, Any], generated: tuple[str, ...] = ()) -> None:
+        """Visit schema positions only; defaults, examples and explicit labels stay intact."""
+        if node.get("title") in generated:
+            node.pop("title")
+        for name, field in node.get("properties", {}).items():
+            if isinstance(field, dict):
+                compact(field, (name.replace("_", " ").title(),))
+        for name, definition in node.get("$defs", {}).items():
+            if isinstance(definition, dict):
+                compact(definition, (name,))
+        if isinstance(items := node.get("items"), dict):
+            compact(items)
+        if (alternatives := node.get("anyOf")) and "type" not in node:
+            for alternative in alternatives:
+                if isinstance(alternative, dict):
+                    compact(alternative)
+            if (
+                len(alternatives) == 2
+                and all(
+                    isinstance(arm, dict)
+                    and arm.keys() == {"type"}
+                    and isinstance(arm["type"], str)
+                    for arm in alternatives
+                )
+                and {"type": "null"} in alternatives
+                and alternatives[0] != alternatives[1]
+            ):
+                node["type"] = [arm["type"] for arm in node.pop("anyOf")]
+
+    result = deepcopy(schema)
+    compact(result, auto_titles)
+    return result
 
 
 class _CompactMCPServer(MCPServer):
@@ -1555,10 +1567,7 @@ def select_package_version(
     )
 )
 def run_prechecks(repo_root: str | None = None) -> dict[str, Any]:
-    """Require corporate DNS and clean main or today's exact security branch.
-
-    Pass the absolute application repo_root. On DNS failure, connect to VPN and retry.
-    """
+    """Check DNS and a clean main or today's security branch. Use an absolute repo_root; DNS failure requires VPN."""
     return _run(_TOOL_RUN_PRECHECKS, repo_root=repo_root)
 
 
@@ -1571,10 +1580,7 @@ def run_prechecks(repo_root: str | None = None) -> dict[str, Any]:
     )
 )
 def pull_main_twice(repo_root: str | None = None) -> dict[str, Any]:
-    """Pull main twice and prepare pnpm projects; failures stop this run.
-
-    Dependency preparation is deferred until an approved update requires it.
-    """
+    """Pull main twice; stop on failure. Prepare dependencies only when an approved update needs them."""
     return _run("pull_main_twice", repo_root=repo_root)
 
 
@@ -1587,10 +1593,7 @@ def pull_main_twice(repo_root: str | None = None) -> dict[str, Any]:
     )
 )
 def create_security_branch(repo_root: str | None = None) -> dict[str, Any]:
-    """Create today's branch or safely reuse its exact dated name.
-
-    Clean only recognized untracked run artifacts; preserve policies and user files.
-    """
+    """Create or reuse today's exact branch; clean only recognized untracked run artifacts."""
     return _run("create_security_branch", repo_root=repo_root)
 
 
@@ -1631,7 +1634,7 @@ async def verify_security_finding(
     repo_root: str | None = None,
     source_review: SourceReview | None = None,
 ) -> dict[str, Any]:
-    """Read cited code, callers and inputs; keep source_review.reason within two sentences and 400 chars. HOST_REVIEW_REQUIRED is unfinished."""
+    """Review cited code, callers and inputs. Limit reason to 2 sentences/400 chars. HOST_REVIEW_REQUIRED is unfinished."""
     result = await asyncio.to_thread(
         _run,
         _TOOL_VERIFY_SECURITY_FINDING,
@@ -1692,9 +1695,9 @@ async def verify_security_finding(
     )
 )
 def qualify_package_update(
-    finding_id: str, review: dict[str, Any], repo_root: str | None = None
+    finding_id: str, review: dict[str, Any] | None = None, repo_root: str | None = None
 ) -> dict[str, Any]:
-    """Qualify the selected latest target using the workflow schema. Paid terms block; unknown fees warn."""
+    """Qualify the selected target, or omit review to reuse a current receipt. Paid terms block; unknown fees warn."""
     return _run("qualify_package_update", finding_id, review, repo_root=repo_root)
 
 
@@ -1707,10 +1710,7 @@ def qualify_package_update(
     )
 )
 def apply_minimal_fix(finding_id: str, repo_root: str | None = None) -> dict[str, Any]:
-    """Apply a human-selected, fresh qualified plan; resolution needs post-checks.
-
-    Reads cited language/manifest and named CVE/CWE docs.
-    """
+    """Apply a freshly qualified, human-selected plan using cited docs. Validate afterward."""
     return _run("apply_minimal_fix", finding_id, repo_root=repo_root)
 
 
@@ -1745,10 +1745,7 @@ def generate_aaa_test(
     )
 )
 def run_validation_matrix(repo_root: str | None = None) -> dict[str, Any]:
-    """Validate pending updates with production builds, resolution and test-free policy checks.
-
-    Read isolation_trials/rejected_updates; stop on incomplete recovery or cleanup.
-    """
+    """Build and check resolution/policy without tests. Read isolation_trials and rejected_updates; stop on incomplete recovery."""
     return _run("run_validation_matrix", repo_root=repo_root)
 
 
@@ -2927,6 +2924,9 @@ async def _continue_workflow(
         }
         if audit_report:
             archive_kwargs["audit_report"] = Path(audit_report)
+        from gitlab_security_mcp.progress.model_usage import log_run_model_usage
+
+        log_run_model_usage(selected.repo_root)
         try:
             result["log_archive"] = await asyncio.to_thread(
                 archive_run_logs, *archive_args, **archive_kwargs
@@ -3839,6 +3839,37 @@ _WORKFLOW_RECEIPT_OMISSIONS = {
     "false_positive_result": frozenset({"excluded"}),
     "final_result": frozenset({_FINAL_SUMMARY_MARKDOWN}),
 }
+_STATUS_FIX_SELECTION_OMISSIONS = frozenset(
+    {"approved_findings", "package_review_request"}
+)
+_ACTIVE_BACKGROUND_STATUS = frozenset(
+    {"RUNNING", "WAITING_FOR_HUMAN", "WAITING_FOR_AI"}
+)
+_PACKAGE_EXECUTION_PREVIEW_LIMIT = 5
+
+
+def _package_execution_preview(execution: dict[str, Any]) -> dict[str, Any]:
+    """Keep live state and the latest outcomes; earlier rows stay in run state."""
+    results = execution.get("results") or []
+    return {
+        **execution,
+        "results": results[-_PACKAGE_EXECUTION_PREVIEW_LIMIT:],
+        "result_count": len(results),
+    }
+
+
+def _status_fix_selection(selection: dict[str, Any]) -> dict[str, Any]:
+    """Keep actionable selection state without copying review or approval evidence."""
+    result = {
+        key: value
+        for key, value in selection.items()
+        if key not in _STATUS_FIX_SELECTION_OMISSIONS
+    }
+    if "package_execution" in result:
+        result["package_execution"] = _package_execution_preview(
+            result["package_execution"]
+        )
+    return result
 
 
 def _compact_workflow(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -3897,10 +3928,7 @@ def _live_run_status(
         else {}
     )
     background = _background_for(selected)
-    if any(
-        item["status"] in {"RUNNING", "WAITING_FOR_HUMAN", "WAITING_FOR_AI"}
-        for item in background
-    ):
+    if any(item["status"] in _ACTIVE_BACKGROUND_STATUS for item in background):
         execution = state.fix_selection.get("package_execution") or {}
         return {
             **audit_status,
@@ -3912,13 +3940,17 @@ def _live_run_status(
             "workflow": deepcopy(state.workflow)
             if include_audit_details
             else _compact_workflow(state.workflow),
-            "package_execution": {
-                "status": execution.get("status"),
-                "results": list(execution.get("results") or []),
-            },
+            "package_execution": _package_execution_preview(
+                {"status": execution.get("status"), "results": execution.get("results")}
+            ),
             "message": "Live activity snapshot; the engine is still working or waiting. Completed steps are not a successful-validation claim.",
         }
     result = selected.get_run_status()
+    result["fix_selection"] = _status_fix_selection(result["fix_selection"])
+    if "package_review_request" in state.fix_selection:
+        result.update(
+            next_tool=_NATIVE_SELECTION_HANDOFF_TOOL, repo_root=str(selected.repo_root)
+        )
     if not include_audit_details:
         result["workflow"] = _compact_workflow(selected.state.workflow)
     return {
@@ -3935,14 +3967,26 @@ def _live_run_status(
     )
 )
 def get_run_status(
-    repo_root: str | None = None, include_audit_details: bool = False
+    repo_root: str | None = None,
+    include_audit_details: bool = False,
+    previous_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Return phase, branch and counts; audit prompt and candidate notes only on explicit recovery."""
-    return _run(
+    """Return run status; reuse its revision to skip unchanged detail. Request audit details only for recovery."""
+    result = _run(
         "get_run_status",
         repo_root=repo_root,
         include_audit_details=include_audit_details,
     )
+    if "server_version" not in result:
+        return result
+    revision = hashlib.sha256(
+        json.dumps(
+            result, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    if revision == previous_revision:
+        return {"status": _STATUS_UNCHANGED, "status_revision": revision}
+    return {**result, "status_revision": revision}
 
 
 _EDITOR_DIRECTORY_THREAD = "editor-directory"

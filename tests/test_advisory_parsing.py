@@ -1,5 +1,7 @@
 """Verify package matching and patched-version evidence across advisories."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 import pytest
 
@@ -12,6 +14,11 @@ from gitlab_security_mcp.review.advisory import PACKAGE_MISMATCH, AdvisoryClient
 
 FINDING = {"identifiers": ["CVE-2021-23337"], "title": "lodash"}
 CNA_UNRESOLVED_SUMMARY = "structured versions do not establish"
+_NVD_FIXTURE_CVE = FINDING["identifiers"][0]
+_NVD_SECOND_FIXTURE_CVE = "CVE-2021-23338"
+_NVD_BATCH_TEST_WORKERS = 2
+_NVD_BATCH_TEST_TIMEOUT = 5
+_NVD_BATCH_TEST_COOLDOWN = "120"
 
 
 @pytest.mark.parametrize("independent_bounds", [True, False])
@@ -53,6 +60,7 @@ def test_withdrawn_osv_record_cannot_supply_an_active_range_or_fix(independent_b
                     "vulnerabilities": [
                         {
                             "cve": {
+                                "id": _NVD_FIXTURE_CVE,
                                 "configurations": [
                                     {
                                         "nodes": [
@@ -321,7 +329,16 @@ def test_nvd_without_version_evidence_requires_review(configurations):
         if request.url.host == "services.nvd.nist.gov":
             return httpx.Response(
                 200,
-                json={"vulnerabilities": [{"cve": {"configurations": configurations}}]},
+                json={
+                    "vulnerabilities": [
+                        {
+                            "cve": {
+                                "id": _NVD_FIXTURE_CVE,
+                                "configurations": configurations,
+                            }
+                        }
+                    ]
+                },
             )
         if request.url.host == "api.github.com":
             return httpx.Response(200, json=[])
@@ -394,10 +411,69 @@ def test_nvd_failure_is_bounded_and_never_cached_as_success(status, nvd_clock):
     assert bool(errors) is (status != 404)
     assert sources == []
     assert cache == (
-        {"https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2021-23337": None}
+        {f"https://services.nvd.nist.gov/rest/json/cves/2.0#{_NVD_FIXTURE_CVE}": None}
         if status == 404
         else {}
     )
+
+
+@pytest.mark.parametrize(
+    "partial, throttled", [(False, False), (True, False), (False, True)]
+)
+def test_concurrent_nvd_misses_share_one_paced_batch(monkeypatch, partial, throttled):
+    """Map records by ID, recover missing IDs, and release all waiters on throttling."""
+    # Arrange
+    from gitlab_security_mcp.review import advisory
+
+    requests = []
+    ids = (_NVD_FIXTURE_CVE, _NVD_SECOND_FIXTURE_CVE)
+    errors = [[], []]
+    monkeypatch.setattr(advisory, "_NVD_BATCH_LIMIT", _NVD_BATCH_TEST_WORKERS)
+    monkeypatch.setattr(advisory, "_NVD_BATCH_WINDOW_SECONDS", _NVD_BATCH_TEST_TIMEOUT)
+
+    def handler(request):
+        """Return out-of-order results, or omit one record from the batch."""
+        requested = request.url.params[advisory._NVD_CVE_IDS_PARAMETER].split(",")
+        requests.append(requested)
+        if throttled:
+            return httpx.Response(
+                429, headers={"Retry-After": _NVD_BATCH_TEST_COOLDOWN}
+            )
+        if partial and len(requested) > 1:
+            requested = [_NVD_FIXTURE_CVE]
+        return httpx.Response(
+            200,
+            json={
+                "vulnerabilities": [
+                    {"cve": {"id": ident}} for ident in reversed(requested)
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as client:
+            # Act
+            with ThreadPoolExecutor(max_workers=_NVD_BATCH_TEST_WORKERS) as pool:
+                work = [
+                    pool.submit(client._nvd, ident, error, [])
+                    for ident, error in zip(ids, errors, strict=True)
+                ]
+                results = [
+                    future.result(timeout=_NVD_BATCH_TEST_TIMEOUT) for future in work
+                ]
+            if not throttled:
+                cached = client._nvd(ids[0], [], [])
+
+    # Assert
+    assert set(requests[0]) == set(ids)
+    assert requests[1:] == ([[_NVD_SECOND_FIXTURE_CVE]] if partial else [])
+    if throttled:
+        assert results == [None] * len(ids)
+        assert all(errors)
+    else:
+        assert results == [{"cve": {"id": ident}} for ident in ids]
+        assert cached == results[0]
+        assert not any(errors)
 
 
 @pytest.mark.parametrize("key, minimum", [(None, 6), ("fixture-api-key", 0.6)])
@@ -781,6 +857,7 @@ def test_nvd_ignores_fixes_for_other_products():
         "vulnerabilities": [
             {
                 "cve": {
+                    "id": _NVD_FIXTURE_CVE,
                     "configurations": [
                         {
                             "nodes": [
@@ -800,7 +877,7 @@ def test_nvd_ignores_fixes_for_other_products():
                                 }
                             ]
                         }
-                    ]
+                    ],
                 }
             }
         ]

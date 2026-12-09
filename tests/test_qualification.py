@@ -6,6 +6,7 @@ import logging
 import threading
 from copy import deepcopy
 from subprocess import TimeoutExpired
+from unittest.mock import Mock
 
 import pytest
 
@@ -1166,6 +1167,55 @@ def test_informational_lint_never_blocks_build_and_runtime_gates(
         )
         == 0
     )
+
+
+@pytest.mark.parametrize("change", ["none", "checkout", "policy", "target", "review"])
+def test_qualification_reuse_requires_current_evidence(
+    package_engine, package_review, monkeypatch, change
+):
+    """Reuse an unchanged receipt without redoing the review; reject or rebuild changes."""
+    # Arrange
+    from gitlab_security_mcp import engine as engine_module
+
+    finding_id = "package"
+    first = package_engine.qualify_package_update(finding_id, package_review)
+    finding = package_engine.state.findings[0]
+    original = finding["packageQualification"]
+    validate_review = Mock(wraps=engine_module.review_package)
+    monkeypatch.setattr(engine_module, "review_package", validate_review)
+    supplied = None
+    if change == "checkout":
+        (package_engine.repo_root / "changed.txt").write_text("new", encoding="utf-8")
+    elif change == "policy":
+        policy = package_engine.package_policy_path
+        policy.write_text(policy.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    elif change == "target":
+        finding["proposedFix"]["target"] = "9.0.1"
+    elif change == "review":
+        supplied = {**package_review, "api_changes": "Rechecked the caller API."}
+
+    # Act
+    result = package_engine.qualify_package_update(finding_id, supplied)
+
+    # Assert
+    assert first["status"] == "QUALIFIED"
+    if change == "none":
+        assert result == {
+            "status": "QUALIFIED",
+            "finding_id": finding_id,
+            "eligible_for_auto_fix": True,
+            "reused_qualification": True,
+        }
+        assert finding["packageQualification"] is original
+        validate_review.assert_not_called()
+    elif change == "review":
+        assert result["status"] == "QUALIFIED"
+        assert finding["packageQualification"] is not original
+        validate_review.assert_called_once()
+    else:
+        assert result["status"] == "QUALIFICATION_REQUIRED"
+        assert not result["eligible_for_auto_fix"]
+        validate_review.assert_not_called()
 
 
 def test_validation_matrix_never_runs_lint_before_qualification(package_engine):

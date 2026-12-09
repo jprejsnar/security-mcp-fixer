@@ -136,12 +136,12 @@ _AI_TOKEN_REASONING_REPORTED = (
 )
 _PROGRESS_TEXT_PREFIX = "## Execution Progress"
 _REASON_INSTRUCTIONS = (
-    "Server instructions are loaded once per MCP session. Shorten them only "
-    "by moving repeated procedure text into the tool that needs it."
+    "Static instructions sent on MCP initialization. Host prompt inclusion "
+    "and caching are not known."
 )
 _REASON_CATALOG = (
     "Advertised tool names, descriptions, and schemas, logged once per distinct "
-    "catalog. The host sends them with its model requests, so keep them short."
+    "catalog. Host prompt inclusion and caching are not known."
 )
 _REASON_PROGRESS = (
     "Progress transcript prepended to the tool result. It repeats lines the "
@@ -933,6 +933,7 @@ def log_ai_tokens(
     *,
     arguments: object = None,
     areas: list[dict] | None = None,
+    usage_root: Path | None = None,
 ) -> None:
     """Log estimated host tokens for one task, plus host-reported usage when present.
 
@@ -960,7 +961,7 @@ def log_ai_tokens(
             usage_root_from_arguments,
         )
 
-        usage = host_usage_for_log(usage_root_from_arguments(arguments))
+        usage = host_usage_for_log(usage_root or usage_root_from_arguments(arguments))
         record = {
             "event": "ai_tokens",
             "task": task,
@@ -983,9 +984,8 @@ def log_ai_tokens(
 def log_tool_catalog(payload: object) -> None:
     """Log the tool catalog's size once per distinct catalog in this process.
 
-    Some hosts, including VS Code, list tools before every call. The host holds
-    the catalog after the first listing, so an identical repeat is logged as a
-    zero-token repeat instead of charging the whole catalog again.
+    An identical listing is counted once for payload accounting. This does not
+    measure whether the host resent or cached the catalog in a model request.
     """
     try:
         digest = hashlib.sha256(
