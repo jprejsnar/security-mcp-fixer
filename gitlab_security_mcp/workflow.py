@@ -440,7 +440,9 @@ def write_checkpoint(engine: Engine) -> None:
             "server_version": __version__,
             "saved_at": datetime.now(UTC).isoformat(),
             "state": {
-                item.name: getattr(engine.state, item.name) for item in fields(RunState)
+                item.name: getattr(engine.state, item.name)
+                for item in fields(RunState)
+                if item.init
             },
             "engine": {
                 "run_day": engine._run_day,
@@ -645,7 +647,7 @@ def resume_run(engine: Engine) -> dict[str, Any]:
         with engine._lock:
             preserved = saved_git.get("preserved") or []
             undone = _restore_files(engine, saved_git["files"], preserved)
-            known = {item.name for item in fields(RunState)}
+            known = {item.name for item in fields(RunState) if item.init}
             state = RunState(
                 **{
                     key: value

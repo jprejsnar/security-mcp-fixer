@@ -144,6 +144,35 @@ def test_main_and_branch_reports_overlap_and_keep_main_first():
     ]
 
 
+def test_approved_batch_shares_verified_pages_but_not_rule_specific_reads():
+    """Avoid duplicate downloads in one batch without reusing custom rule evidence."""
+    # Arrange
+    from gitlab_security_mcp.review.official_docs import reuse_batch_documentation
+
+    name, url, marker = REQUIRED_DOCS[0]
+    rule_page = {"name": name, "url": url, "markers": [marker]}
+    finding = {"location": {"file": "Dockerfile"}}
+    requests = []
+
+    def handler(request):
+        """Return the shared publisher marker and record each real request."""
+        requests.append(str(request.url))
+        return httpx.Response(200, text=marker)
+
+    # Act
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with OfficialDocs(http=http) as docs:
+            with reuse_batch_documentation({}):
+                first = docs.read_before_fix(finding, [rule_page])
+                second = docs.read_before_fix(finding, [rule_page])
+            outside = docs.read_before_fix(finding)
+
+    # Assert
+    assert first.complete and second.complete and outside.complete
+    assert [item.reused for item in second.sources] == [True, False]
+    assert requests == [url] * 4
+
+
 def test_existing_fix_reuses_shared_pages_and_actual_edits_still_read_fresh(tmp_path):
     """Avoid repeated publisher transfers only when associating an unchanged edit."""
     # Arrange

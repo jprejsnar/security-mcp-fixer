@@ -1323,13 +1323,13 @@ def _pnpm_outside_overrides(text: str) -> str:
     return "".join(lines[:start] + lines[end:])
 
 
-def _pnpm_without_selected_overrides(
+def _pnpm_unchanged_lines(
     text: str,
     selectors: dict[str, str | None],
     *,
     new_comments: dict[str, str] | None = None,
-) -> str | None:
-    """Keep every line except the edited selectors and their newly added notes."""
+) -> list[int] | None:
+    """Identify the lines the override edit must preserve byte for byte."""
     data = YAML().load(text) if text.strip() else {}
     overrides = data.get("overrides") if isinstance(data, dict) else None
     if not isinstance(overrides, CommentedMap):
@@ -1348,9 +1348,7 @@ def _pnpm_without_selected_overrides(
         ):
             raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
         selected_lines.update(range(start, index))
-    return "".join(
-        line for index, line in enumerate(lines) if index not in selected_lines
-    )
+    return [index for index in range(len(lines)) if index not in selected_lines]
 
 
 def _pnpm_update_override_comments(
@@ -1561,14 +1559,30 @@ def add_npm_override(
             with StringIO() as stream:
                 yaml.dump(data, stream)
                 rendered = stream.getvalue().replace("\n", line_break)
-            if _pnpm_outside_overrides(text) != _pnpm_outside_overrides(rendered):
+            if _pnpm_outside_overrides(text).replace(
+                "\r\n", "\n"
+            ) != _pnpm_outside_overrides(rendered).replace("\r\n", "\n"):
                 raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
-            before = _pnpm_without_selected_overrides(text, chosen)
-            after = _pnpm_without_selected_overrides(
-                rendered, chosen, new_comments=new_comments
-            )
-            if before is not None and before != after:
-                raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+            before = _pnpm_unchanged_lines(text, chosen)
+            after = _pnpm_unchanged_lines(rendered, chosen, new_comments=new_comments)
+            if before is None:
+                if _pnpm_outside_overrides(text) != _pnpm_outside_overrides(rendered):
+                    raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+            else:
+                if after is None or len(before) != len(after):
+                    raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+                original_lines = text.splitlines(keepends=True)
+                rendered_lines = rendered.splitlines(keepends=True)
+                for source, target in zip(before, after, strict=True):
+                    original = original_lines[source]
+                    if original.rstrip("\r\n") != rendered_lines[target].rstrip("\r\n"):
+                        raise ValueError(_RAISE_PNPM_WORKSPACE_REFLOW)
+                    if (
+                        original.endswith(("\r", "\n"))
+                        or target == len(rendered_lines) - 1
+                    ):
+                        rendered_lines[target] = original
+                rendered = "".join(rendered_lines)
         except YAMLError as exc:
             raise ValueError(_RAISE_COULD_NOT_PARSE_PNPM_WORKSPACE_YAML_SAFELY) from exc
         _write(path, rendered)

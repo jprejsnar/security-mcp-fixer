@@ -12,7 +12,12 @@ from pathlib import Path
 from gitlab_security_mcp.util import log_unexpected, read_bounded, resolve_inside
 
 _ANCESTOR_RULES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
-_ROOT_RULES = (".github/copilot-instructions.md", ".cursorrules", ".windsurfrules")
+_ROOT_RULES = (
+    ".github/copilot-instructions.md",
+    ".gitlab/duo/chat-rules.md",
+    ".cursorrules",
+    ".windsurfrules",
+)
 _RULE_DIRS = {
     ".github/instructions": (".instructions.md",),
     ".cursor/rules": (".mdc", ".md"),
@@ -25,7 +30,10 @@ _SKILL_DIRS = (
     ".claude/skills",
     ".agents/skills",
     ".windsurf/skills",
+    "skills",
 )
+_AGENT_DIRS = (".github/agents", ".cursor/agents", ".claude/agents")
+_AGENT_SUFFIX = ".md"
 _SKILL_FILENAME = "SKILL.md"
 _MAX_RULE_BYTES = 256 * 1024
 _MAX_RULE_FILES = 512
@@ -40,17 +48,21 @@ _RULE_INVENTORY_TOO_LARGE = "Project AI guardrail inventory exceeds {} bytes."
 _UNSAFE_RULE = "Project AI guardrail is not a regular file inside the checkout: {}"
 _OVERSIZED_RULE = "Project AI guardrail exceeds the size limit: {}"
 _REVIEW_INSTRUCTIONS = (
-    "- Before edits, read scoped checkout rules and relevant skills. Check nested rules "
-    "for additional files; reuse only unchanged rules.\n"
+    "- Before any edit, read applicable checkout rules and relevant skills and agent "
+    "files. Check nested rules for any additional edit paths; reuse only unchanged files.\n"
     "- Tool safety, evidence and human approval take precedence. If a rule conflicts "
     "with the edit or automated checks, stop that edit and report it."
 )
 REVIEW_REQUIRED = "PROJECT_GUARDRAILS_REQUIRED"
 _DISCOVERY_FAILED = "PROJECT_GUARDRAILS_UNAVAILABLE"
 _ACK_INSTRUCTIONS = (
-    "Read project_guardrails.instructions and the listed rules. Only then retry "
+    "Follow project_guardrails.instructions for the listed files. Only then retry "
     "select_security_fixes with the current receipt as project_guardrails_receipt. "
     "If blocked, stop; a receipt is not approval."
+)
+_TEST_ACK_INSTRUCTIONS = (
+    "Read the applicable guardrails for the generated test path, then retry "
+    "generate_aaa_test with this project_guardrails_receipt. A receipt is not approval."
 )
 _STALE_REVIEW = (
     "Project AI guardrails were not reviewed for this selection or have changed. "
@@ -89,8 +101,9 @@ def _rule_inventory(root: Path, targets: tuple[str, ...]) -> dict:
     candidates = {parent / name for parent in dirs for name in _ANCESTOR_RULES}
     candidates.update(root / name for name in _ROOT_RULES)
     skills = set()
+    agents = set()
     entries = 0
-    for directory in (*_RULE_DIRS, *_SKILL_DIRS):
+    for directory in (*_RULE_DIRS, *_SKILL_DIRS, *_AGENT_DIRS):
         base = root / directory
         try:
             base.lstat()
@@ -112,11 +125,13 @@ def _rule_inventory(root: Path, targets: tuple[str, ...]) -> dict:
                 path = Path(folder) / name
                 if directory in _SKILL_DIRS and name == _SKILL_FILENAME:
                     skills.add(path)
+                elif directory in _AGENT_DIRS and name.endswith(_AGENT_SUFFIX):
+                    agents.add(path)
                 elif directory in _RULE_DIRS and name.endswith(_RULE_DIRS[directory]):
                     candidates.add(path)
     found = {}
     total_bytes = 0
-    for path in sorted(candidates | skills):
+    for path in sorted(candidates | skills | agents):
         try:
             path.lstat()
         except FileNotFoundError:
@@ -139,8 +154,13 @@ def _rule_inventory(root: Path, targets: tuple[str, ...]) -> dict:
     if not found:
         return {}
     return {
-        "rules": [name for name in found if root / name not in skills],
+        "rules": [name for name in found if root / name in candidates],
         "skills": [name for name in found if root / name in skills],
+        **(
+            {"agents": [name for name in found if root / name in agents]}
+            if agents
+            else {}
+        ),
         "receipt": hashlib.sha256(
             json.dumps([str(root), found], sort_keys=True).encode("utf-8")
         ).hexdigest(),
@@ -162,15 +182,19 @@ def discover_project_guardrails(root: Path, targets: tuple[str, ...]) -> dict:
         return {"status": _DISCOVERY_FAILED, "reason": str(exc)}
 
 
-def require_project_guardrails(inventory: dict, receipt: str | None) -> dict | None:
-    """Block selection until the host acknowledges the current rules."""
+def require_project_guardrails(
+    inventory: dict, receipt: str | None, *, for_generated_test: bool = False
+) -> dict | None:
+    """Block the operation until the host acknowledges the current guardrails."""
     if "status" in inventory:
         return inventory
     if inventory and inventory["receipt"] != receipt:
         return {
             "status": REVIEW_REQUIRED,
             "project_guardrails": inventory,
-            "message": _ACK_INSTRUCTIONS,
+            "message": _TEST_ACK_INSTRUCTIONS
+            if for_generated_test
+            else _ACK_INSTRUCTIONS,
         }
     return None
 

@@ -536,11 +536,12 @@ def test_doc_hash_includes_bytes_past_the_retained_prefix():
         body = shared + tail
 
         def handler(_request: httpx.Request) -> httpx.Response:
-            """Return the same oversized page for every required URL."""
+            """Return a page larger than the marker-search prefix."""
             return httpx.Response(200, content=body)
 
-        docs = OfficialDocs(http=httpx.Client(transport=httpx.MockTransport(handler)))
-        return docs.read_before_fix({"location": {"file": "widget.py"}})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            with OfficialDocs(http=http) as docs:
+                return docs.read_before_fix({"location": {"file": "widget.py"}})
 
     # Act
     first = review(b"TAIL-ONE")
@@ -552,6 +553,30 @@ def test_doc_hash_includes_bytes_past_the_retained_prefix():
     assert first.sources[0].sha256 == hashlib.sha256(shared + b"TAIL-ONE").hexdigest()
     assert second.sources[0].sha256 == hashlib.sha256(shared + b"TAIL-TWO").hexdigest()
     assert first.sources[0].sha256 != second.sources[0].sha256
+
+
+def test_oversized_document_is_not_accepted_using_a_partial_digest(monkeypatch, caplog):
+    """A matching prefix cannot authorize a page that exceeds the full-read budget."""
+    # Arrange
+    from gitlab_security_mcp.review import official_docs
+
+    body = b"Dockerfile documentation and more text"
+    monkeypatch.setattr(official_docs, "_MAX_DOCUMENT_BYTES", len(body) - 1)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        """Return an otherwise valid Dockerfile documentation page."""
+        return httpx.Response(200, content=body)
+
+    # Act
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with OfficialDocs(http=http) as docs:
+            review = docs.read_before_fix({"location": {"file": "Dockerfile"}})
+
+    # Assert
+    assert not review.complete
+    assert review.sources[0].sha256 is None
+    assert "full-page digest limit" in review.sources[0].error
+    assert "full-page digest limit" in caplog.text
 
 
 def test_documentation_client_rejects_other_hosts_and_closes_owned_clients():

@@ -285,9 +285,9 @@ _CONTAINER_RESULT_GUIDANCE = (
     "locally. A separate image build and scan must verify remediation."
 )
 _SOURCE_FIX_HANDOFF_MESSAGE = (
-    "- Fix only human-selected GitLab issues. Before production edits, read and apply applicable "
-    "existing AI guardrail files in the target checkout (AGENTS.md, .github/copilot-instructions.md, "
-    ".cursor/rules); reuse rules already read.\n"
+    "- Fix only human-selected GitLab issues. Before editing any file, read applicable "
+    "existing AI guardrail files in the target checkout: scoped rules and instructions, "
+    "relevant skills and agent files. Check new edit paths; reuse only unchanged files.\n"
     "- Reuse verify_security_finding source/review; open callers or changed code as needed.\n"
     "- Report progress via complete_security_run(progress={id,message}); submit "
     "complete_security_run(code_results=[{id,status:fixed|failed,reason}]) "
@@ -782,6 +782,7 @@ class _CompactMCPServer(MCPServer):
                 }
             )
             for tool in tools
+            if tool.name != _TOOL_GENERATE_LOCAL_REPORT
         ]
 
 
@@ -1436,6 +1437,11 @@ _TOOL_SELECT_SECURITY_FIXES = "select_security_fixes"
 _TOOL_GENERATE_LOCAL_REPORT = "generate_local_report"
 _DECISION_CHANGE_REQUIRED = "CHANGE_REQUIRED"
 _SELECTED_PLAN_RECEIPTS = frozenset({"qualifiers", "release_selection"})
+_RELEASE_PAGE_SIZE = 32
+_RELEASE_PAGE_ERROR = (
+    "version_offset must name a catalog page and cannot accompany a review."
+)
+_RELEASE_PAGE_GUIDANCE = "Use next_version_offset only if more releases need review."
 
 
 def _index_listed_findings(result: dict[str, Any]) -> dict[str, Any]:
@@ -1501,10 +1507,30 @@ def _run(
     )
 )
 def select_package_version(
-    finding_id: str, review: dict[str, Any] | None = None, repo_root: str | None = None
+    finding_id: str,
+    review: dict[str, Any] | None = None,
+    repo_root: str | None = None,
+    version_offset: int = 0,
 ) -> dict[str, Any]:
-    """Verify an unassessed dependency, then read releases or select a reviewed target before approval."""
+    """Read stable releases or select an evidenced target before approval."""
+    if version_offset < 0 or (
+        version_offset and (review is not None or version_offset % _RELEASE_PAGE_SIZE)
+    ):
+        logger.warning(_RELEASE_PAGE_ERROR)
+        return {"status": "ERROR", "reason": _RELEASE_PAGE_ERROR}
     result = _run(_TOOL_SELECT_PACKAGE_VERSION, finding_id, review, repo_root=repo_root)
+    if result.get("status") == _STATUS_RELEASE_REVIEW_REQUIRED and (
+        catalog := result.get("catalog")
+    ):
+        versions = catalog["versions"]
+        if version_offset and version_offset >= len(versions):
+            logger.warning(_RELEASE_PAGE_ERROR)
+            return {"status": "ERROR", "reason": _RELEASE_PAGE_ERROR}
+        end = version_offset + _RELEASE_PAGE_SIZE
+        result["catalog"] = {**catalog, "versions": versions[version_offset:end]}
+        if end < len(versions):
+            result["next_version_offset"] = end
+            result["requirements"] += " " + _RELEASE_PAGE_GUIDANCE
     if result.get("status") == _STATUS_VERSION_SELECTED:
         plan = result["proposed_fix"]
         return {
@@ -1600,7 +1626,7 @@ async def verify_security_finding(
     repo_root: str | None = None,
     source_review: SourceReview | None = None,
 ) -> dict[str, Any]:
-    """Return a finding decision, evidence and pending-review instructions. Read cited code, callers and inputs. source_review.reason: <=2 everyday sentences, <=400 chars. HOST_REVIEW_REQUIRED is unfinished."""
+    """Read cited code, callers and inputs; keep source_review.reason within two sentences and 400 chars. HOST_REVIEW_REQUIRED is unfinished."""
     result = await asyncio.to_thread(
         _run,
         _TOOL_VERIFY_SECURITY_FINDING,
@@ -1691,9 +1717,18 @@ def apply_minimal_fix(finding_id: str, repo_root: str | None = None) -> dict[str
         open_world_hint=False,
     )
 )
-def generate_aaa_test(finding_id: str, repo_root: str | None = None) -> dict[str, Any]:
-    """Add an Arrange-Act-Assert test for a supported human-selected base-image fix."""
-    return _run("generate_aaa_test", finding_id, repo_root=repo_root)
+def generate_aaa_test(
+    finding_id: str,
+    repo_root: str | None = None,
+    project_guardrails_receipt: str | None = None,
+) -> dict[str, Any]:
+    """Add an AAA test for a selected base-image fix; acknowledge new test-path rules if requested."""
+    return _run(
+        "generate_aaa_test",
+        finding_id,
+        repo_root=repo_root,
+        project_guardrails_receipt=project_guardrails_receipt,
+    )
 
 
 @mcp.tool(
@@ -1804,7 +1839,7 @@ async def select_security_fixes(
     package_reviews: dict[str, dict[str, Any]] | None = None,
     project_guardrails_receipt: str | None = None,
 ) -> dict[str, Any] | InputRequiredResult:
-    """Unchecked human GUI: job 3 packages, job 5 source. Read listed checkout rules before submitting project_guardrails_receipt. Use package_reviews[id] for evidence. Collect native results with choose_software_audit_action(repo_root only)."""
+    """Open unchecked human package/source choices with the required checkout receipt and reviews. Collect native results with choose_software_audit_action."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
     blocked = workflow.require(selected, JOB_PACKAGES, JOB_SOURCE)
     if blocked:
@@ -1859,11 +1894,14 @@ async def select_security_fixes(
         guardrails, project_guardrails_receipt
     ):
         return guardrail_blocker
-    selected._reviewed_project_guardrails = (targets, guardrails.get("receipt"))
+    reviewed_guardrails = (targets, guardrails.get("receipt"))
     schema = _checkbox_model("SecurityFixSelection", candidates, _fix_choice_text)
     if native:
         prepared = await asyncio.to_thread(
-            selected.prepare_package_updates, candidates, package_reviews or {}
+            selected.prepare_package_updates,
+            candidates,
+            package_reviews or {},
+            guardrails=reviewed_guardrails,
         )
         if prepared["status"] != "READY":
             if job == JOB_PACKAGES and not selected.state.fix_selection:
@@ -1891,13 +1929,23 @@ async def select_security_fixes(
                 ],
                 "completion": completion.structured_content,
             }
-        result = await _open_fix_selection(ctx, selected, candidates, schema, prepared)
+        result = await _open_fix_selection(
+            ctx,
+            selected,
+            candidates,
+            schema,
+            {**prepared, "guardrails": reviewed_guardrails},
+        )
         return _native_selection_handoff(result, selected)
     pending = (
         snapshot
         if snapshot["status"] == "REQUESTED"
         else await asyncio.to_thread(
-            selected.record_fix_selection, candidates, [], "REQUESTED"
+            selected.record_fix_selection,
+            candidates,
+            [],
+            "REQUESTED",
+            guardrails=reviewed_guardrails,
         )
     )
     if pending["status"] != "REQUESTED":

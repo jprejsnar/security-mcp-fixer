@@ -126,7 +126,7 @@ test("the panel and tooltip show the MCP server and extension versions", () => {
   try {
     ui.presenter.update([{ ...snapshot(), server_version: "1.0.59" }]);
     ui.presenter.show();
-    const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion} | AI tokens: billed not reported | reasoning not reported`;
+    const expected = `MCP server v1.0.59 | Progress extension v${extensionVersion} | AI tokens (latest turn): total not reported | reasoning not reported`;
     assert.ok(ui.bars[0].tooltip.startsWith(expected));
     assert.match(ui.bars[0].tooltip, /Versions differ: .*reload the window/);
     assert.ok(ui.panels[0].webview.html.includes(expected));
@@ -139,10 +139,12 @@ test("the panel and tooltip show the MCP server and extension versions", () => {
   ui.presenter.dispose();
 });
 
-test("the version line shows host billed and reasoning counts", () => {
+test("the version line shows the latest input plus output, without adding cache or reasoning", () => {
   const ui = harness();
   const usage = {
-    billed_tokens: 1040,
+    input_tokens: 1000,
+    output_tokens: 40,
+    billed_tokens: 140,
     reasoning_tokens: 12,
     cache_read_tokens: 800,
     cache_write_tokens: 100
@@ -151,7 +153,9 @@ test("the version line shows host billed and reasoning counts", () => {
     ...snapshot(), server_version: "1.0.91", model_usage: usage
   }]);
   const line = ui.bars[0].tooltip.split("\n")[0];
-  assert.match(line, /MCP server v1\.0\.91 \| Progress extension v.+ \| AI tokens: billed 1040 \| reasoning 12 \| cache read 800 \| cache write 100/);
+  assert.match(line, /MCP server v1\.0\.91 \| Progress extension v.+ \| AI tokens \(latest turn\): total 1040 \| reasoning 12 \| cache read 800 \| cache write 100/);
+  ui.presenter.update([{ ...snapshot(), model_usage: { input_tokens: 1000 } }]);
+  assert.match(ui.bars[0].tooltip, /total not reported/);
   ui.presenter.dispose();
 });
 
@@ -176,7 +180,7 @@ test("a newer stop-hook receipt updates the version line for its checkout only",
     model_usage: { billed_tokens: 10, recorded_at: "2026-12-06T20:00:00Z" }
   };
   ui.presenter.update([snapshotWithUsage]);
-  assert.match(ui.bars[0].tooltip, /billed 10/);
+  assert.match(ui.bars[0].tooltip, /total 10/);
   const finished = {
     ...snapshotWithUsage,
     tasks: [{
@@ -186,27 +190,32 @@ test("a newer stop-hook receipt updates the version line for its checkout only",
   };
   fs.writeFileSync(receipt, JSON.stringify({ checkouts: { [key]: snapshotWithUsage.model_usage } }));
   ui.presenter.update([finished]);
-  assert.match(ui.bars[0].tooltip, /billed not reported.*after the agent turn ends/);
+  assert.match(ui.bars[0].tooltip, /total not reported.*after the agent turn ends/);
+  fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
+    [key]: { billed_tokens: 99, recorded_at: "invalid" }
+  } }));
+  ui.presenter.update([finished]);
+  assert.match(ui.bars[0].tooltip, /total not reported/);
   if (process.platform === "win32") {
     const oldKey = key.slice(0, 3) + key;
     fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
       [oldKey]: { billed_tokens: 41, recorded_at: "2026-12-06T20:01:00Z" }
     } }));
     ui.presenter.update([finished]);
-    assert.match(ui.bars[0].tooltip, /billed 41 \| reasoning not reported/);
+    assert.match(ui.bars[0].tooltip, /total 41 \| reasoning not reported/);
     ui.presenter.update([{ ...finished, repo_root: path.join(directory, "other") }]);
-    assert.match(ui.bars[0].tooltip, /billed not reported/);
+    assert.match(ui.bars[0].tooltip, /total not reported/);
   }
   fs.writeFileSync(receipt, JSON.stringify({ checkouts: {
     [key]: { billed_tokens: 42, recorded_at: "2026-12-06T20:01:00Z" }
   } }));
   ui.presenter.update([finished]);
-  assert.match(ui.bars[0].tooltip, /billed 42 \| reasoning not reported/);
+  assert.match(ui.bars[0].tooltip, /total 42 \| reasoning not reported/);
   assert.doesNotMatch(ui.bars[0].tooltip, /after the agent turn ends/);
-  assert.ok(ui.panels[0].webview.html.includes("billed 42 | reasoning not reported"));
+  assert.ok(ui.panels[0].webview.html.includes("total 42 | reasoning not reported"));
   assert.doesNotMatch(ui.bars[0].tooltip, /Versions differ/);
   ui.presenter.update([{ ...snapshot(), repo_root: path.join(directory, "other") }]);
-  assert.match(ui.bars[0].tooltip, /billed not reported/);
+  assert.match(ui.bars[0].tooltip, /total not reported/);
 });
 
 test("the seven-job bar stays visible while command and worker receipts change", () => {

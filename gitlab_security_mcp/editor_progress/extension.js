@@ -23,12 +23,12 @@ const WINDOWS_UNC_DEVICE_PREFIX = "\\\\?\\UNC\\";
 const WINDOWS_DEVICE_PREFIX = "\\\\?\\";
 const EXTENSION_VERSION = require("./package.json").version;
 const UNKNOWN_VERSION = "unknown";
-const BILLED_LABEL = "billed";
+const TOTAL_LABEL = "total";
 const REASONING_LABEL = "reasoning";
 const CACHE_READ_LABEL = "cache read";
 const CACHE_WRITE_LABEL = "cache write";
 const USAGE_NOT_REPORTED = "not reported";
-const USAGE_LABEL = "AI tokens";
+const USAGE_LABEL = "AI tokens (latest turn)";
 const USAGE_PENDING = "Final counts appear after the agent turn ends, if the host reports them";
 const VERSION_MISMATCH = "Versions differ: install the bundled progress extension and reload the window";
 const MODEL_USAGE_FILE = "model-usage.json";
@@ -44,8 +44,8 @@ function modelUsageFile() {
 function newestModelUsage(snapshotUsage, receipt, runStartedAt) {
   const startedAt = Date.parse(runStartedAt);
   if (Number.isFinite(startedAt)) {
-    if (Date.parse(snapshotUsage?.recorded_at) < startedAt) snapshotUsage = undefined;
-    if (Date.parse(receipt?.recorded_at) < startedAt) receipt = undefined;
+    if (!(Date.parse(snapshotUsage?.recorded_at) >= startedAt)) snapshotUsage = undefined;
+    if (!(Date.parse(receipt?.recorded_at) >= startedAt)) receipt = undefined;
   }
   if (!snapshotUsage) return receipt;
   const savedAt = Date.parse(receipt?.recorded_at);
@@ -54,8 +54,21 @@ function newestModelUsage(snapshotUsage, receipt, runStartedAt) {
     ? receipt : snapshotUsage;
 }
 
-function usageCount(usage, key) {
-  return Number.isInteger(usage?.[key]) ? String(usage[key]) : USAGE_NOT_REPORTED;
+function isTokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function usageCount(value) {
+  return isTokenCount(value) ? String(value) : USAGE_NOT_REPORTED;
+}
+
+function turnTotal(usage) {
+  const input = usage?.input_tokens;
+  const output = usage?.output_tokens;
+  if (isTokenCount(input) && isTokenCount(output)) return input + output;
+  // Older progress snapshots may only contain the compatibility total.
+  if (input == null && output == null) return usage?.billed_tokens;
+  return undefined;
 }
 
 function versionText(serverVersion, usage, waitingForUsage) {
@@ -63,11 +76,11 @@ function versionText(serverVersion, usage, waitingForUsage) {
   const mismatch = server !== UNKNOWN_VERSION && server !== EXTENSION_VERSION
     ? ` | ${VERSION_MISMATCH}` : "";
   const versions = `MCP server v${server} | Progress extension v${EXTENSION_VERSION}`;
-  const cache = Number.isInteger(usage?.cache_read_tokens) || Number.isInteger(usage?.cache_write_tokens)
-    ? ` | ${CACHE_READ_LABEL} ${usageCount(usage, "cache_read_tokens")} | ${CACHE_WRITE_LABEL} ${usageCount(usage, "cache_write_tokens")}`
+  const cache = isTokenCount(usage?.cache_read_tokens) || isTokenCount(usage?.cache_write_tokens)
+    ? ` | ${CACHE_READ_LABEL} ${usageCount(usage.cache_read_tokens)} | ${CACHE_WRITE_LABEL} ${usageCount(usage.cache_write_tokens)}`
     : "";
   const pending = waitingForUsage ? ` | ${USAGE_PENDING}` : "";
-  return `${versions} | ${USAGE_LABEL}: ${BILLED_LABEL} ${usageCount(usage, "billed_tokens")} | ${REASONING_LABEL} ${usageCount(usage, "reasoning_tokens")}${cache}${pending}${mismatch}`;
+  return `${versions} | ${USAGE_LABEL}: ${TOTAL_LABEL} ${usageCount(turnTotal(usage))} | ${REASONING_LABEL} ${usageCount(usage?.reasoning_tokens)}${cache}${pending}${mismatch}`;
 }
 
 function mirrorDirectory() {

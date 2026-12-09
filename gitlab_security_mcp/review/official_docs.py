@@ -13,6 +13,8 @@ import hashlib
 import logging
 import re
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -144,12 +146,20 @@ _LOG_COULD_NOT_PUBLISH_DOCUMENTATION_PROGRESS = (
 _CVE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 _CWE = re.compile(r"CWE-(\d{1,5})", re.IGNORECASE)
 _MAX_BODY = 1_000_000
+_MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+_DOCUMENT_TOO_LARGE = (
+    "Documentation response exceeds the full-page digest limit ({} bytes)"
+)
 _MAX_IDENTIFIERS = 4
 _MAX_SOURCE_CACHE = 128
 _HTTP_TIMEOUT_SECONDS = 20.0
 _HTTP_OK = 200
 _PROGRESS_BAR_WIDTH = 20
 INFORMATIONAL_SECURITY_DOCS = frozenset({"cve", "cwe", "nsa", "nist"})
+
+
+class _DocumentTooLarge(ValueError):
+    """A response cannot be hashed completely within the document budget."""
 
 
 @dataclass(frozen=True)
@@ -221,6 +231,22 @@ class DocReview:
         return [item.as_dict() for item in self.sources]
 
 
+type BatchDocumentation = dict[tuple[str, str, tuple[str, ...]], DocSource]
+_batch_documentation: ContextVar[BatchDocumentation | None] = ContextVar(
+    "batch_documentation", default=None
+)
+
+
+@contextmanager
+def reuse_batch_documentation(receipts: BatchDocumentation):
+    """Share successful standard-page receipts only within this approved batch."""
+    token = _batch_documentation.set(receipts)
+    try:
+        yield
+    finally:
+        _batch_documentation.reset(token)
+
+
 class OfficialDocs:
     """Fetch the required publisher pages with one owned or injected client.
 
@@ -276,7 +302,34 @@ class OfficialDocs:
         and response failures block required publisher reads only; failed
         security-reference pages are retained as informational evidence.
         """
-        return self._review(finding, doc_pages or [], {})
+        batch = _batch_documentation.get()
+        if batch is None:
+            return self._review(finding, doc_pages or [], {})
+        custom_pages = doc_pages or []
+        with self._lock:
+            if self._closed:
+                return self._review(finding, custom_pages, {})
+            review = self._review(
+                finding,
+                custom_pages,
+                batch,
+                reuse_label="approved batch",
+                reuse_records=True,
+            )
+            for page, source in zip(
+                _pages_for(finding, custom_pages), review.sources, strict=True
+            ):
+                if (
+                    (page.get("catalog") or not page.get("required", True))
+                    and source.ok
+                    and source.status_code == _HTTP_OK
+                    and source.sha256
+                ):
+                    key = (page["name"], page["url"], tuple(page["markers"]))
+                    batch[key] = source
+                    if len(batch) > _MAX_SOURCE_CACHE:
+                        batch.pop(next(iter(batch)))
+            return review
 
     def read_for_source(self, finding: dict, *, run_key: object) -> DocReview:
         """Share bounded read-only receipts within one live run, never across edits."""
@@ -469,9 +522,12 @@ class OfficialDocs:
                     "Accept": "text/html,application/json",
                 },
             ) as response:
-                digest, body = _hashed_prefix(response)
-                final_host = response.url.host
                 status_code = response.status_code
+                final_host = response.url.host
+                digest, body = _hashed_prefix(response)
+        except _DocumentTooLarge as exc:
+            logger.warning(_LOG_DOC_READ_FAILED, name, exc, exc_info=True)
+            return DocSource(name, url, False, status_code, None, str(exc))
         except httpx.HTTPError as exc:
             logger.warning(_LOG_DOC_READ_FAILED, name, exc, exc_info=True)
             return DocSource(name, url, False, None, None, type(exc).__name__)
@@ -511,12 +567,16 @@ def _hashed_prefix(response: httpx.Response) -> tuple[str, str]:
     """Hash every response byte and retain only the marker-search prefix.
 
     The digest is the change record for the page that authorized an edit.
-    Bytes after the retained prefix are included in that digest and then
-    dropped, so a change there cannot look like an unchanged page.
+    Bytes after the retained prefix are included in the digest and dropped.
+    An oversized page fails instead of yielding an apparently complete digest.
     """
     hasher = hashlib.sha256()
     prefix = bytearray()
+    total = 0
     for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > _MAX_DOCUMENT_BYTES:
+            raise _DocumentTooLarge(_DOCUMENT_TOO_LARGE.format(_MAX_DOCUMENT_BYTES))
         hasher.update(chunk)
         if len(prefix) < _MAX_BODY:
             prefix.extend(chunk[: _MAX_BODY - len(prefix)])

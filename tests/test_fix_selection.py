@@ -841,6 +841,15 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     rule = tmp_path / "AGENTS.md"
     rule_text = "Follow the project's build rules."
     rule.write_text(rule_text, encoding="utf-8")
+    agent = tmp_path / ".github" / "agents" / "review.agent.md"
+    agent.parent.mkdir(parents=True)
+    agent.write_text("Read the project review checklist.", encoding="utf-8")
+    duo_rule = tmp_path / ".gitlab" / "duo" / "chat-rules.md"
+    duo_rule.parent.mkdir(parents=True)
+    duo_rule.write_text("Check project conventions.", encoding="utf-8")
+    duo_skill = tmp_path / "skills" / "build-check" / "SKILL.md"
+    duo_skill.parent.mkdir(parents=True)
+    duo_skill.write_text("Follow the local build workflow.", encoding="utf-8")
     monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
     prepare = Mock(return_value={"status": "PACKAGE_REVIEW_REQUIRED"})
     monkeypatch.setattr(engine, "prepare_package_updates", prepare)
@@ -863,11 +872,20 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
             _context(), str(tmp_path), project_guardrails_receipt=inventory["receipt"]
         )
     )
+    candidates = engine.fix_selection_candidates()["candidates"]
+    guardrails = prepare.call_args.kwargs["guardrails"]
+    reserved = engine.record_fix_selection(
+        candidates,
+        [],
+        "REQUESTED",
+        presentation="WINDOWS_DIALOG",
+        guardrails=guardrails,
+    )
     engine.record_fix_selection(
-        engine.fix_selection_candidates()["candidates"], [candidate["id"]], "APPROVED"
+        candidates, [candidate["id"]], "APPROVED", request_id=reserved["request_id"]
     )
     allowed = engine.run_approved_fix(operation, candidate["id"])
-    rule.write_text("Build policy changed.", encoding="utf-8")
+    agent.write_text("Review policy changed.", encoding="utf-8")
     stale = engine.run_approved_fix(operation, candidate["id"])
 
     # Assert
@@ -875,13 +893,40 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     assert mismatched["status"] == REVIEW_REQUIRED
     assert "next_tool" not in first and "next_tool" not in mismatched
     assert inventory["instructions"] not in first["message"]
-    assert inventory["rules"] == [rule.name]
+    assert inventory["rules"] == [duo_rule.relative_to(tmp_path).as_posix(), rule.name]
+    assert inventory["skills"] == [duo_skill.relative_to(tmp_path).as_posix()]
+    assert inventory["agents"] == [agent.relative_to(tmp_path).as_posix()]
     assert rule_text not in str(first)
     assert next_step["status"] == prepare.return_value["status"]
     prepare.assert_called_once()
     assert allowed == apply.return_value
     assert stale["status"] == REVIEW_REQUIRED
     apply.assert_called_once_with(candidate["id"])
+
+
+def test_second_native_selection_cannot_replace_reserved_guardrail_receipt(tmp_path):
+    """A parallel reservation must leave the first window's receipt intact."""
+    # Arrange
+    engine = _engine(tmp_path)
+    candidates = engine.fix_selection_candidates()["candidates"]
+    original = ((), "original-receipt")
+    reserved = engine.record_fix_selection(
+        candidates, [], "REQUESTED", presentation="WINDOWS_DIALOG", guardrails=original
+    )
+
+    # Act
+    parallel = engine.record_fix_selection(
+        candidates,
+        [],
+        "REQUESTED",
+        presentation="WINDOWS_DIALOG",
+        guardrails=((), "replacement-receipt"),
+    )
+
+    # Assert
+    assert not parallel["created"]
+    assert parallel["request_id"] == reserved["request_id"]
+    assert engine._reviewed_project_guardrails == original
 
 
 def test_large_mirrored_rule_inventory_reaches_package_approval(tmp_path, monkeypatch):

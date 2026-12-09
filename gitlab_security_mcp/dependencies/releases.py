@@ -225,11 +225,11 @@ def _release_bytes(
             response.raise_for_status()
             content = bytearray()
             for chunk in response.iter_bytes():
-                content.extend(chunk)
-                if len(content) > MAX_RELEASE_BYTES:
+                if len(content) + len(chunk) > MAX_RELEASE_BYTES:
                     raise ValueError(
                         _RAISE_PACKAGE_RELEASE_CATALOG_EXCEEDS_THE_SIZE_LIMIT
                     )
+                content.extend(chunk)
     return content
 
 

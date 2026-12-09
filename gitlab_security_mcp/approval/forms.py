@@ -411,6 +411,7 @@ async def _open_fix_selection(
         [],
         "REQUESTED",
         presentation="WINDOWS_DIALOG",
+        guardrails=prepared.get("guardrails"),
     )
     if pending.get("created") is not True:
         return pending

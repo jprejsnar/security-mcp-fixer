@@ -39,9 +39,9 @@ gitlab_security_mcp = ["editor_progress/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-# Run on every CPU core through pytest-xdist; pass -n 0 for a serial run.
+# Limit worker startup and subprocess contention on development machines.
 # loadgroup keeps each xdist_group mark on one worker.
-addopts = "-n auto --dist loadgroup"
+addopts = "-n 3 --dist loadgroup"
 
 [tool.ruff]
 target-version = "py315"

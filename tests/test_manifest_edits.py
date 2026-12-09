@@ -790,6 +790,24 @@ def test_pnpm_override_does_not_reformat_unrelated_workspace_content(tmp_path):
     assert workspace.read_text(encoding="utf-8") == original
 
 
+def test_pnpm_override_preserves_mixed_workspace_line_endings(tmp_path):
+    """Permit a new pin without normalizing an unrelated release-age section."""
+    # Arrange
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    prefix = b"overrides:\r\n  other@1: 1.0.0\r\n"
+    suffix = b"\nallowBuilds:\r\n  esbuild: true\r\n\nminimumReleaseAgeExclude:\n  - vite@8.4.2\n"
+    workspace.write_bytes(prefix + suffix)
+
+    # Act
+    add_npm_override(tmp_path, "example", "1.0.1", "pnpm", installed="1.0.0")
+
+    # Assert
+    rendered = workspace.read_bytes()
+    assert rendered.startswith(prefix)
+    assert rendered.endswith(suffix)
+    assert b"example@1: 1.0.1\r\n" in rendered
+
+
 def test_pnpm_override_does_not_reformat_other_override_entries(tmp_path):
     """Preserve unrelated entries even inside the edited overrides block."""
     # Arrange

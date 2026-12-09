@@ -858,6 +858,37 @@ def test_selected_release_omits_saved_review_from_mcp_receipt(
     engine._require_package_version(stored)
 
 
+def test_mcp_catalog_pages_versions_without_dropping_older_releases(monkeypatch):
+    """Defer older candidates and return a usable offset for the next page."""
+    # Arrange
+    page_size = server._RELEASE_PAGE_SIZE
+    versions = [f"3.0.{index}" for index in range(page_size, -1, -1)]
+    monkeypatch.setattr(
+        server,
+        "_run",
+        lambda *args, **kwargs: {
+            "status": server._STATUS_RELEASE_REVIEW_REQUIRED,
+            "catalog": {"versions": versions},
+            "requirements": "",
+        },
+    )
+
+    # Act
+    first = server.select_package_version("one")
+    second = server.select_package_version(
+        "one", version_offset=first["next_version_offset"]
+    )
+
+    # Assert
+    assert len(first["catalog"]["versions"]) == page_size
+    assert first["catalog"]["versions"] + second["catalog"]["versions"] == versions
+    assert "next_version_offset" not in second
+    assert (
+        server.select_package_version("one", {}, version_offset=page_size)["status"]
+        == "ERROR"
+    )
+
+
 @pytest.mark.parametrize("corporate", [False, True])
 def test_known_paid_target_is_blocked_even_with_corporate_policy(
     release_engine, corporate

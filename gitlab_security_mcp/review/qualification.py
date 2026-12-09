@@ -416,8 +416,10 @@ def render_version_alignment(change: dict, plans: list[dict]) -> str:
 
 def review_manager_guidance(plan: dict, review: dict) -> None:
     """Require the AI's current manager-specific citations in addition to package docs."""
-    sources = (review.get("documentation") or {}).get("sources") or []
-    missing = [url for url in manager_documentation(plan) if url not in sources]
+    documentation = review.get("documentation")
+    sources = documentation.get("sources") if isinstance(documentation, dict) else None
+    citations = sources if isinstance(sources, list) else []
+    missing = [url for url in manager_documentation(plan) if url not in citations]
     if missing:
         raise ValueError(
             "Read the current official manager docs and explain the chosen update/override "

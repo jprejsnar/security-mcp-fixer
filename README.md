@@ -5,7 +5,7 @@ It retrieves active findings, verifies installed dependencies against public
 advisories, qualifies compatible package updates, applies supported minimal edits,
 and produces local Markdown and JSON reports.
 
-The MCP host starts this Python process and calls its eighteen tools over stdio.
+The MCP host starts this Python process and discovers seventeen tools over stdio.
 One process can hold several application checkouts at once. Each checkout keeps
 its own run, and later calls select it with `repo_root` when more than one is
 active. There is no HTTP listener. "Local" describes execution and where edits
@@ -211,8 +211,9 @@ VS Code's Stop hook does not, so the hook reads that session's Copilot Chat
 debug log when agent debug file logging is already on. A missing field stays
 "not reported." Prompt text is not stored. Each tool call also writes one
 stderr `AI tokens` line. That line estimates size at 4 characters per token
-and is not the editor's bill. `billed_tokens` is the hook's input plus output
-when both are present. Cache read and cache write stay in their own fields.
+and is not the editor's bill. The legacy `billed_tokens` receipt field generally
+holds input plus output, not a provider charge. Cache read and cache write
+stay in their own fields.
 A null reasoning count means the editor did not report one.
 
 ```mermaid
@@ -220,7 +221,7 @@ flowchart LR
   cursor["Cursor stop and afterAgentResponse"] --> receipt["model-usage.json: counts only"]
   vscode["VS Code Stop hook"] --> sessionLog["That session's Copilot debug log"]
   sessionLog --> receipt
-  receipt --> progressLine["Progress line: billed, cache read, cache write, reasoning"]
+  receipt --> progressLine["Progress line: latest turn total, cache read, cache write, reasoning"]
 ```
 
 ## How it is put together
@@ -231,7 +232,7 @@ engine per checkout. Two editor windows on two checkouts are two processes.
 
 ```mermaid
 flowchart TB
-  editor["VS Code or Cursor"] -->|"stdio: tool call in, result out"| server["server.py: eighteen tools"]
+  editor["VS Code or Cursor"] -->|"stdio: tool call in, result out"| server["server.py: seventeen advertised tools"]
   server --> commands["tool_commands.py: one row per synchronous tool"]
   commands --> engine["engine.py: one Engine per checkout Path"]
   engine --> jobs["workflow.py: jobs 1 through 7, in order"]
@@ -374,7 +375,7 @@ flowchart TD
   subgraph job3["3 Package updates"]
     releases["Select package versions: verify each unassessed dependency and review its release catalog"]
     releases --> serverVerify["Selection verifies remaining non-source findings on up to 8 workers"]
-    serverVerify --> reviews["Host supplies package_reviews; PACKAGE_REVIEW_REQUIRED lists every gap, passing reviews kept"]
+    serverVerify --> reviews["Host supplies package_reviews; rejected drafts can be corrected, passing reviews kept"]
     reviews --> pkgForm["Unchecked package checkboxes"]
     pkgForm -->|"Checked updates"| apply["Read publisher docs, qualify, apply, refresh lockfile"]
     apply --> build["Production builds and resolved-version proof; no unit tests"]
@@ -1229,16 +1230,15 @@ checkout is active.
 | `create_security_branch(repo_root=None)` | Create or reuse today's exact `security-fixes-YYYY-MM-DD` branch, review logs, and safely clean generated untracked outputs. pnpm preparation is deferred until approved work needs it. After `BRANCH_CREATED`, the workflow hands off to `list_security_findings`. |
 | `list_security_findings(project_id=None, repo_root=None)` | Require the branch; retrieve and normalize filtered findings. A successful tool result contains source-review index rows, `package_finding_ids` for release selection, and `server_verified` counts by category for findings the server verifies itself. Descriptions, solutions, and scanner bodies stay on the server. Do not relist after decisions or edits. |
 | `verify_security_finding(finding_id, repo_root=None, source_review=None)` | Record package evidence, or return the cited path, the server's full-file SHA-256, line, cited text, and a short window. The host opens the cited file when the caller, the rest of the enclosing function, or the input is outside that window, and does not send `sha256`. Open a caller the result does not include. Submit `source_review` with path and assessment; the server hashes each path. No deprecated sampling is used. Config proposals also record publisher-page evidence. |
-| `select_security_fixes(repo_root=None, package_reviews=None)` | Job 3 shows package-only unchecked GUI choices; job 5 shows a fresh source/config-only GUI after false-positive review. On Windows, supply exact-target package reviews before selection. No AI selection arguments. Only checked findings authorize edits; source fixes remain host-led. |
-| `select_package_version(finding_id, review=None, repo_root=None)` | Verify an unassessed dependency finding, then read the public npm/NuGet/Maven stable-release catalog and submit documented publisher-support/runtime exclusions to select the latest eligible version before human fix approval. The checkout reuses a catalog read in the last 15 minutes, so the review step does not download it again. Paid exclusions are reported for investigation. |
+| `select_security_fixes(repo_root=None, package_reviews=None, project_guardrails_receipt=None)` | Job 3 shows unchecked package choices; job 5 shows unchecked source/config choices. Supply the current guardrail receipt when requested. On Windows, submit exact-target reviews or draft corrections before approval. Only human-checked findings authorize edits. |
+| `select_package_version(finding_id, review=None, repo_root=None, version_offset=0)` | Read public npm/NuGet/Maven stable releases in pages of 32. Request `next_version_offset` only when needed. Submit documented exclusions without an offset; the server checks the full catalog before human approval. The checkout reuses catalogs for 15 minutes. |
 | `qualify_package_update(finding_id, review, repo_root=None)` | Require human issue selection and exact-target API/license review. Enforce corporate approval evidence now; if no lint baseline exists, record an empty one and defer product commands until final validation. |
 | `apply_minimal_fix(finding_id, repo_root=None)` | For human-selected issues only, read the required publisher pages, then apply the supported plan. Package edits also require fresh qualification and validation of prior package edits. `DOCS_REQUIRED` writes nothing. |
-| `generate_aaa_test(finding_id, repo_root=None)` | For human-selected issues only, generate supported base-image tests when a suitable oracle and framework exist; not generic package API tests. |
+| `generate_aaa_test(finding_id, repo_root=None, project_guardrails_receipt=None)` | Generate a supported base-image test for a human-selected issue. If requested, read the generated path's guardrails and retry with their receipt. Not for generic package API tests. |
 | `run_validation_matrix(repo_root=None)` | Validate the human-authorized batch once; skip remediation checks when code fixes were declined. Only on failure, isolate grouped subsets, revert incompatible updates and prove the retained checkout green. Unchanged successful validation is reused. |
 | `review_false_positives(repo_root=None)` | List eligible assessments for verification. Returns immediately and dismisses nothing. |
 | `submit_false_positive_approvals(repo_root=None)` | Open human approval checkboxes, automatically invoked by completion or explicitly requested to reopen. Only selected findings are dismissed; no AI approval argument is accepted. |
 | `complete_security_run(repo_root=None, code_results=None, progress=None)` | Advance the seven sequential jobs. Report each selected GitLab source outcome as `{id,status:"fixed" or "failed",reason}` and leave `validation` empty. The server runs the production build once for each reported batch of approved source fixes, records that log, and changes outcomes to `failed` when the build does not pass. A host validation string cannot bypass the build and is replaced by the server receipt. Earlier package-check results are retained. An audit fix instead includes `validation`: the check that failed before the change and passed after it. The server does not substitute a production build for that check. Send `{id,message}` in `progress` while fixing a selected item. Ask audit consent after source work; finish with displayed unresolved Markdown, including failed audit fixes. |
-| `generate_local_report(repo_root=None)` | Legacy alias for `complete_security_run`; follows the same ordered job gates. It is not a report-only or approval-order bypass. |
 | `choose_software_audit_action(repo_root=None, choice=None, selected_ids=None, report_ready=False, progress=None)` | Await owned work and collect the next sequential job handoff. In job 6 the Windows dialog or MCP form obtains Yes/No consent, then the host submits file/phase coverage and writes the reserved audit report. `report_ready=True` checks coverage before opening unchecked findings. `choice` and `selected_ids` do not start a scan, skip a scan, or authorize a fix. A host with no form authorizes nothing. Cancel/empty selection proceeds to the final report. |
 | `get_run_status(repo_root=None, include_audit_details=False)` | Return phase, counts, package-validation status, and compact audit/workflow summaries without resending saved package reviews, approved finding bodies, excluded finding details, or final-report Markdown. Pass `include_audit_details=True` only after context loss to recover the full audit prompt, inventory and receipts, including workflow evidence. During owned background work, return a nonblocking activity snapshot and finished execution steps instead of waiting behind a build's engine lock. Completed steps do not imply successful validation. |
 | `resolve_interrupted_run(action, repo_root=None)` | Apply the user's answer to `PRIOR_RUN_INTERRUPTED`. `action="continue"` restores the last checkpoint and restarts the interrupted job, naming `next_tool`; it is refused if the branch or HEAD moved. `action="abort"` stashes the run's changes, returns to `main`, and resets the run. Ask the user; never choose for them. |
@@ -1530,6 +1530,10 @@ present it is one registered tool. When it is absent, do the work named by
 review requests do not automatically route back to the same tool. Read the
 required evidence first; retry only with the current receipt or corrected review.
 If evidence remains missing, report the blocker rather than repeating the call.
+Selection retries share repeated errors and manager documentation by reference.
+Resolve `reason_ref` in `shared_review_reasons` and `manager_docs_ref` in
+`shared_manager_documentation`. Send only requested reviews; accepted reviews
+remain on the server.
 Package catalogs use concise review guidance. A selected major explicitly
 requires API and caller evidence, not a build-only trial; review retries retain
 the major flag. Cite the listed official manager documentation and explain the
@@ -1573,18 +1577,31 @@ is needed. The host must supply `package_reviews` before opening the form using
 the evidence schema of `qualify_package_update`; collecting reviews is read-only,
 not consent. If evidence cannot establish safety, supply the exact package/target
 and an honest `blocked_reason`; that choice is labeled blocked and never edited.
-A `PACKAGE_REVIEW_REQUIRED` reason lists every missing piece at once: the review
-itself, the complete package documentation fields, each required manager
-documentation source, and, when no corporate policy file is configured, every
-missing `review.license` field, and every missing `major_upgrade` caller-review
-field, so one corrected call can satisfy it. Reviews that pass are kept on the
-finding, so a retry sends only the listed findings. Each
+A `PACKAGE_REVIEW_REQUIRED` response groups the gaps found by the package,
+manager, license, and major-upgrade checks. Correct the reported gaps; further
+checks may still reject the merged review. Reviews that pass are kept on the
+finding, so a retry sends only the listed findings. When a rejected review
+returns `review_id`, send only the fields that changed, for example:
+
+```json
+{"package_reviews":{"<finding-id>":{"review_id":"<review-id>","corrections":{"api_changes":"<evidence for this exact target>"}}}}
+```
+
+Corrections replace whole top-level fields, including objects and lists. They
+cannot change the package identity. The server revalidates the merged review
+before presenting approval. If a retry returns a new `review_id`, use that ID.
+Drafts are in-memory only. Changes to the reviewed checkout, guardrails, or
+release plan invalidate the draft; send a full review if no current ID is
+available. If evidence shows an update is unsafe, submit a full exact-target
+review with `blocked_reason`. Each
 listed item returns only the plan identity the review must match (ecosystem,
 manager, package, installed and target versions, files), not the release
 review or qualifiers the host already sent. The reason also says
 to resend `select_security_fixes` with `package_reviews` keyed by finding ID and
 not to call `qualify_package_update` before the human selects, because the
 approval gate refuses qualification until then.
+The guardrail receipt is bound when the approval request is reserved. A second
+request cannot replace the receipt for an open Windows approval window.
 Only selected source-code work still needs the agent to continue. Read
 `get_run_status` when requested; never reopen approved selections. While
 `REQUESTED`/`AWAITING_HUMAN` or `package_execution.status=QUEUED/RUNNING`,
@@ -2463,15 +2480,20 @@ exception-approval dialog; without separate approval the update stays unresolved
 ### Package Update Qualification
 
 Before opening an unchecked package or source fix form, the MCP discovers
-checkout AI rules: root Copilot and editor rules, `AGENTS.md`-style files
-along planned edit paths, scoped editor instruction files, and project
-skills. The host opens applicable rules and returns the inventory receipt;
-this is separate from human approval. Rule text is not copied into MCP
-responses. A changed or unreadable rule blocks server-managed edits until
-the selection is refreshed. For source and audit handoffs, follow the
-listed rules and check for nested instructions on any additional file
-before editing it. Report conflicting requirements rather than bypassing
-project or MCP checks.
+checkout AI rules: root Copilot, GitLab Duo, and editor rules, `AGENTS.md`-style
+files along planned edit paths, scoped editor instruction files, project skills
+(including the GitLab Duo `skills/` and `.agents/skills/` locations),
+and custom agent files under `.github/agents`, `.cursor/agents`, and
+`.claude/agents`. The host opens applicable files and returns the inventory
+receipt. The receipt acknowledges the inventory; it does not prove the host
+read the files or replace human approval. File contents are not copied into MCP
+responses. Changed or unreadable approval-time guardrails block server-managed
+edits until the selection is refreshed. A generated AAA test also checks its
+actual destination before creating directories or writing the file. If that
+destination adds nested rules, the host must read them and return the fresh
+receipt. For host-led source and audit fixes, read applicable files and check
+nested instructions on every additional edit path. Report conflicts rather
+than bypassing project or MCP checks.
 
 Before human fix selection, call `select_package_version(finding_id)` to read
 the public npm registry, NuGet flat-container index, or Maven Central metadata.
@@ -2484,6 +2506,20 @@ prereleases are excluded from the catalog.
 Uncomparable release formats require manual investigation rather than silently
 selecting an older release.
 Publication alone does not establish support or runtime compatibility.
+If the current page does not cover the releases you need, call with the
+returned `next_version_offset`. Validation still uses the full release catalog.
+
+Within one approved batch, the server reuses successful standard documentation
+receipts keyed by page, URL, and markers in a bounded cache. Failed reads and
+custom rule pages are not reused. A later batch starts fresh. Responses above
+16 MiB are rejected without a partial digest; a failed required page blocks
+the edit.
+
+The legacy `generate_local_report` alias remains callable for older clients
+but is not advertised; use `complete_security_run`. Provider prompt caching
+is controlled by the host and model, not the MCP process. A stable tool list
+and startup prompt can be reused by hosts that support caching; a cache hit is
+reported only when the host supplies usage counts.
 
 Read publisher support, runtime requirements and target-version licensing, then
 call the same tool with this review:
@@ -3083,6 +3119,21 @@ The current version produces
 `gitlab_security_mcp/__init__.py`. `--no-deps` builds only this project's artifact,
 not a bundle of its dependencies. Build isolation may download build tools.
 Building does not install the wheel or start an MCP process.
+
+For repeated **local** wheel builds, install the declared backend once in the
+checkout virtual environment, then reuse it instead of creating a new build
+environment each time:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "setuptools>=84.2.1"
+.\.venv\Scripts\python.exe -m pip wheel --no-build-isolation --check-build-dependencies --no-deps --wheel-dir dist .
+```
+
+Use `.venv/bin/python` for the same commands on macOS/Linux. The dependency
+check rejects a missing or outdated backend. Keep the isolated build for
+release artifacts, and run the full checks above before releasing. When
+iterating on source in an editor, use the source launch instead of rebuilding
+or reinstalling either artifact.
 
 ### Increasing the version number
 
@@ -3710,7 +3761,7 @@ installation.
    For a native Copilot connection, stop/start is the restart operation; for an
    editor-managed connection, use **Restart Server** when available.
 5. Check that tool discovery includes `complete_security_run` and
-   `review_false_positives` among the eighteen tools. Run the read-only status
+   `review_false_positives` among the seventeen advertised tools. Run the read-only status
    check in the [VS Code run guide](#running-within-vs-code-and-github-copilot).
    A fresh process normally reports `NOT_STARTED`; review any existing local
    edits before requesting a new run. Its `server_version` must match
@@ -3730,7 +3781,7 @@ installation.
 4. Reopen Cursor and enable/reload the server. Review connection logs and trust
    prompts. If a conversation still has a stale tool list after restarting,
    start a fresh Agent chat; do not treat an old chat response as tool discovery.
-5. Confirm the eighteen tools include `select_security_fixes`, `complete_security_run`,
+5. Confirm the seventeen advertised tools include `select_security_fixes`, `complete_security_run`,
    `submit_false_positive_approvals`, and `choose_software_audit_action`, then run the read-only status check below. Start a
    new remediation run only after reviewing preserved edits and prechecks.
 
@@ -3895,9 +3946,12 @@ install is the fallback when automatic installation cannot be verified; the inst
 the install directory and prints its path. The progress panel header and the status-bar
 tooltip show the MCP server version that wrote the progress file and the
 progress extension's own version (`unknown` for a server that does not report
-one). That line always shows **AI tokens**, with billed and reasoning counts
-marked "not reported" until available. Cache read and cache write follow when
-the hook sent them. The view, archived progress snapshot, and server token
+one). That line shows **AI tokens (latest turn)**, not a workflow total or a
+provider bill. It adds host input and output counts and does not add the
+separately displayed cache or reasoning counts again. If a Copilot call in
+the turn omits input or output, the total is "not reported". An unreadable
+latest turn does not replace a valid earlier receipt. Cache and reasoning
+reflect the counts the host supplied. The view, archived progress snapshot, and server token
 logs exclude checkout receipts timestamped before the current workflow started.
 The view explains that final counts arrive after the agent turn ends,
 if the host supplies them. On Windows, the hook normalizes Cursor's slash-prefixed
@@ -4552,12 +4606,12 @@ Run development commands from this MCP project's root. Use the equivalent
 .\.venv\Scripts\python.exe -W error::DeprecationWarning -W error::ResourceWarning -m pytest -q -W error::pytest.PytestUnraisableExceptionWarning -W error::pytest.PytestUnhandledThreadExceptionWarning
 ```
 
-pytest runs on every CPU core through `pytest-xdist`. `pyproject.toml` sets
-`addopts = "-n auto --dist loadgroup"`, so the commands above, CI, and a single
-test file all run in parallel without extra flags. Tests that time real child
-processes, in `tests/test_commands.py`, share one `xdist_group` and therefore run
-in order on a single worker. Add `-n 0` for a serial run, for example while
-debugging one test.
+pytest defaults to three workers (`-n 3 --dist loadgroup`) to limit startup
+cost and process contention. CI runs the same tests with that default. Tests
+that time real child processes share one `xdist_group` and run on a single
+worker. Use `-n 0` for a single file or node when iterating, or pass a different
+`-n` explicitly to tune a full run for your machine. A targeted run does not
+replace the full release suite.
 
 GitHub Actions runs that check on Python 3.15.2 from
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The workflow grants
@@ -4656,7 +4710,7 @@ for deployment and restart differences.
 
 ## Release history
 
-Dated notes for older releases are in [Release history](docs/release-history.md). This page is the operating guide. The server requires Python 3.15.2 or newer and exposes eighteen tools.
+Dated notes for older releases are in [Release history](docs/release-history.md). This page is the operating guide. The server requires Python 3.15.2 or newer and advertises seventeen tools.
 
 ## Troubleshooting
 
@@ -4677,7 +4731,7 @@ Dated notes for older releases are in [Release history](docs/release-history.md)
 | `VALIDATION_INCOMPLETE` or `VALIDATION_FAILED` | Inspect failures and rollback results. Do not adapt production/tests. Provision missing checks before requalification; preserved user edits require manual cleanup. |
 | Restart interrupts the active run | Inspection snapshots do not authorize a run. When a checkpoint exists, choose **Continue**, **Abort**, or **Decide later** as described in [Interrupted runs](#interrupted-runs-ide-shutdown-or-crash); resume is not automatic. Review preserved files and any explicit recovery error. |
 | Source hotfix appears ignored | Confirm the host uses the root source launcher and restart the MCP process between runs. |
-| An installed wheel still shows old behavior or fewer than eighteen tools | Verify `pip show gitlab-security-mcp` in the exact configured environment, confirm the launcher path, and stop/start the correct host/harness connection. A source-clone update does not replace an installed wheel. Start a fresh Agent chat if discovery remains stale. |
+| An installed wheel still shows old behavior or a stale tool list | Verify `pip show gitlab-security-mcp` in the exact configured environment, confirm the launcher path, and stop/start the correct host/harness connection. A source-clone update does not replace an installed wheel. Start a fresh Agent chat if discovery remains stale. |
 | `WinError 32` during installation | Close all VS Code/Cursor windows, including Agents/background windows, and retry the helper from standalone PowerShell. It detects a lock before pip changes the installation; it never terminates applications automatically. |
 | `Unexpected token 'install'` or a quoted pip path in PowerShell | Use the installer helper as one command, or run venv creation and pip installation as separate commands. An executable path in quotes needs PowerShell's `&` invocation operator. Do not join the two examples into one expression. |
 | `Ignoring invalid distribution ~itlab-security-mcp` | An interrupted install left recovery directories. The helper reports exact leftover paths without deleting them; resolve the file lock and repair the installation before manually reviewing any leftovers. A newer-pip notice is informational. |

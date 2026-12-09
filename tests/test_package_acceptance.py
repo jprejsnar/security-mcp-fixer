@@ -843,8 +843,20 @@ def test_native_preparation_reports_license_gaps_with_manager_gaps(tmp_path):
     assert set(required["plan"]) == {"ecosystem", "manager", "package", "target"}
 
 
-def test_native_preparation_keeps_accepted_reviews_for_the_retry(tmp_path, monkeypatch):
-    """A retry resends only the rejected review; accepted ones are not paid for twice."""
+@pytest.mark.parametrize(
+    "retry_mode",
+    [
+        "full",
+        "correction",
+        "checkout_changed",
+        "target_changed",
+        "invalid_documentation",
+    ],
+)
+def test_native_preparation_keeps_accepted_reviews_for_the_retry(
+    tmp_path, monkeypatch, retry_mode
+):
+    """Keep accepted reviews and revalidate corrections only for a current draft."""
     # Arrange
     plans = {
         name: {
@@ -870,15 +882,44 @@ def test_native_preparation_keeps_accepted_reviews_for_the_retry(tmp_path, monke
     del bad["api_changes"]
     candidates = engine.fix_selection_candidates()["candidates"]
     first = engine.prepare_package_updates(candidates, {"good": good, "bad": bad})
-    bad["api_changes"] = "No caller changes"
+    (required,) = first["required_reviews"]
+    correction = {"api_changes": "No caller changes"}
+    retry = {
+        "review_id": required["review_id"],
+        "corrections": correction,
+    }
+    if retry_mode == "full":
+        retry = {**bad, **correction}
+    if retry_mode == "checkout_changed":
+        (tmp_path / "changed.txt").write_text("new checkout evidence", encoding="utf-8")
+    if retry_mode == "target_changed":
+        plans["bad"]["target"] = "1.0.2"
+        candidates = engine.fix_selection_candidates()["candidates"]
+    if retry_mode == "invalid_documentation":
+        retry["corrections"] = {"documentation": "not a documentation object"}
 
     # Act
-    retried = engine.prepare_package_updates(candidates, {"bad": bad})
+    retried = engine.prepare_package_updates(candidates, {"bad": retry})
 
     # Assert
-    assert [item["finding_id"] for item in first["required_reviews"]] == ["bad"]
-    assert retried["status"] == "READY"
-    assert set(retried["reviews"]) == {"good", "bad"}
+    assert required["finding_id"] == "bad"
+    assert "API-change analysis" in required["reason"]
+    if retry_mode in {"checkout_changed", "target_changed"}:
+        assert retried["status"] == "PACKAGE_REVIEW_REQUIRED"
+        (rejected,) = retried["required_reviews"]
+        assert rejected["finding_id"] == "bad"
+        assert "stale or unknown" in rejected["reason"]
+        assert "review_id" not in rejected
+    elif retry_mode == "invalid_documentation":
+        assert retried["status"] == "PACKAGE_REVIEW_REQUIRED"
+        (rejected,) = retried["required_reviews"]
+        assert "complete official package documentation" in rejected["reason"]
+        assert rejected["review_id"] != required["review_id"]
+        return
+    else:
+        assert retried["status"] == "READY"
+        assert retried["reviews"] == {"good": good, "bad": {**bad, **correction}}
+    assert not engine.state.package_review_drafts
 
 
 def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path):

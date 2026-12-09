@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+
+_ARCHIVES_DIRECTORY_PREFIX = "log-archives"
+_MIRROR_DIRECTORY_PREFIX = "progress-mirror"
+_NVD_DIRECTORY_PREFIX = "nvd-schedule"
+
+
+def _isolated_directory(factory: pytest.TempPathFactory, prefix: str) -> Path:
+    """Keep fixture files outside the checkout without scanning prior tests' paths."""
+    return factory.mktemp(f"{prefix}-{uuid4().hex}", numbered=False)
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +29,7 @@ def isolated_progress_mirror(tmp_path_factory, monkeypatch):
     """Keep editor progress mirrors out of the developer's real home directory."""
     from gitlab_security_mcp.progress import publish as progress
 
-    directory = tmp_path_factory.mktemp("progress-mirror")
+    directory = _isolated_directory(tmp_path_factory, _MIRROR_DIRECTORY_PREFIX)
     monkeypatch.setenv("GITLAB_SECURITY_PROGRESS_DIR", str(directory))
     monkeypatch.setattr(progress, "_last_prune", None)
     yield directory
@@ -30,7 +40,7 @@ def isolated_progress_mirror(tmp_path_factory, monkeypatch):
 @pytest.fixture(autouse=True)
 def isolated_log_archives(tmp_path_factory, monkeypatch):
     """Never put regression-test archives in the developer's audit reports folder."""
-    directory = tmp_path_factory.mktemp("log-archives")
+    directory = _isolated_directory(tmp_path_factory, _ARCHIVES_DIRECTORY_PREFIX)
     monkeypatch.setattr(
         "gitlab_security_mcp.gitlab.artifacts.LOG_ARCHIVE_DIRECTORY", str(directory)
     )
@@ -54,7 +64,7 @@ def nvd_clock(monkeypatch, tmp_path_factory):
 
     now = [0.0]
     waits = []
-    schedule = tmp_path_factory.mktemp("nvd-schedule")
+    schedule = _isolated_directory(tmp_path_factory, _NVD_DIRECTORY_PREFIX)
 
     def wait(seconds):
         """Advance the virtual rate-limit clock instead of sleeping."""

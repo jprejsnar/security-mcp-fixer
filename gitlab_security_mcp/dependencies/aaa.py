@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from gitlab_security_mcp.dependencies.manifests import _read_json, iter_files
@@ -21,7 +22,13 @@ DEPENDENCY_STRATEGIES = {
 }
 
 
-def generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
+def generate_aaa_test(
+    root: Path,
+    finding: dict,
+    change: dict | None,
+    *,
+    before_write: Callable[[str], dict | None] | None = None,
+) -> dict:
     """Write one Arrange-Act-Assert test that checks the applied change.
 
     Dependency updates rely on qualified product checks and host-authored
@@ -29,7 +36,7 @@ def generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
     file is never overwritten.
     """
     try:
-        return _generate_aaa_test(root, finding, change)
+        return _generate_aaa_test(root, finding, change, before_write)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         log_unexpected(exc, f"AAA test generation {finding.get('id')}")
         return {
@@ -39,7 +46,12 @@ def generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
         }
 
 
-def _generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
+def _generate_aaa_test(
+    root: Path,
+    finding: dict,
+    change: dict | None,
+    before_write: Callable[[str], dict | None] | None,
+) -> dict:
     """Publish an oracle-backed test only for supported behavior changes."""
     finding_id = finding.get("id")
     if not change:
@@ -81,6 +93,9 @@ def _generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
         }
     slug = _slug(finding_id or "finding")
     path, contents = _render(root, project_dir, framework, slug, oracle, target)
+    relative = _rel(root, path)
+    if before_write is not None and (blocker := before_write(relative)):
+        return blocker
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         atomic_write_text(path, contents, exclusive=True)
@@ -88,13 +103,13 @@ def _generate_aaa_test(root: Path, finding: dict, change: dict | None) -> dict:
         return {
             "status": "NOT_GENERATED",
             "finding_id": finding_id,
-            "reason": f"{_rel(root, path)} already exists and was not overwritten.",
+            "reason": f"{relative} already exists and was not overwritten.",
         }
     return {
         "status": "GENERATED",
         "finding_id": finding_id,
         "framework": framework,
-        "path": _rel(root, path),
+        "path": relative,
         "oracle": oracle,
     }
 

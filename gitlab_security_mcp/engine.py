@@ -228,9 +228,11 @@ _PROBLEM_SEPARATOR = " "
 # A review that passed in a batch with other rejected reviews; reused on retry.
 _ACCEPTED_PACKAGE_REVIEW = "acceptedPackageReview"
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
-    "- Resolve reason or shared_review_reasons[reason_ref]. Keep accepted reviews; copy each requested plan's ecosystem/package/target.\n"
-    "- Retry select_security_fixes only with new or corrected package_reviews keyed by finding ID. "
-    "Use the startup qualification schema. If unsafe, submit those exact fields and blocked_reason. Do not invent evidence.\n"
+    "- Resolve reason or shared_review_reasons[reason_ref]; cite any shared_manager_documentation[manager_docs_ref].\n"
+    "- Retry with package_reviews keyed by finding ID. If review_id is returned, send "
+    "{review_id, corrections:{changed top-level fields only}}; objects and lists replace whole fields. "
+    "Otherwise send the full exact-target review. api_changes is a nonempty string.\n"
+    "- If unsafe, submit identity and blocked_reason. Do not invent evidence.\n"
     "- No unchanged retries. If review cannot finish, use the returned deferral guidance. "
     "Do not call qualify_package_update now; the Windows form handles selected updates."
 )
@@ -1025,6 +1027,7 @@ class Engine:
         *,
         request_id: str | None = None,
         presentation: str = "HOST_FORM",
+        guardrails: tuple[tuple[str, ...], str | None] | None = None,
     ) -> dict:
         """Record only host-form selections against an unchanged candidate snapshot."""
         from gitlab_security_mcp.session.fix_selection import (
@@ -1039,6 +1042,7 @@ class Engine:
             reason,
             request_id=request_id,
             presentation=presentation,
+            guardrails=guardrails,
         )
 
     @_serialized
@@ -1059,13 +1063,21 @@ class Engine:
         )
 
     @_serialized
-    def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict:
+    def prepare_package_updates(
+        self,
+        candidates: list[dict],
+        reviews: dict,
+        *,
+        guardrails: tuple[tuple[str, ...], str | None] | None = None,
+    ) -> dict:
         """Require target-specific AI evidence before opening an autonomous package form."""
         from gitlab_security_mcp.session.fix_selection import (
             prepare_package_updates as prepare_package_updates_body,
         )
 
-        return prepare_package_updates_body(self, candidates, reviews)
+        return prepare_package_updates_body(
+            self, candidates, reviews, guardrails=guardrails
+        )
 
     def execute_selected_package_updates(
         self,
@@ -1138,8 +1150,15 @@ class Engine:
         return apply_minimal_fix_body(self, finding_id)
 
     @_serialized
-    def generate_aaa_test(self, finding_id: str) -> dict:
+    def generate_aaa_test(
+        self, finding_id: str, *, project_guardrails_receipt: str | None = None
+    ) -> dict:
         """Add an AAA test only when the change has an oracle and a known framework."""
+        from gitlab_security_mcp.review.project_guardrails import (
+            discover_project_guardrails,
+            require_project_guardrails,
+        )
+
         finding = self._finding(finding_id)
         if finding is None:
             return {"status": "ERROR", "reason": "Finding not found"}
@@ -1158,7 +1177,23 @@ class Engine:
             ),
             None,
         )
-        result = generate_aaa_test(self.repo_root, finding, change)
+        targets, approved_receipt = self._reviewed_project_guardrails
+
+        def check_test_path(path: str) -> dict | None:
+            """Check the actual generated path before creating files or directories."""
+            inventory = discover_project_guardrails(self.repo_root, (*targets, path))
+            if (
+                "status" not in inventory
+                and inventory.get("receipt") == approved_receipt
+            ):
+                return None
+            return require_project_guardrails(
+                inventory, project_guardrails_receipt, for_generated_test=True
+            )
+
+        result = generate_aaa_test(
+            self.repo_root, finding, change, before_write=check_test_path
+        )
         self._drop_snapshot()
         if result.get("status") == "GENERATED":
             self.state.changes.append(

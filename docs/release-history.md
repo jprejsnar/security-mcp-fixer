@@ -1,8 +1,27 @@
 # Release history
 
-These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md). The server requires Python 3.15.2 or newer and exposes eighteen tools. A sentence below that names an older Python floor, or fifteen or sixteen tools, describes that release.
+These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md).
 
 ## 2026-12-08
+
+Rebuilt the Windows release artifacts with the patched 2026-12-08 checkout
+and refreshed the progress extension fallback package for that release.
+
+Limited default test concurrency and removed repeated directory scans from
+isolated test fixtures. Documented a checked local wheel build that reuses
+the installed backend while release builds remain isolated.
+
+Added GitLab Duo rules and skills and custom agent files to checkout guardrail receipts, clarified
+pre-edit instructions for host-led fixes, and made generated AAA tests
+require acknowledgment of additional rules at the actual write destination.
+
+Bound guardrail receipts to reserved approval requests, prevented repeat checkout walks on a failed draft snapshot, and made malformed documentation corrections return review errors. Oversized publisher responses and damaged usage turns no longer produce partial evidence or counts.
+
+Package-selection retries accept field corrections against a rejected review draft. Drafts are scoped to the live run, finding, checkout, guardrails, and release plan; merged evidence must pass the same checks before human approval.
+
+Clarified progress token usage as the latest turn's input-plus-output total, not billing. Copilot receipts no longer advertise a complete total when a call omits input or output, and the progress view rejects undated receipts for a dated workflow.
+
+Preserved mixed line endings in pnpm workspace pin edits, and shared successful exact documentation reads within one approved batch. Reduced discovery and package-review payloads: legacy report calls remain compatible but are not advertised, stable catalogs page older versions, and retries share duplicated errors and documentation URLs.
 
 Shortened package catalog guidance and clarified the exact-target handoff: major upgrades require reviewed API and caller evidence, not build-only trials. Selection retries retain the major flag, and selected plans remind reviewers to cite manager documentation and explain the update strategy.
 

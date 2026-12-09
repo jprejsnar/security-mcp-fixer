@@ -117,8 +117,8 @@ _LOG_AI_TOKENS = "AI tokens %s"
 _LOG_COULD_NOT_WRITE_AI_TOKEN_LOG = "Could not write AI token log: %s"
 _TOOLS_LIST_TASK = "tools/list"
 _REASON_CATALOG_REPEAT = (
-    "Same catalog as an earlier tools/list in this process; the host already "
-    "holds it, so this listing adds no catalog tokens."
+    "Same catalog as an earlier tools/list in this process; the estimate is "
+    "not repeated here. Host prompt inclusion and caching are not known."
 )
 _catalog_lock = threading.Lock()
 _logged_catalogs: set[str] = set()
@@ -130,9 +130,9 @@ _AI_TOKEN_REASONING_UNREPORTED = (
     "reasoning counts."
 )
 _AI_TOKEN_REASONING_REPORTED = (
-    "billed_tokens is the host input_tokens plus output_tokens. Cache read and "
-    "cache write are included in input_tokens. reasoning_tokens is the host "
-    "reasoning count, or null when the host omitted it."
+    "The legacy billed_tokens field uses input_tokens plus output_tokens unless "
+    "supplied explicitly. It is not a billing receipt. Cache and reasoning "
+    "counts are reported separately, or null when absent."
 )
 _PROGRESS_TEXT_PREFIX = "## Execution Progress"
 _REASON_INSTRUCTIONS = (

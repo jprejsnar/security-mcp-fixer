@@ -94,6 +94,7 @@ def _package_pin_note(finding: dict, proposed: dict) -> str:
 
 def _invalidate_release_review(engine, finding: dict, plan: dict) -> None:
     """Persist a rejected review without leaving earlier qualification usable."""
+    engine.state.package_review_drafts.pop(finding["id"], None)
     finding.pop("packageQualification", None)
     plan.pop("release_selection", None)
     if finding.get("packageVersionSelection"):
@@ -188,6 +189,7 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
         if selection["target"] is None:
             selection["status"] = "BLOCKED"
             finding["packageVersionSelection"] = engine_module.deepcopy(selection)
+            self.state.package_review_drafts.pop(finding_id, None)
             finding.pop("packageQualification", None)
             plan.pop("release_selection", None)
             self._remember()
@@ -239,6 +241,7 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
         finding["packageVersionSelection"] = engine_module.deepcopy(selection)
         proposed["release_selection"] = selection
         finding["proposedFix"] = proposed
+        self.state.package_review_drafts.pop(finding_id, None)
         finding.pop("packageQualification", None)
         evidence.extend(
             item

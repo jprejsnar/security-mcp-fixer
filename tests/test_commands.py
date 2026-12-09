@@ -1435,7 +1435,10 @@ def test_vscode_stop_reads_billed_cache_and_reasoning_from_the_session_log(
     assert "secret chain of thought" not in stored
 
 
-def test_sdk_stop_reads_usage_records_for_only_the_last_turn(monkeypatch, tmp_path):
+@pytest.mark.parametrize("last_output", [2, None])
+def test_sdk_stop_reads_usage_records_for_only_the_last_turn(
+    monkeypatch, tmp_path, last_output
+):
     """The SDK supplies structured usage records even without a Chat debug log."""
     # Arrange
     from gitlab_security_mcp.progress.model_usage import record_model_usage
@@ -1459,12 +1462,15 @@ def test_sdk_stop_reads_usage_records_for_only_the_last_turn(monkeypatch, tmp_pa
         "type": usage_event,
         "data": {"apiCallIdFromUsageId": "current", "usage": usage},
     }
+    final_usage = {"inputTokens": 6}
+    if last_output is not None:
+        final_usage["outputTokens"] = last_output
     events = (
         {"type": usage_event, "data": {"usage": {"inputTokens": 99}}},
         {"type": "user.message", "data": {"content": "not copied"}},
         current,
         current,
-        {"type": usage_event, "data": {"usage": {"inputTokens": 6, "outputTokens": 2}}},
+        {"type": usage_event, "data": {"usage": final_usage}},
     )
     log.write_text(
         "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
@@ -1482,7 +1488,12 @@ def test_sdk_stop_reads_usage_records_for_only_the_last_turn(monkeypatch, tmp_pa
 
     # Assert
     assert recorded is not None
-    assert recorded["billed_tokens"] == 33
+    assert recorded["input_tokens"] == 26
+    if last_output is None:
+        assert "output_tokens" not in recorded
+        assert "billed_tokens" not in recorded
+    else:
+        assert recorded["billed_tokens"] == 33
     assert recorded["cache_read_tokens"] == 8
     assert recorded["reasoning_tokens"] == 1
     assert "not copied" not in (tmp_path / "model-usage.json").read_text(
@@ -1529,6 +1540,29 @@ def test_large_copilot_log_reports_only_a_complete_latest_turn(
     assert (
         model_usage._LOG_COPILOT_LOG_TRUNCATED % (log.name, byte_limit) in caplog.text
     )
+
+
+def test_copilot_usage_withholds_total_for_damaged_latest_turn(tmp_path, caplog):
+    """Do not treat counts following a damaged log line as a full turn."""
+    # Arrange
+    from gitlab_security_mcp.progress import model_usage
+
+    log = tmp_path / "events.jsonl"
+    event = {
+        "type": model_usage._COPILOT_USAGE_EVENT,
+        "data": {"usage": {"inputTokens": 20, "outputTokens": 5}},
+    }
+    turn_start = {"type": model_usage._COPILOT_USER_MESSAGE}
+    log.write_text(
+        f"{json.dumps(turn_start)}\n{{broken\n{json.dumps(event)}\n", encoding="utf-8"
+    )
+
+    # Act
+    counts = model_usage._counts_from_log(log)
+
+    # Assert
+    assert counts is None
+    assert "counts withheld" in caplog.text
 
 
 def test_installed_model_usage_hook_runs_from_another_checkout(tmp_path, monkeypatch):

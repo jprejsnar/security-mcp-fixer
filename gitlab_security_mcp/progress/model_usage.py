@@ -47,6 +47,7 @@ _COUNT_FIELDS = (
     _REASONING_TOKENS,
     _BILLED_TOKENS,
 )
+_TURN_TOTAL_FIELDS = (_INPUT_TOKENS, _OUTPUT_TOKENS)
 _FIELD_ALIASES = {
     _INPUT_TOKENS: (_INPUT_TOKENS, "inputTokens"),
     _OUTPUT_TOKENS: (_OUTPUT_TOKENS, "outputTokens"),
@@ -92,6 +93,9 @@ _LOG_COPILOT_LOG_TRUNCATED = (
     "Copilot usage log %s exceeded %s bytes; usage requires a turn start in the tail"
 )
 _LOG_COPILOT_LOG_LINES = "Copilot usage log %s skipped %s unreadable line(s)"
+_LOG_COPILOT_TURN_DAMAGED = (
+    "Copilot usage log %s has an incomplete or unreadable latest turn; counts withheld"
+)
 _COPILOT_LOG_ROOT_ENV = "GITLAB_SECURITY_COPILOT_LOG_ROOT"
 _MAX_COPILOT_LOG_BYTES = 32 * 1024 * 1024
 _COPILOT_LOG_NAME = "main.jsonl"
@@ -287,8 +291,10 @@ def _event_counts(event: dict) -> dict[str, int] | None:
 def _counts_from_log(path: Path) -> dict[str, int] | None:
     """Sum the last turn's model calls. A repeated span is counted once."""
     totals: dict[str, int] = {}
+    incomplete: set[str] = set()
     seen: set[str] = set()
     skipped = 0
+    damaged_turn = False
     try:
         with path.open("rb") as handle:
             size = handle.seek(0, os.SEEK_END)
@@ -313,13 +319,16 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
                 except json.JSONDecodeError, UnicodeDecodeError:
                     if line.endswith(b"\n"):
                         skipped += 1
+                    damaged_turn = True
                     continue
                 if not isinstance(event, dict):
                     continue
                 kind = event.get("type")
                 if isinstance(kind, str) and kind in _TURN_RESET_TYPES:
                     turn_started = True
+                    damaged_turn = False
                     totals.clear()
+                    incomplete.clear()
                     seen.clear()
                     continue
                 if not turn_started:
@@ -336,6 +345,9 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
                     continue
                 if isinstance(span, str):
                     seen.add(span)
+                incomplete.update(
+                    field for field in _TURN_TOTAL_FIELDS if field not in counts
+                )
                 for field in _COUNT_FIELDS:
                     if (value := counts.get(field)) is not None:
                         totals[field] = totals.get(field, 0) + value
@@ -344,7 +356,14 @@ def _counts_from_log(path: Path) -> dict[str, int] | None:
         return None
     if skipped:
         logger.warning(_LOG_COPILOT_LOG_LINES, path.name, skipped)
+    if damaged_turn:
+        logger.warning(_LOG_COPILOT_TURN_DAMAGED, path.name)
+        return None
     if _INPUT_TOKENS not in totals and _OUTPUT_TOKENS not in totals:
+        return None
+    for field in incomplete:
+        totals.pop(field, None)
+    if not totals:
         return None
     if _INPUT_TOKENS in totals and _OUTPUT_TOKENS in totals:
         totals[_BILLED_TOKENS] = totals[_INPUT_TOKENS] + totals[_OUTPUT_TOKENS]

@@ -4005,7 +4005,13 @@ def test_image_bump_and_aaa_test(repo):
     """Image bump and aaa test."""
     # Arrange
     from gitlab_security_mcp import report, workflow
+    from gitlab_security_mcp.review.project_guardrails import REVIEW_REQUIRED
 
+    nested_scope = repo / "test"
+    nested_scope.mkdir()
+    nested_rule = nested_scope / "AGENTS.md"
+    nested_rule.write_text("Check test conventions.", encoding="utf-8")
+    generated_dir = nested_scope / "security"
     (repo / "Dockerfile").write_text("FROM nginx:1.25.1\n", encoding="utf-8")
     (repo / "package.json").write_text(
         json.dumps(
@@ -4064,7 +4070,16 @@ def test_image_bump_and_aaa_test(repo):
     # Act
     decision = engine.verify_security_finding("img")
     applied = engine.apply_minimal_fix("img")
-    generated = engine.generate_aaa_test("img")
+    blocked = engine.generate_aaa_test("img")
+    untouched = not generated_dir.exists()
+    inventory = blocked["project_guardrails"]
+    nested_rule.write_text("Test conventions changed.", encoding="utf-8")
+    stale = engine.generate_aaa_test(
+        "img", project_guardrails_receipt=inventory["receipt"]
+    )
+    generated = engine.generate_aaa_test(
+        "img", project_guardrails_receipt=stale["project_guardrails"]["receipt"]
+    )
     test_text = (repo / generated["path"]).read_text(encoding="utf-8")
     engine.state.changes[0]["validation_pending"] = False
     payload, _markdown = report.render(
@@ -4078,6 +4093,9 @@ def test_image_bump_and_aaa_test(repo):
     assert "nginx:1.27.0" in (repo / "Dockerfile").read_text(encoding="utf-8")
     assert all(item["ok"] for item in applied["change"]["documentation"])
     assert any(item["name"] == "docker" for item in applied["change"]["documentation"])
+    assert blocked["status"] == stale["status"] == REVIEW_REQUIRED
+    assert untouched
+    assert inventory["rules"] == [nested_rule.relative_to(repo).as_posix()]
     assert generated["status"] == "GENERATED"
     assert "Arrange" in test_text and "Act" in test_text and "Assert" in test_text
     unresolved = next(row for row in payload["unresolved_issues"] if row["id"] == "img")
@@ -4648,7 +4666,7 @@ def test_mcp_discovery_catalog_stays_within_context_budget():
         ensure_ascii=False,
     )
     # Assert
-    # 12,500 leaves room for the interrupted-run tool (about 530 characters).
+    assert "generate_local_report" not in {tool.name for tool in tools}
     assert len(catalog) < 12_500
 
 

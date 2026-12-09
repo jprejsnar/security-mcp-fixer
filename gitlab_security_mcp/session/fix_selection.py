@@ -6,12 +6,18 @@ body does not take that lock again.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 from copy import deepcopy
 from subprocess import SubprocessError
 from uuid import uuid4
 
-from gitlab_security_mcp.review.official_docs import manager_documentation
+from gitlab_security_mcp.review.official_docs import (
+    BatchDocumentation,
+    manager_documentation,
+    reuse_batch_documentation,
+)
 from gitlab_security_mcp.review.project_guardrails import (
     candidate_targets,
     discover_project_guardrails,
@@ -19,8 +25,10 @@ from gitlab_security_mcp.review.project_guardrails import (
 )
 from gitlab_security_mcp.review.qualification import (
     PACKAGE_ECOSYSTEMS,
+    PACKAGE_REVIEW_IDENTITY,
     review_major_upgrade,
 )
+from gitlab_security_mcp.state import PackageReviewDraft
 from gitlab_security_mcp.util import log_unexpected, utc_now_iso
 from gitlab_security_mcp.workflow import JOB_PACKAGES, JOB_SOURCE
 
@@ -28,6 +36,19 @@ _SELECTION_WAITING = frozenset({"REQUESTED", "AWAITING_HUMAN"})
 _LOG_PACKAGE_REVIEWS_MISSING_OR_MISMATCHED = (
     "Package review preparation needs exact-target evidence for %s finding(s)"
 )
+_REVIEW_ID = "review_id"
+_REVIEW_CORRECTIONS = "corrections"
+_STALE_REVIEW_DRAFT = (
+    "Review draft is stale or unknown. Submit a full review for the current plan."
+)
+_INVALID_REVIEW_CORRECTIONS = (
+    "Send only review_id and a nonempty corrections object; replace changed "
+    "top-level fields without changing ecosystem, package or target."
+)
+_UNCHANGED_REVIEW_DRAFT = (
+    "No review fields changed. Correct the reported gaps before retrying."
+)
+_REVIEW_DRAFT_SNAPSHOT = "binding a package review draft to the checkout"
 _SELECTION_AUTHORIZATION_MESSAGE = (
     "Only selected issues authorize remediation edits. Authorization is not proof of a safe fix. "
     "Skipped issues remain unresolved, not false positives. False-positive dismissal requires separate human approval."
@@ -260,6 +281,7 @@ def record_fix_selection(
     *,
     request_id: str | None = None,
     presentation: str = "HOST_FORM",
+    guardrails: tuple[tuple[str, ...], str | None] | None = None,
 ) -> dict:
     """Record only host-form selections against an unchanged candidate snapshot."""
     from gitlab_security_mcp import engine as engine_module
@@ -317,6 +339,8 @@ def record_fix_selection(
         for item in candidates
         if item["id"] in selected_ids
     }
+    if status == "REQUESTED" and guardrails is not None:
+        self._reviewed_project_guardrails = guardrails
     self.state.fix_selection = {
         "request_id": uuid4().hex if status == "REQUESTED" else request_id,
         "status": status,
@@ -456,7 +480,13 @@ def run_approved_fix(
     return getattr(self, operation)(*args, **kwargs)
 
 
-def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict:
+def prepare_package_updates(
+    self,
+    candidates: list[dict],
+    reviews: dict,
+    *,
+    guardrails: tuple[tuple[str, ...], str | None] | None = None,
+) -> dict:
     """Require target-specific AI evidence before opening an autonomous package form."""
     from gitlab_security_mcp import engine as engine_module
 
@@ -481,13 +511,35 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
     required = []
     missing_exact_review = []
     license_required = self._license_review_required()
+    drafts = self.state.package_review_drafts
+    scope = guardrails if guardrails is not None else self._reviewed_project_guardrails
+    digest: str | None = None
+    review_tree: dict[str, str] | None = None
+    snapshot_failed = False
+
+    def checkout_digest() -> str | None:
+        """Hash the bounded checkout snapshot at most once, including on failure."""
+        nonlocal digest, review_tree, snapshot_failed
+        if digest is None and not snapshot_failed:
+            try:
+                review_tree = engine_module.tree_snapshot(self.repo_root)
+            except (OSError, ValueError, RuntimeError) as exc:
+                snapshot_failed = True
+                log_unexpected(exc, _REVIEW_DRAFT_SNAPSHOT)
+                return None
+            canonical = json.dumps(review_tree, sort_keys=True, separators=(",", ":"))
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return digest
+
     for item in candidates:
-        finding = self._finding(item["id"]) or {}
+        finding_id = item["id"]
+        finding = self._finding(finding_id) or {}
         plan = finding.get("proposedFix") or {}
         if plan.get("ecosystem") not in PACKAGE_ECOSYSTEMS:
             continue
         selection = finding.get("packageVersionSelection") or {}
         if selection.get("status") == "BLOCKED" and selection.get("target") is None:
+            drafts.pop(finding_id, None)
             prepared[item["id"]] = {
                 **{key: plan.get(key) for key in ("ecosystem", "package", "target")},
                 "blocked_reason": (
@@ -496,21 +548,69 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
                 ),
             }
             continue
-        review = reviews.get(item["id"])
-        if not isinstance(review, dict):
+        review = reviews.get(finding_id)
+        retry = {
+            "finding_id": finding_id,
+            "plan": engine_module._review_retry_plan(plan),
+            "manager_documentation": manager_documentation(plan),
+        }
+        draft = drafts.get(finding_id)
+        is_correction = isinstance(review, dict) and (
+            _REVIEW_ID in review or _REVIEW_CORRECTIONS in review
+        )
+        if is_correction or (review is None and draft is not None):
+            current_draft = (
+                draft is not None
+                and draft.plan == plan
+                and draft.guardrails == scope
+                and draft.tree_digest == checkout_digest()
+            )
+            if draft is None or not current_draft:
+                drafts.pop(finding_id, None)
+                required.append({**retry, "reason": _STALE_REVIEW_DRAFT})
+                continue
+            if review is None:
+                required.append(
+                    {**retry, "reason": draft.reason, _REVIEW_ID: draft.review_id}
+                )
+                continue
+            if review.get(_REVIEW_ID) != draft.review_id:
+                required.append({**retry, "reason": _STALE_REVIEW_DRAFT})
+                continue
+            corrections = review.get(_REVIEW_CORRECTIONS)
+            if (
+                review.keys() != {_REVIEW_ID, _REVIEW_CORRECTIONS}
+                or not isinstance(corrections, dict)
+                or not corrections
+                or corrections.keys()
+                & {*PACKAGE_REVIEW_IDENTITY, _REVIEW_ID, _REVIEW_CORRECTIONS}
+            ):
+                required.append(
+                    {
+                        **retry,
+                        "reason": _INVALID_REVIEW_CORRECTIONS,
+                        _REVIEW_ID: draft.review_id,
+                    }
+                )
+                continue
+            review = {**draft.review, **corrections}
+            if review == draft.review:
+                required.append(
+                    {
+                        **retry,
+                        "reason": _UNCHANGED_REVIEW_DRAFT,
+                        _REVIEW_ID: draft.review_id,
+                    }
+                )
+                continue
+        elif not isinstance(review, dict):
             stored = (finding.get("packageQualification") or {}).get(
                 "review"
             ) or finding.get(engine_module._ACCEPTED_PACKAGE_REVIEW)
             if isinstance(stored, dict):
                 review = stored
-        retry = {
-            "finding_id": item["id"],
-            "plan": engine_module._review_retry_plan(plan),
-            "manager_documentation": manager_documentation(plan),
-        }
         if not isinstance(review, dict) or any(
-            review.get(key) != plan.get(key)
-            for key in ("ecosystem", "package", "target")
+            review.get(key) != plan.get(key) for key in PACKAGE_REVIEW_IDENTITY
         ):
             required.append(retry)
             missing_exact_review.append((retry, plan))
@@ -526,6 +626,7 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
                     )
                 prepared[item["id"]] = deepcopy(review)
                 finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
+                drafts.pop(finding_id, None)
                 continue
             problems = engine_module._package_review_problems(
                 plan, review, license_required=license_required
@@ -541,17 +642,31 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
             warnings[item["id"]] = policy.get("warnings", [])
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             log_unexpected(exc, f"package review preparation {item['id']}")
-            required.append({**retry, "reason": str(exc)})
+            retry["reason"] = str(exc)
+            if isinstance(reviews.get(finding_id), dict):
+                drafts.pop(finding_id, None)
+                if (snapshot_digest := checkout_digest()) is not None:
+                    draft = PackageReviewDraft(
+                        uuid4().hex,
+                        deepcopy(review),
+                        deepcopy(plan),
+                        snapshot_digest,
+                        scope,
+                        retry["reason"],
+                    )
+                    drafts[finding_id] = draft
+                    retry[_REVIEW_ID] = draft.review_id
+            required.append(retry)
         else:
+            drafts.pop(finding_id, None)
             prepared[item["id"]] = deepcopy(review)
             # A later retry may resend only the rejected reviews.
             finding[engine_module._ACCEPTED_PACKAGE_REVIEW] = deepcopy(review)
     if required:
-        shared = {}
+        grouped = {}
         if missing_exact_review:
-            grouped = {}
             for retry, plan in missing_exact_review:
-                reason = engine_module._PROBLEM_SEPARATOR.join(
+                retry["reason"] = engine_module._PROBLEM_SEPARATOR.join(
                     [
                         engine_module._RAISE_PROVIDE_THE_COMPLETE_COMPATIBILITY_LICENSE_REVIEW_FOR_THIS,
                         *engine_module._package_review_problems(
@@ -559,23 +674,38 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
                         ),
                     ]
                 )
-                grouped.setdefault(reason, []).append(retry)
-            for reason, rows in grouped.items():
-                if len(rows) == 1:
-                    rows[0]["reason"] = reason
-                    continue
-                key = str(len(shared) + 1)
-                shared[key] = reason
-                for retry in rows:
-                    retry["reason_ref"] = key
             engine_module.logger.warning(
                 _LOG_PACKAGE_REVIEWS_MISSING_OR_MISMATCHED, len(missing_exact_review)
             )
+        shared = {}
+        docs_groups = {}
+        shared_docs = {}
+        for retry in required:
+            grouped.setdefault(retry["reason"], []).append(retry)
+            if retry["manager_documentation"]:
+                docs_groups.setdefault(
+                    tuple(retry["manager_documentation"]), []
+                ).append(retry)
+        for reason, rows in grouped.items():
+            if len(rows) > 1:
+                key = str(len(shared) + 1)
+                shared[key] = reason
+                for retry in rows:
+                    retry.pop("reason")
+                    retry["reason_ref"] = key
+        for urls, rows in docs_groups.items():
+            if len(rows) > 1:
+                key = str(len(shared_docs) + 1)
+                shared_docs[key] = list(urls)
+                for retry in rows:
+                    retry.pop("manager_documentation")
+                    retry["manager_docs_ref"] = key
         self._remember()
         return {
             "status": "PACKAGE_REVIEW_REQUIRED",
             "required_reviews": required,
             **({"shared_review_reasons": shared} if shared else {}),
+            **({"shared_manager_documentation": shared_docs} if shared_docs else {}),
             "message": engine_module._PACKAGE_REVIEW_REQUIRED_MESSAGE,
         }
     return {
@@ -586,7 +716,11 @@ def prepare_package_updates(self, candidates: list[dict], reviews: dict) -> dict
         and all(
             prepared.get(item["id"], {}).get("blocked_reason") for item in candidates
         ),
-        "tree": engine_module.tree_snapshot(self.repo_root),
+        "tree": (
+            review_tree
+            if review_tree is not None
+            else engine_module.tree_snapshot(self.repo_root)
+        ),
     }
 
 
@@ -651,6 +785,8 @@ def execute_selected_package_updates(
         selection["package_execution"] = execution
         self._remember()
 
+    documentation_receipts: BatchDocumentation = {}
+
     def step(operation: str, *args) -> dict:
         """Bind each serialized step to this run and the last owned checkout snapshot."""
         from gitlab_security_mcp import engine as engine_module
@@ -671,9 +807,10 @@ def execute_selected_package_updates(
                 )
             started_at = utc_now_iso()
             started = engine_module.monotonic()
-            result = self.run_approved_fix(
-                operation, *args, _selection_request_id=request_id
-            )
+            with reuse_batch_documentation(documentation_receipts):
+                result = self.run_approved_fix(
+                    operation, *args, _selection_request_id=request_id
+                )
             expected_tree = engine_module.tree_snapshot(self.repo_root)
             execution["results"].append(
                 {

@@ -55,6 +55,18 @@ def summarize_trees(value: object, key: str = "") -> object:
 REPORT_GENERATED = "REPORT_GENERATED"
 
 
+@dataclass(frozen=True, slots=True)
+class PackageReviewDraft:
+    """Unapproved evidence scoped to one live finding and checkout snapshot."""
+
+    review_id: str
+    review: dict
+    plan: dict
+    tree_digest: str
+    guardrails: tuple[tuple[str, ...], str | None]
+    reason: str
+
+
 @dataclass
 class RunState:
     """Everything one remediation run has decided so far.
@@ -93,12 +105,17 @@ class RunState:
     software_audit: dict = field(default_factory=dict)
     workflow: dict = field(default_factory=dict)
     server_version: str = __version__
+    package_review_drafts: dict[str, PackageReviewDraft] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def save(self, repo_root: Path) -> None:
         """Publish an inspection snapshot. The resume checkpoint is separate."""
         path = repo_root / ".security-mcp" / "run-state.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        snapshot = {item.name: getattr(self, item.name) for item in fields(self)}
+        snapshot = {
+            item.name: getattr(self, item.name) for item in fields(self) if item.init
+        }
         snapshot["findings"] = []
         for finding in self.findings:
             inspection = dict(finding)
@@ -130,6 +147,7 @@ class RunState:
 
     def forget(self, finding_id: str) -> None:
         """Drop every earlier decision for one finding before it is verified again."""
+        self.package_review_drafts.pop(finding_id, None)
         self.false_positives = [
             item for item in self.false_positives if item.get("id") != finding_id
         ]

@@ -27,6 +27,9 @@ The persistent bar shows the current **Job N/7** when the finished-job count
 is known. Without that count it shows the task label, not job 1. It also shows
 finished-job counts and the current finding or activity. The tooltip and output
 list all seven sequential jobs.
+The header and tooltip show the latest reported AI turn's input-plus-output
+total. Cache and reasoning counts are displayed separately, not added again.
+The total is not a workflow total or a bill.
 During report generation, **Software audit** takes priority with real
 reviewed-file counts and a progress notification. The server keeps this owner
 alive between host tool calls. **Waiting for AI**, **Waiting for you**, and
