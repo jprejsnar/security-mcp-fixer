@@ -2345,19 +2345,31 @@ async def submit_false_positive_approvals(
     )
 
 
+def _report_for_host(
+    result: dict[str, Any], text: str, *, failed: bool
+) -> CallToolResult:
+    """Return the report as the text block, not a second copy in structured JSON."""
+    structured = result
+    if result.get(_FINAL_SUMMARY_MARKDOWN) == text:
+        structured = {
+            key: value
+            for key, value in result.items()
+            if key != _FINAL_SUMMARY_MARKDOWN
+        }
+    return CallToolResult(
+        content=[TextContent(text=text)],
+        structuredContent=structured,
+        isError=failed,
+    )
+
+
 def _generate_local_report(repo_root: str | None = None) -> CallToolResult:
     """Write and format the report without recursively invoking human approval."""
     result = _run(_TOOL_GENERATE_LOCAL_REPORT, repo_root=repo_root)
-    return CallToolResult(
-        content=[
-            TextContent(
-                text=result.get("final_summary_markdown")
-                or (f"Report generation failed: {result.get('error', 'unknown error')}")
-            )
-        ],
-        structuredContent=result,
-        isError=result.get("status") == "ERROR",
+    text = result.get(_FINAL_SUMMARY_MARKDOWN) or (
+        f"Report generation failed: {result.get('error', 'unknown error')}"
     )
+    return _report_for_host(result, text, failed=result.get("status") == "ERROR")
 
 
 @mcp.tool(
@@ -2414,17 +2426,13 @@ async def complete_security_run(
             result = await _continue_workflow(ctx, selected, code_results, progress)
     if isinstance(result, InputRequiredResult):
         return result
-    return CallToolResult(
-        content=[
-            TextContent(
-                text=result.get("final_summary_markdown")
-                or result.get("message")
-                or result.get("reason")
-                or result["status"]
-            )
-        ],
-        structuredContent=result,
-        isError=result["status"] == "ERROR",
+    return _report_for_host(
+        result,
+        result.get(_FINAL_SUMMARY_MARKDOWN)
+        or result.get("message")
+        or result.get("reason")
+        or result["status"],
+        failed=result["status"] == "ERROR",
     )
 
 
@@ -3786,10 +3794,11 @@ def _publish_audit_progress(result: dict[str, Any]) -> None:
         sink(text)
 
 
+_FINAL_SUMMARY_MARKDOWN = "final_summary_markdown"
 _WORKFLOW_RECEIPT_OMISSIONS = {
     "package_selection": frozenset({"approved_findings"}),
     "false_positive_result": frozenset({"excluded"}),
-    "final_result": frozenset({"final_summary_markdown"}),
+    "final_result": frozenset({_FINAL_SUMMARY_MARKDOWN}),
 }
 
 

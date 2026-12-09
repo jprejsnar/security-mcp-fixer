@@ -725,7 +725,9 @@ def test_failed_source_outcome_and_declined_audit_still_display_final_report(
 
     # Act
     with caplog.at_level(logging.INFO, logger="gitlab_security_mcp"):
-        result = asyncio.run(exercise()).structured_content
+        delivered = asyncio.run(exercise())
+    result = delivered.structured_content
+    report_text = delivered.content[-1].text
     # Assert
     receipt = re.compile(
         r"^Run receipt status=WORKFLOW_COMPLETE "
@@ -742,8 +744,8 @@ def test_failed_source_outcome_and_declined_audit_still_display_final_report(
     assert receipt.fullmatch(receipts[0])
     assert "glpat-" not in receipts[0]
     assert result["status"] == "WORKFLOW_COMPLETE"
-    assert "Required API contract is unavailable." in result["final_summary_markdown"]
-    assert "2.0.0" in result["final_summary_markdown"]
+    assert "Required API contract is unavailable." in report_text
+    assert "2.0.0" in report_text
     assert not engine.state.software_audit.get("output_path")
     assert engine.state.workflow["jobs"][5]["status"] == "SKIPPED"
     assert engine.state.workflow["jobs"][6]["status"] == "FINISHED"
@@ -753,7 +755,7 @@ def test_failed_source_outcome_and_declined_audit_still_display_final_report(
         tmp_path / ".security-mcp" / "reports" / f"{project}-unresolved-remediation.md"
     )
     assert result["report_path"] == str(report)
-    assert report.read_text(encoding="utf-8") == result["final_summary_markdown"]
+    assert report.read_text(encoding="utf-8") == report_text
     workflow.activity(engine, "Late worker cleanup")
     receipt = json.loads(
         (tmp_path / ".security-mcp" / "progress.json").read_text(encoding="utf-8")

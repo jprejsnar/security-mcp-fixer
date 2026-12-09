@@ -4,6 +4,10 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-08
 
+The final remediation report is returned once, as the tool text. Audit tool
+results no longer copy the progress transcript. The software-audit prompt
+includes a language contract only for a language the inventory contains.
+
 Shortened the README while preserving architecture diagrams and detailed
 descriptions of all seven security-remediation jobs.
 

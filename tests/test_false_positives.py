@@ -1015,8 +1015,8 @@ def test_combined_completion_automatically_offers_the_form_after_saving_report(
     assert ctx.elicit.await_count == int(supported)
     assert engine.gitlab.dismiss_false_positive.call_count == int(supported)
     assert len(saved["gitlab_dismissals"]) == int(supported)
-    assert result.content[-1].text == payload["final_summary_markdown"]
-    assert saved["final_summary_markdown"] == payload["final_summary_markdown"]
+    assert result.content[-1].text == saved["final_summary_markdown"]
+    assert "final_summary_markdown" not in payload
     assert payload["false_positive_review"]["status"] == (
         "APPROVAL_UNAVAILABLE" if not supported else "OK"
     )

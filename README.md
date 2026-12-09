@@ -123,7 +123,10 @@ not authorize edits.
 
 One MCP process serves multiple checkout engines, but each engine owns its own
 HTTP clients, run state, progress task, and in-memory snapshot. The resolved
-checkout path is the engine key.
+checkout path is the engine key. The software-audit prompt includes a language
+contract only when the inventory contains that language. An audit tool result
+does not copy its progress transcript. The final remediation report is the tool
+text, and the structured result does not repeat that Markdown.
 
 ```mermaid
 flowchart TB

@@ -538,14 +538,16 @@ def test_ordered_audit_consent_report_checkboxes_and_recorded_fix_report(
         return completed
 
     # Act
-    result = asyncio.run(exercise()).structured_content
+    delivered = asyncio.run(exercise())
+    result = delivered.structured_content
+    report_text = delivered.content[-1].text
     # Assert
     assert calls == ["consent", "audit fixes"]
     assert result["status"] == "WORKFLOW_COMPLETE"
     if outcome == "failed":
-        assert reason in result["final_summary_markdown"]
-    assert "S02" in result["final_summary_markdown"]
-    assert "Not selected" in result["final_summary_markdown"]
+        assert reason in report_text
+    assert "S02" in report_text
+    assert "Not selected" in report_text
     assert engine.state.software_audit["status"] == "DONE"
     assert engine.state.workflow["code_results"]["audit:S01"]["status"] == outcome
     persisted = json.loads(
@@ -734,6 +736,33 @@ def test_render_audit_prompt_fills_the_date_and_revision():
     assert "| S02 | Conditional | Security |" in text
     assert "If the code proves no caller exists, the lead belongs in section 9" in flat
     assert "The server also forces `high`" in flat
+
+
+def test_audit_prompt_omits_language_contracts_the_checkout_does_not_use():
+    """A Python file does not receive the Java, JavaScript, TypeScript, or C# rules."""
+    # Arrange
+    moment = datetime(2026, 12, 8, tzinfo=UTC)
+
+    # Act
+    python_only = render_audit_prompt(
+        moment, "abc123", ["gitlab_security_mcp/server.py"]
+    )
+    java_and_docker = render_audit_prompt(
+        moment, "abc123", ["src/App.java", "deploy/Dockerfile"]
+    )
+
+    # Assert
+    assert "## Language contracts" in python_only
+    assert "- **Other languages," in python_only
+    assert "- **Java " not in python_only
+    assert "- **JavaScript:" not in python_only
+    assert "- **TypeScript:" not in python_only
+    assert "- **C# and .NET:" not in python_only
+    assert "- **Dockerfile and nginx:" not in python_only
+    assert "- **Java " in java_and_docker
+    assert "- **Dockerfile and nginx:" in java_and_docker
+    assert "- **C# and .NET:" not in java_and_docker
+    assert "- **TypeScript:" not in java_and_docker
 
 
 def test_audit_fixed_outcome_keeps_the_hosts_check(tmp_path, monkeypatch):

@@ -763,7 +763,9 @@ def _software_audit_result(
             "select_after_report": select_after_report,
             "repo_root": str(engine.repo_root),
             "output_path": str(destination),
-            "audit_prompt": render_audit_prompt(when, _audit_revision(engine)),
+            "audit_prompt": render_audit_prompt(
+                when, _audit_revision(engine), coverage["files"]
+            ),
             "coverage": coverage,
             "requested_at": when.isoformat(),
             "message": (

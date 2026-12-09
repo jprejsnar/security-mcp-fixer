@@ -1261,12 +1261,114 @@ def audit_prompt() -> str:
     return _AUDIT_PROMPT_TEXT
 
 
-def render_audit_prompt(when: datetime, revision: str) -> str:
-    """Fill the prompt's date and revision placeholders."""
+_LANGUAGE_CONTRACT_HEADING = "## Language contracts"
+_LANGUAGE_CONTRACT_NEXT = "## Risk triage"
+_JAVA_CONTRACT = "- **Java "
+_JAVASCRIPT_CONTRACT = "- **JavaScript:"
+_TYPESCRIPT_CONTRACT = "- **TypeScript:"
+_DOTNET_CONTRACT = "- **C# and .NET:"
+_CONTAINER_CONTRACT = "- **Dockerfile and nginx:"
+_OTHER_LANGUAGE_CONTRACT = "- **Other languages,"
+_ALL_LANGUAGE_CONTRACTS = frozenset(
+    {
+        _JAVA_CONTRACT,
+        _JAVASCRIPT_CONTRACT,
+        _TYPESCRIPT_CONTRACT,
+        _DOTNET_CONTRACT,
+        _CONTAINER_CONTRACT,
+        _OTHER_LANGUAGE_CONTRACT,
+    }
+)
+_JAVA_BUILD_NAMES = frozenset(
+    {
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    }
+)
+_JAVASCRIPT_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"})
+_TYPESCRIPT_SUFFIXES = frozenset({".ts", ".tsx"})
+_DOTNET_SUFFIXES = frozenset({".cs", ".fs", ".vb", ".cshtml", ".razor"})
+_DOTNET_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj")
+_DOTNET_NAMES = frozenset({"global.json"})
+_NODE_MANIFEST = "package.json"
+_OTHER_LANGUAGE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".cr",
+        ".kt",
+        ".go",
+        ".rs",
+        ".rb",
+        ".php",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".sql",
+    }
+)
+
+
+def _kept_language_contracts(paths: list[str]) -> frozenset[str]:
+    """Return the language bullets the inventory can exercise."""
+    if not paths:
+        return _ALL_LANGUAGE_CONTRACTS
+    kept: set[str] = set()
+    for relative in paths:
+        base = relative.replace("\\", "/").rsplit("/", 1)[-1]
+        lowered = base.lower()
+        suffix = Path(lowered).suffix
+        if suffix == ".java" or lowered in _JAVA_BUILD_NAMES:
+            kept.add(_JAVA_CONTRACT)
+        elif suffix in _TYPESCRIPT_SUFFIXES:
+            kept.add(_TYPESCRIPT_CONTRACT)
+        elif suffix in _JAVASCRIPT_SUFFIXES or lowered == _NODE_MANIFEST:
+            kept.add(_JAVASCRIPT_CONTRACT)
+        elif (
+            suffix in _DOTNET_SUFFIXES
+            or lowered.endswith(_DOTNET_PROJECT_SUFFIXES)
+            or lowered in _DOTNET_NAMES
+        ):
+            kept.add(_DOTNET_CONTRACT)
+        elif _CONTAINER_FILE.fullmatch(base) or "nginx" in lowered:
+            kept.add(_CONTAINER_CONTRACT)
+        elif suffix in _OTHER_LANGUAGE_SUFFIXES:
+            kept.add(_OTHER_LANGUAGE_CONTRACT)
+    return frozenset(kept) if kept else _ALL_LANGUAGE_CONTRACTS
+
+
+def _limit_language_contracts(text: str, paths: list[str]) -> str:
+    """Drop language-contract bullets the checkout inventory does not use."""
+    kept = _kept_language_contracts(paths)
+    if kept == _ALL_LANGUAGE_CONTRACTS:
+        return text
+    start = text.find(_LANGUAGE_CONTRACT_HEADING)
+    end = text.find(_LANGUAGE_CONTRACT_NEXT, start)
+    if start < 0 or end < 0:
+        return text
+    lines = [
+        line
+        for line in text[start:end].splitlines(keepends=True)
+        if not line.startswith("- **")
+        or any(line.startswith(prefix) for prefix in kept)
+    ]
+    return text[:start] + "".join(lines) + text[end:]
+
+
+def render_audit_prompt(
+    when: datetime, revision: str, paths: list[str] | None = None
+) -> str:
+    """Fill the prompt's date and revision, and keep only applicable language rules."""
     text = audit_prompt()
-    return text.replace(
+    rendered = text.replace(
         "{{CURRENT_DATE}}", when.astimezone(UTC).date().isoformat()
     ).replace("{{GIT_COMMIT_SHA_OR_BRANCH}}", revision)
+    if paths is None:
+        return rendered
+    return _limit_language_contracts(rendered, paths)
 
 
 def project_file_name(project_path: str | None, fallback: str) -> str:

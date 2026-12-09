@@ -14,6 +14,7 @@ from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
+_AUDIT_REVIEW_TOOL = "choose_software_audit_action"
 _SUMMARY_PROGRESS_BY_TOOL = {
     "run_prechecks": {"PRECHECK_PASSED"},
     "pull_main_twice": {"PULLS_SUCCEEDED"},
@@ -432,7 +433,7 @@ async def _progress_middleware(
                 or review.get("status") == "AWAITING_HUMAN"
             ):
                 terminal = False
-            if name == "choose_software_audit_action" and status in {
+            if name == _AUDIT_REVIEW_TOOL and status in {
                 "DONE",
                 "NONE_SELECTED",
                 "NO_FINDINGS",
@@ -467,7 +468,8 @@ async def _progress_middleware(
             console = mcp_server._finish_progress_call(terminal)
             if console is not None:
                 await mcp_server.asyncio.to_thread(console.close)
-    if transcript:
+    # The audit transcript repeats progress lines already in the chat.
+    if transcript and name != _AUDIT_REVIEW_TOOL:
         completed_package_selection = (
             name == mcp_server._TOOL_SELECT_PACKAGE_VERSION
             and isinstance(payload, dict)

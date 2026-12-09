@@ -1700,6 +1700,38 @@ def test_progress_mcp_text_is_bounded_and_keeps_report_last():
     ]
 
 
+def test_audit_tool_result_does_not_copy_the_progress_transcript():
+    """Audit progress is already in the chat, so the tool result leaves it out."""
+    # Arrange
+    import asyncio
+    from types import SimpleNamespace
+
+    from gitlab_security_mcp import server
+    from gitlab_security_mcp.commands import progress_sink
+
+    async def report(*args):
+        """Accept a live progress notification."""
+        return None
+
+    async def call_next(context):
+        """Record one audit line and return the next handoff."""
+        progress_sink.get()("Reviewing app.py")
+        return {"status": "AUDIT_IN_PROGRESS", "message": "continue"}
+
+    context = SimpleNamespace(
+        method="tools/call",
+        params={"name": "choose_software_audit_action", "arguments": {}},
+        session=SimpleNamespace(report_progress=report),
+    )
+
+    # Act
+    result = asyncio.run(server._progress_middleware(context, call_next))
+
+    # Assert
+    assert "progress_output" not in result
+    assert result["message"] == "continue"
+
+
 @pytest.mark.parametrize(
     ("scenario", "compact"),
     [
@@ -2102,7 +2134,7 @@ def test_report_tool_delivers_security_report_as_mcp_text(repo, monkeypatch):
     # Assert
     assert isinstance(result, CallToolResult)
     text = result.content[-1].text
-    assert text == result.structured_content["final_summary_markdown"]
+    assert "final_summary_markdown" not in result.structured_content
     assert text.startswith("## Unit-test validation")
     assert "Test compatibility was not verified" in text
     assert "## Finding Assessments" in text
