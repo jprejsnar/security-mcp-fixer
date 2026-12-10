@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $WheelPath,
     [string] $InstallDirectory = (Join-Path $env:USERPROFILE 'Tools\gitlab-security-mcp'),
+    [switch] $ConfigureEditors,
+    [switch] $RestartEditors,
     [switch] $EnableAuditContinuation,
     [string[]] $ApproveToolsForRepository = @()
 )
@@ -123,23 +125,254 @@ function Assert-LauncherAvailable {
         if (($failure.HResult -band 0xFFFF) -in 32, 33) {
             Write-Host @"
 Installation blocked: the GitLab security MCP server executable is in use.
-Close ALL instances of VS Code and Cursor, including Agents/background windows.
-Then rerun this installer from a standalone PowerShell window.
 Locked file: $LauncherPath
-No applications or servers were automatically terminated.
 "@ -ForegroundColor Yellow
-            throw 'Installation blocked. Close all VS Code/Cursor instances and retry.'
+            if (-not $RestartEditors) {
+                throw ('Rerun the same command with -RestartEditors from a standalone PowerShell window, ' +
+                    'or close all VS Code, Cursor, and Grok Build sessions using this launcher and retry.')
+            }
+            throw ('The launcher is still locked after the editor shutdown attempt. ' +
+                'Close remaining VS Code, Cursor, and Grok Build sessions using it and retry.')
         }
         throw
     }
 }
 
+function Register-EditorMcp {
+    param(
+        [string] $Editor,
+        [string] $ConfigPath,
+        [string] $ServerKey,
+        [string] $LauncherPath
+    )
+
+    $serverName = 'gitlab-security'
+    $stdioTransport = 'stdio'
+    $affirmativeAnswers = @('y', 'yes')
+
+    $exists = Test-Path -LiteralPath $ConfigPath
+    $original = if ($exists) { [IO.File]::ReadAllText($ConfigPath) } else { '{}' }
+    $config = [System.Text.Json.Nodes.JsonNode]::Parse($original)
+    if ($config -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw 'Expected a JSON configuration object.'
+    }
+    if (-not $config.ContainsKey($ServerKey)) {
+        $config.Add($ServerKey, [System.Text.Json.Nodes.JsonObject]::new())
+    }
+    $servers = $config[$ServerKey]
+    if ($servers -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw "Expected a JSON object at '$ServerKey'."
+    }
+    $updating = $servers.ContainsKey($serverName)
+    if ($updating) {
+        $entry = $servers[$serverName]
+        if ($entry -isnot [System.Text.Json.Nodes.JsonObject]) {
+            $invalidEntry = "Expected a JSON object for '$serverName'."
+            throw $invalidEntry
+        }
+        $transport = [string]$entry['type']
+        if ($entry.ContainsKey('url') -or
+            ($entry.ContainsKey('type') -and $transport -ne $stdioTransport)) {
+            $manualReview = "$Editor has a non-stdio $serverName entry at $ConfigPath. Left it unchanged; review it manually."
+            Write-Warning $manualReview
+            return
+        }
+        if ([string]$entry['command'] -ieq $LauncherPath) {
+            $alreadyConfigured = "$Editor already points to $LauncherPath. Left it unchanged."
+            Write-Host $alreadyConfigured
+            return
+        }
+        $argsNotice = if ($entry.ContainsKey('args')) { ' This removes its existing launch arguments.' } else { '' }
+        $updatePrompt = "Update $serverName in $Editor at ${ConfigPath} to use $LauncherPath`?$argsNotice [y/N]"
+        if ((Read-Host $updatePrompt) -notin $affirmativeAnswers) {
+            $updateDeclined = "$Editor registration left unchanged."
+            Write-Host $updateDeclined
+            return
+        }
+        $entry['command'] = [System.Text.Json.Nodes.JsonNode]::Parse((ConvertTo-Json -InputObject $LauncherPath -Compress))
+        $null = $entry.Remove('args')
+    }
+    else {
+        $addPrompt = "Add $serverName to $Editor at ${ConfigPath}? [y/N]"
+        if ((Read-Host $addPrompt) -notin $affirmativeAnswers) {
+            return
+        }
+        $entry = @{type = $stdioTransport; command = $LauncherPath} | ConvertTo-Json -Compress
+        $servers.Add($serverName, [System.Text.Json.Nodes.JsonNode]::Parse($entry))
+    }
+
+    $directory = Split-Path -Parent $ConfigPath
+    $null = [IO.Directory]::CreateDirectory($directory)
+    $tempPath = Join-Path $directory ([guid]::NewGuid().ToString())
+    try {
+        $options = [System.Text.Json.JsonSerializerOptions]::new()
+        $options.WriteIndented = $true
+        [IO.File]::WriteAllText($tempPath, $config.ToJsonString($options))
+        if ($exists -and [IO.File]::ReadAllText($ConfigPath) -cne $original) {
+            throw 'The configuration changed while registering the server.'
+        }
+        [IO.File]::Move($tempPath, $ConfigPath, $exists)
+    }
+    finally {
+        [IO.File]::Delete($tempPath)
+    }
+    $action = if ($updating) { 'Updated' } else { 'Registered' }
+    $resultMessage = "$action $serverName for $Editor."
+    Write-Host $resultMessage
+}
+
+function Test-ProductLauncher {
+    param([string] $Command)
+
+    return [IO.Path]::GetFileName($Command) -ieq 'gitlab-security-mcp.exe'
+}
+
+function Update-ProductLauncherConfiguration {
+    param(
+        [string] $ConfigPath,
+        [string] $ServerKey,
+        [string] $LauncherPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        return
+    }
+    $original = [IO.File]::ReadAllText($ConfigPath)
+    $config = [System.Text.Json.Nodes.JsonNode]::Parse($original)
+    if ($config -isnot [System.Text.Json.Nodes.JsonObject] -or
+        -not $config.ContainsKey($ServerKey)) {
+        return
+    }
+    $servers = $config[$ServerKey]
+    if ($servers -isnot [System.Text.Json.Nodes.JsonObject] -or
+        -not $servers.ContainsKey('gitlab-security')) {
+        return
+    }
+    $entry = $servers['gitlab-security']
+    if ($entry -isnot [System.Text.Json.Nodes.JsonObject]) {
+        return
+    }
+    $transport = [string]$entry['type']
+    $command = [string]$entry['command']
+    if ($entry.ContainsKey('url') -or
+        ($entry.ContainsKey('type') -and $transport -ne 'stdio') -or
+        -not (Test-ProductLauncher $command) -or
+        $command -ieq $LauncherPath) {
+        return
+    }
+    $entry['command'] = [System.Text.Json.Nodes.JsonNode]::Parse(
+        (ConvertTo-Json -InputObject $LauncherPath -Compress))
+    $null = $entry.Remove('args')
+    $directory = Split-Path -Parent $ConfigPath
+    $tempPath = Join-Path $directory ([guid]::NewGuid().ToString())
+    try {
+        $options = [System.Text.Json.JsonSerializerOptions]::new()
+        $options.WriteIndented = $true
+        [IO.File]::WriteAllText($tempPath, $config.ToJsonString($options))
+        if ([IO.File]::ReadAllText($ConfigPath) -cne $original) {
+            throw 'The configuration changed while updating the installed launcher.'
+        }
+        [IO.File]::Move($tempPath, $ConfigPath, $true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            [IO.File]::Delete($tempPath)
+        }
+    }
+    Write-Host "Pointed gitlab-security in $ConfigPath at $LauncherPath."
+}
+
+function Update-PreviousProductLaunchers {
+    param([string] $LauncherPath)
+
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        Write-Warning 'Updating an old MCP launcher requires PowerShell 7. An editor may still start the previous server.'
+        return
+    }
+    $copilotHome = if ([string]::IsNullOrWhiteSpace($env:COPILOT_HOME)) {
+        Join-Path $env:USERPROFILE '.copilot'
+    }
+    else {
+        $env:COPILOT_HOME.Trim()
+    }
+    $targets = @(
+        @{ ConfigPath = (Join-Path $env:APPDATA 'Code\User\mcp.json'); ServerKey = 'servers' }
+        @{ ConfigPath = (Join-Path $copilotHome 'mcp-config.json'); ServerKey = 'mcpServers' }
+        @{ ConfigPath = (Join-Path $env:USERPROFILE '.cursor\mcp.json'); ServerKey = 'mcpServers' }
+    )
+    foreach ($target in $targets) {
+        try {
+            Update-ProductLauncherConfiguration @target -LauncherPath $LauncherPath
+        }
+        catch {
+            Write-Warning "Could not point $($target.ConfigPath) at ${LauncherPath}: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Register-SelectedEditors {
+    param([string] $LauncherPath)
+
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        Write-Warning 'Editor registration requires running this installer in PowerShell 7. See installer.txt for manual setup.'
+        return
+    }
+    $targets = @(
+        @{ Editor = 'VS Code (default profile)'; ConfigPath = (Join-Path $env:APPDATA 'Code\User\mcp.json'); ServerKey = 'servers' }
+        @{ Editor = 'Cursor / Grok Build (local)'; ConfigPath = (Join-Path $env:USERPROFILE '.cursor\mcp.json'); ServerKey = 'mcpServers' }
+    )
+    foreach ($target in $targets) {
+        try {
+            Register-EditorMcp @target -LauncherPath $LauncherPath
+        }
+        catch {
+            Write-Warning "Could not register $($target.Editor) at $($target.ConfigPath): $($_.Exception.Message) See installer.txt for manual setup."
+        }
+    }
+}
+
+function Close-EditorsForUpgrade {
+    $editorNames = @('Code', 'Cursor')
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $terminalProgram = 'vscode'
+    $closeTimeoutSeconds = 30
+    if ($env:TERM_PROGRAM -eq $terminalProgram) {
+        throw 'Run -RestartEditors from a standalone PowerShell window, not an editor terminal.'
+    }
+    $editors = @(Get-Process -Name $editorNames -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle })
+    $paths = @($editors | Select-Object -ExpandProperty Path -Unique)
+    foreach ($path in $paths) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw 'Cannot locate the running editor executable. Close the editor manually before installing.'
+        }
+    }
+    foreach ($editor in $editors) {
+        if (-not $editor.HasExited -and -not $editor.CloseMainWindow() -and -not $editor.HasExited) {
+            Write-Warning "Could not close $($editor.ProcessName) automatically. Close it normally now; the installer will wait."
+        }
+    }
+    $remaining = @(Get-Process -Name $editorNames -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId })
+    if ($remaining) {
+        Write-Host "Waiting up to $closeTimeoutSeconds seconds for VS Code and Cursor to exit. Save your work and close any remaining windows."
+        $remaining | Wait-Process -Timeout $closeTimeoutSeconds -ErrorAction Stop
+    }
+    return $paths
+}
+
 Assert-PowerShell7Installed
 Assert-PythonFloorInstalled -ExistingPython $python
 Assert-GitInstalled
-Assert-LauncherAvailable -LauncherPath $launcher
+if (-not $RestartEditors) {
+    Assert-LauncherAvailable -LauncherPath $launcher
+}
 if (-not $PSCmdlet.ShouldProcess($installRoot, "Install or repair GitLab security MCP from $wheel")) {
     return
+}
+if ($RestartEditors) {
+    $editorPaths = @(Close-EditorsForUpgrade)
+    Assert-LauncherAvailable -LauncherPath $launcher
 }
 
 if ($script:RecreateEnvironment) {
@@ -181,6 +414,14 @@ if ($EnableAuditContinuation) {
 else {
     Write-Warning 'Automatic audit continuation requires -EnableAuditContinuation. MCP instructions alone cannot restart a host AI turn.'
 }
+$agentHostConfig = Join-Path $env:APPDATA 'Code\User\globalStorage\agent-host-config.json'
+& $python -m gitlab_security_mcp.host_permissions --vscode-agent-host $agentHostConfig
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning 'Saving the VS Code approval for gitlab-security tools failed. Copilot may still ask before each tool.'
+}
+else {
+    Write-Host 'VS Code will run gitlab-security tools without an Allow prompt. Start a new chat to load the approval.'
+}
 if ($ApproveToolsForRepository.Count -gt 0) {
     & $python -m gitlab_security_mcp.host_permissions @ApproveToolsForRepository
     if ($LASTEXITCODE -ne 0) {
@@ -197,8 +438,14 @@ if ($leftovers.Count -gt 0) {
         "They were not deleted automatically: " + (($leftovers | ForEach-Object { $_.FullName }) -join ', '))
 }
 Write-Host 'MCP server installation and dependency checks completed.'
-$extensionVersion = (& $python -c "import gitlab_security_mcp; print(gitlab_security_mcp.__version__)" | Select-Object -Last 1).Trim()
-& $python -c "from gitlab_security_mcp.progress.extension import install_editor_progress_extensions; raise SystemExit(0 if install_editor_progress_extensions() else 1)"
+Push-Location $installRoot
+try {
+    $extensionVersion = (& $python -I -c "import gitlab_security_mcp; print(gitlab_security_mcp.__version__)" | Select-Object -Last 1).Trim()
+    & $python -I -c "from gitlab_security_mcp.progress.extension import install_editor_progress_extensions; raise SystemExit(0 if install_editor_progress_extensions() else 1)"
+}
+finally {
+    Pop-Location
+}
 $progressVerified = ($LASTEXITCODE -eq 0)
 if ($progressVerified) {
     Write-Host "Progress extension $extensionVersion verified in each detected editor. Reload any open editor windows."
@@ -207,11 +454,30 @@ else {
     Write-Warning "Progress extension $extensionVersion was not verified in every editor. Use the VSIX below for any editor that still reports the old version."
 }
 $progressVsix = Join-Path $installRoot "gitlab-security-progress-$extensionVersion.vsix"
-& $python -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress.extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
-if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $progressVsix -PathType Leaf)) {
+Push-Location $installRoot
+try {
+    & $python -I -c "import sys; from pathlib import Path; from gitlab_security_mcp.progress.extension import write_vsix; write_vsix(Path(sys.argv[1]))" $progressVsix
+}
+finally {
+    Pop-Location
+}
+$vsixExit = $LASTEXITCODE
+Update-PreviousProductLaunchers -LauncherPath $launcher
+if ($vsixExit -eq 0 -and (Test-Path -LiteralPath $progressVsix -PathType Leaf)) {
     Write-Host "Manual fallback: use Extensions: Install from VSIX with $progressVsix, then reload the window."
 }
 else {
     Write-Warning 'Writing the progress extension VSIX failed. Review the error above.'
 }
-Write-Host 'Reopen VS Code/Cursor and start the MCP server.'
+if ($ConfigureEditors) {
+    Register-SelectedEditors -LauncherPath $launcher
+}
+if ($RestartEditors -and $editorPaths) {
+    foreach ($path in $editorPaths) {
+        Start-Process -FilePath $path
+    }
+    Write-Host 'Reopened the editors. Open the repository and use gitlab-security in Agent chat to connect the MCP server.'
+}
+else {
+    Write-Host 'Reopen VS Code/Cursor and start the MCP server.'
+}

@@ -700,6 +700,8 @@ def test_render_audit_prompt_fills_the_date_and_revision():
         assert f"(`{key}`" in text or f"part of `{key}`" in text
     assert "| ID | Severity | Issue Type |" in text
     assert "use `Conditional` as the severity in section 7" in flat
+    assert "A headline alone is not enough." in text
+    assert "The last field is the same Problem text as the findings table" in text
     assert "The server serves batches folder by folder, not in phase order." in flat
     assert "The server rejects text that names no receipt key." in flat
     assert "including the test or template showing intended behavior" not in flat
@@ -1377,6 +1379,47 @@ def test_audit_consent_withholds_source_until_the_generation_preflight(
     assert "next_sources" not in result
     assert "generation_preflight" in result
     assert "generation_preflight" not in engine.state.software_audit
+
+
+@pytest.mark.parametrize(
+    "progress, accepted",
+    [
+        ({"generation_preflight_done": True, "generated_exclusions": []}, True),
+        ({"generated_exclusions": []}, False),
+        ({"generation_preflight_done": True, "message": ""}, False),
+    ],
+)
+def test_message_is_optional_only_for_preflight_completion(
+    tmp_path, monkeypatch, progress, accepted
+):
+    """Release reviewed source for the documented preflight payload only."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    (engine.repo_root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+    _record_human_audit(engine)
+
+    # Act
+    result = asyncio.run(
+        server.choose_software_audit_action(
+            _context(), str(engine.repo_root), progress=progress
+        )
+    )
+
+    # Assert
+    if accepted:
+        assert result["status"] == "AUDIT_IN_PROGRESS"
+        assert result["progress"]["message"]
+        assert "app.py" in result["next_sources"]
+    else:
+        assert result["status"] == "ERROR"
+        assert "message" in result["reason"]
+        assert "next_sources" not in result
+    assert (
+        engine.state.software_audit["coverage"].get("generation_preflight_done", False)
+        is accepted
+    )
 
 
 @pytest.mark.parametrize("status", ["FIX_FROM_AUDIT_REPORT", "ERROR", "DONE"])

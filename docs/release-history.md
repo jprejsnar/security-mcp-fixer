@@ -4,6 +4,47 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-09
 
+When Windows declines a normal editor close request, the installer waits for
+the user to close the editor instead of aborting immediately.
+
+The Windows install guide now includes `-RestartEditors` in the copyable
+command. A locked launcher tells users to retry with that option or close
+the clients manually.
+
+The Windows installer can close and reopen VS Code and Cursor with
+`-RestartEditors`. It waits for a normal exit before replacing the launcher,
+then lets the reopened editor start the MCP connection.
+
+A software-audit finding's Problem text now names what the cited code does, the input or caller that reaches it, and the wrong result. The selectable checkbox uses that same text.
+
+The Windows installer now updates Copilot's separate MCP configuration in
+addition to VS Code's default profile and Cursor's user registration. This
+fixes upgrades where a fresh Copilot session still launched an older server.
+The installer no longer force-stops server processes. The install guide shows
+how to restart the editor and run the workflow on a repository.
+
+The Windows installer now saves a VS Code agent-host approval for every
+`gitlab-security` tool, so a new Copilot chat does not ask before each call.
+
+The Windows installer now retargets a user-level `gitlab-security-mcp.exe`
+command to the launcher it just installed. Extension installation reads that
+installed package, not a checkout on the process path, so the server and
+progress extension stay on the same version.
+
+The Windows installer can now prompt to register the installed MCP launcher
+with VS Code and Cursor/Grok Build. It also offers to switch an existing local
+registration to the installed launcher so an old server does not keep running
+alongside the updated progress extension.
+
+The Windows build now produces one timestamped, versioned release ZIP containing
+the installer, the newly built wheel, and a short installation guide for VS Code,
+Cursor, and Grok Build, including how to verify matching versions after reload.
+
+Fixed a Task Executor Host audit handoff that rejected the documented preflight
+payload when it omitted a progress message. Coverage bookkeeping now indexes
+the current inventory once per update instead of scanning the file list for
+every retained or submitted receipt.
+
 Rebuilt the Windows installer bundle and wheel with the audit fixes below.
 The Study Service archives showed NVD pacing dominating the slowest advisory
 batch. Concurrent NVD misses now share bounded requests through `cveIds`,

@@ -22,6 +22,7 @@ Change it only in `ai/guardrails.md` (startup rules), `ai/common.md` (this share
 ## This repository
 
 - Stay on the Python 3.15.2 syntax floor. Follow `pyproject.toml` and the Arrange-Act-Assert test comments. Before adopting a Python API this repository does not already use, read its current page, including versionchanged notes. Do not adopt an API that needs a newer interpreter than 3.15.2.
+- For a request to rebuild this project, run `pwsh -NoProfile -File .\Build-SecurityMcpFixer.ps1` from the checkout root. A plain "rebuild" keeps the current release version; "increment version and rebuild" bumps the patch version first unless the user specifies another version. Verify and link the new `dist/security-mcp-fixer_<YYYYMMDDTHHMMSSZ>_<version>.zip`. Do not substitute a standalone wheel.
 - For a dependency refresh, compare the configured index's stable releases with the declared bounds and the Python 3.15.2 floor. Keep matching direct requirements in `pyproject.toml`, `requirements.txt`, and `requirements-dev.txt` aligned. Verify the resolved environment with `pip check`; an outdated listing by itself does not prove a release is compatible. Do not raise a Python floor or widen a dependency bound just to make an outdated listing empty.
 - This server is the Python package `gitlab_security_mcp` on stdio. Do not rewrite it as a Node or LiteMCP server.
 - stdout is the MCP protocol. Logs go to stderr. The editor must launch this server with an absolute command.

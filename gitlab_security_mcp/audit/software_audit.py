@@ -1019,10 +1019,12 @@ def _validate_receipt(
         raise ValueError(_RAISE_RECEIPT_PHASES.format(name, ", ".join(sorted(unknown))))
 
 
-def _accept_receipt(root: Path, review: dict, updated: dict) -> None:
+def _accept_receipt(
+    root: Path, review: dict, updated: dict, inventory_paths: set[str]
+) -> None:
     """Validate one receipt against the current file and store it in updated."""
     path = resolve_inside(root, review["path"])
-    if path is None or review["path"] not in updated["files"]:
+    if path is None or review["path"] not in inventory_paths:
         raise ValueError(
             _RAISE_AUDIT_REVIEW_IS_OUTSIDE_THE_INVENTORY.format(review["path"])
         )
@@ -1079,6 +1081,7 @@ def record_audit_coverage(
     }
     exclusions.update({item["path"]: item for item in generated_exclusions or []})
     current = audit_inventory(root, generated_exclusions=list(exclusions.values()))
+    inventory_paths = set(current["files"])
     updated = {
         **coverage,
         "files": current["files"],
@@ -1090,15 +1093,15 @@ def record_audit_coverage(
         "reviews": {
             key: value
             for key, value in coverage["reviews"].items()
-            if key in current["files"]
+            if key in inventory_paths
         },
     }
     for review in reviews:
         if rejected is None:
-            _accept_receipt(root, review, updated)
+            _accept_receipt(root, review, updated, inventory_paths)
             continue
         try:
-            _accept_receipt(root, review, updated)
+            _accept_receipt(root, review, updated, inventory_paths)
         except ValueError as exc:
             rejected.append({"path": review["path"], "reason": str(exc)})
     # A phase is complete only with file evidence or an explicit reason it does not apply.

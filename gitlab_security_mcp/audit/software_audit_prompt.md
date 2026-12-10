@@ -137,7 +137,7 @@ The checkout in these examples is under the home directory at `source/app`. Comp
 
 | ID | Severity | Issue Type | Filename | Line Number | Problem | Solution |
 |----|----------|------------|----------|-------------|---------|----------|
-| R03 | Medium | ISO 8601 date-time | [src/report/query.ts:41](./source/app/src/report/query.ts#L41) | 41 | `startFrom` is sent as `"2026-01-01 00:00:00.000"`, with no offset | Send `startFrom.toISOString()` |
+| R03 | Medium | ISO 8601 date-time | [src/report/query.ts:41](./source/app/src/report/query.ts#L41) | 41 | `buildQuery` formats the caller-supplied `startFrom` at line 41 as `"2026-01-01 00:00:00.000"`, with a space and no offset. `ReportController.run` passes the user-selected start date into that formatter and posts the result to the reporting API. The service then reads the timestamp in its own time zone. | Send `startFrom.toISOString()` |
 
 R03 reachability: `ReportController.run` ([src/report/report.controller.ts:18](./source/app/src/report/report.controller.ts#L18)) passes the user-selected start date to `buildQuery`, which formats it at line 41 and posts it to the reporting API. Evidence: [api/openapi.yaml:212](./source/app/api/openapi.yaml#L212) declares `format: date-time`. The value has no offset, so the service reads it in its own time zone. [src/report/query.spec.ts:30](./source/app/src/report/query.spec.ts#L30) asserts the current string. It shows today's behavior and must change with the fix. Why enough: this one formatter call produces the value, and ISO 8601 with `Z` removes the ambiguity.
 
@@ -179,6 +179,8 @@ What was reviewed, which stacks were detected, and which project AI rules were l
 
 ID is a short ID (`R01`, `R02`) that section 7 reuses. Severity is High, Medium, or Low. Issue Type is one checklist category: Performance, Scalability, Concurrency, Locking, Memory/CPU growth, Resource lifetime, Exception handling, Error handling, Deprecated API, ISO 8601 date-time, General defect, or Language quality. Security findings, including PHI/PII, go in section 3.
 
+The Problem cell is two or three sentences in that one cell. Name what the cited code does, the input or caller that reaches it, and the wrong result, stall, or exposure. A headline alone is not enough. Do not put a line break or a `|` in the cell. The Solution cell stays one sentence.
+
 Below the table, for each ID: the problem, the proposed surgical fix, reachability, evidence with linked lines, why the change is enough, each existing test that asserts the current behavior and must change, and suggested new tests. Do **not** apply the fix while writing this report.
 
 ### 3. Security findings and conditional hardening items
@@ -201,9 +203,9 @@ What was not covered, including private packages, full transitive CVE review, ru
 
 Only rows from sections 2 and 3, including conditional security items. Unfinished work and rejected leads stay out. A checked conditional item still needs the reproduction bar in the fix rules sent with the selection. A missing caller stays `failed` and is not invented. One item per line and no other text in this section, except that a report with no selectable findings must contain exactly `No selectable findings.`:
 
-`- R01 | High | [src/File.cs:12](./source/My%20Project/src/File.cs#L12) | One-sentence problem`
+`- R01 | Medium | [src/report/query.ts:41](./source/app/src/report/query.ts#L41) | buildQuery formats the caller-supplied startFrom at line 41 as "2026-01-01 00:00:00.000", with a space and no offset. ReportController.run passes the user-selected start date into that formatter and posts the result to the reporting API. The service then reads the timestamp in its own time zone.`
 
-Exactly four pipe-delimited fields, the same short IDs, severity (including `Conditional`), and linked locations as the tables, and no literal pipe inside a field. Compute the real link. Do not copy the example path. The human gets one checkbox per line and may leave any of them unchecked.
+Exactly four pipe-delimited fields, the same short IDs, severity (including `Conditional`), and linked locations as the tables, and no literal pipe inside a field. The last field is the same Problem text as the findings table, on this one line. Compute the real link. Do not copy the example path. The human gets one checkbox per line and may leave any of them unchecked.
 
 ### 8. Unfinished work
 

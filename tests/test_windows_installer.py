@@ -1,5 +1,6 @@
 """Verify Windows installer prechecks without changing an installed environment."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -9,6 +10,17 @@ from pathlib import Path
 import pytest
 
 INSTALLER = Path(__file__).resolve().parents[1] / "Install-GitLabSecurityMcp.ps1"
+REGISTER_EDITORS = "Register-SelectedEditors"
+REGISTER_EDITOR_MCP = "Register-EditorMcp"
+UPDATE_PRODUCT_LAUNCHERS = "Update-PreviousProductLaunchers"
+UPDATE_PRODUCT_CONFIGURATION = "Update-ProductLauncherConfiguration"
+TEST_PRODUCT_LAUNCHER = "Test-ProductLauncher"
+COPILOT_HOME_ENV = "COPILOT_HOME"
+CONFIGURE_EDITORS_FLAG = "-ConfigureEditors"
+RESTART_EDITORS_FLAG = "-RestartEditors"
+CLOSE_EDITORS = "Close-EditorsForUpgrade"
+EDITOR_EXIT_TIMEOUT = 30
+EDITOR_WAIT_FAILURE = "Simulated editor exit failure."
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows installer")
 
 
@@ -76,7 +88,7 @@ def test_installer_reports_locked_launcher_before_changing_files(tmp_path, shell
 
     # Assert
     assert result.returncode != 0
-    assert "Close ALL instances of VS Code and Cursor" in result.stdout + result.stderr
+    assert RESTART_EDITORS_FLAG in result.stdout + result.stderr
     assert "standalone PowerShell" in result.stdout + result.stderr
     assert launcher.read_bytes() == b"Locked launcher fixture."
     assert not (scripts / "python.exe").exists()
@@ -104,6 +116,7 @@ def test_installer_whatif_does_not_create_an_environment(tmp_path, shell):
             str(wheel),
             "-InstallDirectory",
             str(install),
+            CONFIGURE_EDITORS_FLAG,
             "-WhatIf",
         ],
         capture_output=True,
@@ -117,6 +130,223 @@ def test_installer_whatif_does_not_create_an_environment(tmp_path, shell):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "What if:" in result.stdout
     assert not install.exists()
+
+
+@pytest.mark.parametrize("answer", ["yes", ""])
+def test_installer_adds_or_updates_local_registrations_only_with_consent(
+    tmp_path, answer
+):
+    """Consent can add a server or switch its launcher without replacing other settings."""
+    # Arrange
+    appdata = tmp_path / "appdata"
+    home = tmp_path / "home"
+    vscode = appdata / "Code" / "User" / "mcp.json"
+    cursor = home / ".cursor" / "mcp.json"
+    vscode.parent.mkdir(parents=True)
+    existing = '{"servers":{"other":{"command":"other launcher"}},"inputs":[]}'
+    vscode.write_text(existing, encoding="utf-8")
+    cursor.parent.mkdir(parents=True)
+    original = (
+        '{"mcpServers":{"gitlab-security":{"command":"old launcher",'
+        '"args":["legacy module"],"env":{"EXAMPLE":"keep"}}}}'
+    )
+    cursor.write_text(original, encoding="utf-8")
+    launcher = tmp_path / "tool folder" / "gitlab-security-mcp.exe"
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$env:APPDATA = {_quote(appdata)}; $env:USERPROFILE = {_quote(home)}; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_quote(INSTALLER)}, [ref]$null, [ref]$null); "
+        "$ast.FindAll({param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        f"-and $node.Name -in '{REGISTER_EDITORS}', '{REGISTER_EDITOR_MCP}'"
+        "}, $false) | ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }; "
+        f"function Read-Host {{ param($Prompt); Write-Host $Prompt; return '{answer}' }}; "
+        f"{REGISTER_EDITORS} -LauncherPath {_quote(launcher)}"
+    )
+
+    # Act
+    result = subprocess.run(
+        [_shell("pwsh"), "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stdout + result.stderr
+    update_prompt = "Update gitlab-security in Cursor / Grok Build (local)"
+    args_notice = "This removes its existing launch arguments."
+    assert update_prompt in result.stdout
+    assert args_notice in result.stdout
+    if answer:
+        assert json.loads(vscode.read_text(encoding="utf-8")) == {
+            "servers": {
+                "other": {"command": "other launcher"},
+                "gitlab-security": {"command": str(launcher), "type": "stdio"},
+            },
+            "inputs": [],
+        }
+        assert json.loads(cursor.read_text(encoding="utf-8")) == {
+            "mcpServers": {
+                "gitlab-security": {
+                    "command": str(launcher),
+                    "env": {"EXAMPLE": "keep"},
+                },
+            },
+        }
+    else:
+        assert vscode.read_text(encoding="utf-8") == existing
+        assert cursor.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("custom_home", [False, True])
+def test_previous_product_launcher_is_replaced_without_a_prompt(
+    tmp_path, monkeypatch, custom_home
+):
+    """All three editor registrations follow the installed server version."""
+    # Arrange
+    appdata = tmp_path / "appdata"
+    home = tmp_path / "home"
+    vscode = appdata / "Code" / "User" / "mcp.json"
+    cursor = home / ".cursor" / "mcp.json"
+    copilot_home = tmp_path / "custom Copilot" if custom_home else home / ".copilot"
+    copilot = copilot_home / "mcp-config.json"
+    if custom_home:
+        monkeypatch.setenv(COPILOT_HOME_ENV, str(copilot_home))
+    else:
+        monkeypatch.delenv(COPILOT_HOME_ENV, raising=False)
+    vscode.parent.mkdir(parents=True)
+    cursor.parent.mkdir(parents=True)
+    copilot_home.mkdir(parents=True)
+    old = (
+        tmp_path / "gitlab-security-mcp-1.0.121" / "Scripts" / "gitlab-security-mcp.exe"
+    )
+    installed = tmp_path / "gitlab-security-mcp" / "Scripts" / "gitlab-security-mcp.exe"
+    vscode.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "gitlab-security": {
+                        "type": "stdio",
+                        "command": str(old),
+                        "args": [],
+                        "env": {"GITLAB_TOKEN": "${env:GITLAB_TOKEN}"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    existing = {
+        "command": str(old),
+        "args": [],
+        "env": {"GITLAB_TOKEN": "${GITLAB_TOKEN}"},
+        "tools": ["*"],
+    }
+    for path in (cursor, copilot):
+        path.write_text(
+            json.dumps({"mcpServers": {"gitlab-security": existing}}),
+            encoding="utf-8",
+        )
+    names = (
+        f"'{UPDATE_PRODUCT_LAUNCHERS}', '{UPDATE_PRODUCT_CONFIGURATION}', "
+        f"'{TEST_PRODUCT_LAUNCHER}'"
+    )
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$env:APPDATA = {_quote(appdata)}; $env:USERPROFILE = {_quote(home)}; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_quote(INSTALLER)}, [ref]$null, [ref]$null); "
+        "$ast.FindAll({param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        f"-and $node.Name -in {names}"
+        "}, $false) | ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }; "
+        "function Read-Host { throw 'A previous product launcher does not need a prompt.' }; "
+        f"{UPDATE_PRODUCT_LAUNCHERS} -LauncherPath {_quote(installed)}"
+    )
+
+    # Act
+    result = subprocess.run(
+        [_shell("pwsh"), "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(vscode.read_text(encoding="utf-8"))["servers"][
+        "gitlab-security"
+    ] == {
+        "type": "stdio",
+        "command": str(installed),
+        "env": {"GITLAB_TOKEN": "${env:GITLAB_TOKEN}"},
+    }
+    for path in (cursor, copilot):
+        assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"][
+            "gitlab-security"
+        ] == {
+            "command": str(installed),
+            "env": existing["env"],
+            "tools": existing["tools"],
+        }
+
+
+@pytest.mark.parametrize("exit_fails", [False, True])
+@pytest.mark.parametrize("close_accepted", [False, True])
+def test_restart_editors_waits_before_returning_reopen_paths(
+    tmp_path, exit_fails, close_accepted
+):
+    """Return a path only after the editor closes and its processes exit."""
+    # Arrange
+    editor = tmp_path / "Code.exe"
+    editor.touch()
+    wait_result = f"throw {_quote(EDITOR_WAIT_FAILURE)}" if exit_fails else ""
+    close_result = "$true" if close_accepted else "$false"
+    manual_close_notice = "Close it normally now; the installer will wait."
+    command = (
+        "$ErrorActionPreference = 'Stop'; $env:TERM_PROGRAM = ''; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_quote(INSTALLER)}, [ref]$null, [ref]$null); "
+        "$definition = $ast.Find({param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        f"-and $node.Name -eq '{CLOSE_EDITORS}'"
+        "}, $false); . ([scriptblock]::Create($definition.Extent.Text)); "
+        "$script:closed = $false; "
+        "$editor = [pscustomobject]@{SessionId = 1; MainWindowHandle = 1; "
+        f"Path = {_quote(editor)}; HasExited = $false; ProcessName = 'Code'}}; "
+        "$editor | Add-Member ScriptMethod CloseMainWindow "
+        f"{{$script:closed = $true; return {close_result}}}; "
+        "function Get-Process { param($Id, $Name, $ErrorAction) "
+        "if ($Id) {[pscustomobject]@{SessionId = 1}} else {$editor} }; "
+        "function Wait-Process { [CmdletBinding()] param("
+        "[Parameter(ValueFromPipeline)] $InputObject, $Timeout) process { "
+        f"if (-not $script:closed -or $Timeout -ne {EDITOR_EXIT_TIMEOUT}) {{ throw 'Invalid close order or timeout' }}; "
+        f"{wait_result} }} }}; "
+        f"{CLOSE_EDITORS}"
+    )
+
+    # Act
+    result = subprocess.run(
+        [_shell("pwsh"), "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    # Assert
+    assert (manual_close_notice in result.stdout) is not close_accepted
+    if exit_fails:
+        assert result.returncode != 0
+        assert EDITOR_WAIT_FAILURE in result.stderr
+        assert str(editor) not in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert str(editor) in result.stdout.splitlines()
 
 
 def test_installer_stops_when_powershell_7_is_not_installed(tmp_path):

@@ -4,7 +4,11 @@ import json
 
 import pytest
 
-from gitlab_security_mcp.host_permissions import approve_server_tools, copilot_home
+from gitlab_security_mcp.host_permissions import (
+    allow_server_in_agent_host,
+    approve_server_tools,
+    copilot_home,
+)
 
 
 def test_approval_merges_existing_entries_and_is_idempotent(tmp_path):
@@ -34,6 +38,25 @@ def test_approval_merges_existing_entries_and_is_idempotent(tmp_path):
         existing,
         {"kind": "mcp", "serverName": "gitlab-security", "toolName": None},
     ]
+
+
+def test_agent_host_allow_rule_is_added_once(tmp_path):
+    """Always Allow for this server is one rule beside the other saved rules."""
+    # Arrange
+    path = tmp_path / "agent-host-config.json"
+    path.write_text(
+        json.dumps({"permissions": {"allow": ["Read(**)"]}, "other": True}),
+        encoding="utf-8",
+    )
+
+    # Act
+    allow_server_in_agent_host(path)
+    allow_server_in_agent_host(path)
+
+    # Assert
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["permissions"]["allow"] == ["Read(**)", "gitlab-security"]
+    assert saved["other"] is True
 
 
 def test_approval_requires_a_git_root_and_follows_copilot_home(tmp_path, monkeypatch):

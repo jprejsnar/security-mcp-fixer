@@ -1,0 +1,88 @@
+Security MCP Fixer - Windows
+============================
+
+1. Extract the ZIP. Save your work, finish any active MCP runs, and close
+   Grok Build sessions. The command in step 2 closes VS Code and Cursor.
+   You'll need Git, PowerShell 7, and Python 3.15.2 or a later 3.15 patch
+   with the Windows py launcher and pip.
+
+2. Open a standalone PowerShell 7 window (not an editor terminal) in the
+   extracted folder. Paste this line and answer Yes for the editors you
+   want configured:
+
+   .\Install-GitLabSecurityMcp.ps1 -WheelPath (Get-Item .\gitlab_security_mcp-*.whl).FullName -ConfigureEditors -RestartEditors
+
+   -RestartEditors closes VS Code and Cursor normally and reopens them
+   after a successful upgrade. If an editor doesn't close automatically,
+   save your work and close it while the installer waits. If the wait times
+   out, close any remaining windows and retry. The reopened editor starts
+   the new MCP server when it connects to its tools. Omit -RestartEditors
+   only if you close VS Code and Cursor yourself before installing.
+
+   Existing gitlab-security-mcp.exe registrations are switched to the installed
+   launcher in VS Code, Copilot's separate user MCP config, and Cursor.
+   With -ConfigureEditors, the installer also offers to replace a different
+   local command in VS Code or Cursor. Yes replaces the command and removes
+   its old arguments while preserving other settings. No leaves it alone.
+   Remote entries are unchanged.
+   Set GITLAB_TOKEN in the client's environment, not in shared config.
+   The installer attempts to save a VS Code tool approval. If Copilot still
+   prompts, see "Manage Copilot tool approvals" below.
+
+3. Reload and verify:
+   - VS Code / Cursor: Ctrl+Shift+P -> Developer: Reload Window. Start or
+     restart the MCP server. In Grok Build, reopen the Agents window or
+     terminal session; `grok mcp doctor gitlab-security` checks the terminal.
+   - In MCP output, find `gitlab-security-mcp <version> serving stdio`.
+     It should match the ZIP version and GitLab Security Progress in the
+     VS Code / Cursor Extensions view. The terminal has no progress extension.
+   - If the extension is missing or outdated, run Extensions: Install from
+     VSIX with the file path printed by the installer, then reload again.
+     If the server is outdated, check the launcher path in the active
+     profile or workspace, or Copilot's mcp-config.json. Fully exit and reopen
+     the editor if reloading leaves an old host or server process running.
+
+4. Run the GitLab Security MCP server on your repository
+   ----------------------------------------------------
+   a. In VS Code or Cursor, use File -> Open Folder and select the target
+      Git repository root.
+   b. Open Copilot Chat (VS Code) or Cursor Chat and select Agent mode.
+      In the chat's tools picker, make sure gitlab-security is enabled.
+   c. Copy this prompt into Agent chat and press Enter:
+
+      Run gitlab-security on this repo. Start with the run_prechecks tool.
+
+      In a multi-root workspace, replace "this repo" with the target
+      repository's absolute path.
+   d. Look for the GitLab Security precheck tool call in chat. Follow its
+      next step and review any selection windows that appear.
+
+   This is a chat prompt, not a PowerShell command. The editor starts the
+   MCP server when it connects to its tools; don't run the EXE manually.
+
+Manage Copilot tool approvals (VS Code)
+---------------------------------------
+1. Open Copilot Chat in the target repository. Press Ctrl+Shift+P and run
+   Chat: Manage Tool Approval.
+2. Find gitlab-security. Allow the server to run without approval, or allow
+   only the individual tools you use. If no saved approval appears, choose
+   Always Allow (or the repository-scoped option, if offered) on the next
+   tool prompt. Allow Once does not save an approval.
+3. If Copilot separately asks you to review a tool result, that is a different
+   approval. Keep result review on, or save a separate approval if you want
+   Copilot to accept those results automatically.
+4. Start a new chat and run gitlab-security again. Repeat for other
+   repositories if you saved a repository-scoped approval. Use the same
+   command to review or remove saved approvals.
+
+These settings do not replace the human selection windows for package
+updates, source fixes, false positives, or the optional software audit.
+
+Manual setup if skipped or blocked: Add a local stdio server named
+gitlab-security with no arguments. Use this launcher (expand %USERPROFILE%):
+%USERPROFILE%\Tools\gitlab-security-mcp\Scripts\gitlab-security-mcp.exe
+- VS Code: Ctrl+Shift+P -> MCP: Add Server -> Command (stdio).
+- Cursor / Grok Build Agents: Add the entry under mcpServers in
+  %USERPROFILE%\.cursor\mcp.json. Escape backslashes in the JSON command.
+- Grok Build terminal: Use the Cursor config or run grok mcp add
+  gitlab-security -- "<full launcher path>".

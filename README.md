@@ -127,9 +127,12 @@ failures are saved to run state and do not authorize edits.
 One MCP process serves multiple checkout engines, but each engine owns its own
 HTTP clients, run state, progress task, and in-memory snapshot. The resolved
 checkout path is the engine key. The software-audit prompt includes a language
-contract only when the inventory contains that language. An audit tool result
-does not copy its progress transcript. The final remediation report is the tool
-text, and the structured result does not repeat that Markdown.
+contract only when the inventory contains that language. Completing generation
+preflight unlocks source delivery and does not require a separate progress
+message; other audit progress updates still require one. Coverage checks index
+the current inventory by path to avoid scanning the full list for each receipt.
+An audit tool result does not copy its progress transcript. The final remediation
+report is the tool text, and the structured result does not repeat that Markdown.
 
 ```mermaid
 flowchart TB
@@ -179,7 +182,7 @@ Choose one deployment per MCP connection.
 
 | Method | Launcher | Use |
 |---|---|---|
-| Windows wheel + installer | Installed `gitlab-security-mcp.exe` | Normal Windows deployment |
+| Windows release ZIP | Installed `gitlab-security-mcp.exe` | Normal Windows deployment |
 | Source checkout | `.venv\Scripts\python.exe server.py` | Development and source-only changes |
 | macOS/Linux wheel | Dedicated virtualenv entry point | Non-Windows deployment |
 
@@ -193,15 +196,38 @@ Requirements:
 - PowerShell 7
 - VS Code/Copilot or Cursor, when installing the progress extension
 
-Close VS Code and Cursor before upgrading a wheel installation.
+Extract `security-mcp-fixer_<UTC timestamp>_<version>.zip` and follow
+[`installer.txt`](installer.txt) from the extracted folder. Finish active MCP
+runs and close Grok Build manually. Run this from a standalone PowerShell 7
+window. `-RestartEditors` closes VS Code and Cursor normally and reopens them
+after the upgrade. If the automatic close is declined, close the editor
+yourself while the installer waits. Omit the option if both editors are
+already closed.
 
 ```powershell
-.\Install-GitLabSecurityMcp.ps1 -WheelPath ".\dist\gitlab_security_mcp-<version>-py3-none-any.whl"
+.\Install-GitLabSecurityMcp.ps1 -WheelPath (Get-Item .\gitlab_security_mcp-*.whl).FullName -ConfigureEditors -RestartEditors
 ```
 
 The installer checks prerequisites, pip dependencies, launcher locks, and editor
-progress versions. It also writes a versioned VSIX fallback in the installed
-environment. Reload open editor windows after installation.
+progress versions. Existing `gitlab-security-mcp.exe` entries in VS Code's
+default profile, Copilot's separate `mcp-config.json` (`COPILOT_HOME` or
+`~/.copilot`), and Cursor's user config are switched to the installed launcher.
+`-ConfigureEditors` prompts
+before adding a user-level MCP entry for VS Code's default profile or
+Cursor/Grok Build, or switching a different local command to the installed
+launcher. An approved switch replaces the command and removes old launch
+arguments while preserving other settings.
+Declined updates, remote entries, and entries already pointing to the
+installed launcher are left unchanged. Use manual setup for another profile
+or if registration is blocked by a non-JSON configuration. The installer saves
+a VS Code agent-host approval for every `gitlab-security` tool. Start a new
+chat after install; an open chat keeps asking. Package, source, and
+false-positive selection windows still appear. The installer also
+writes a versioned VSIX fallback in the installed environment. In VS Code or Cursor, press
+**Ctrl+Shift+P** and run
+**Developer: Reload Window** after installation.
+If an old server is still running, fully exit and reopen the editor. Open the
+target repository and ask in Agent chat: **Run gitlab-security on this repo.**
 
 ### Source checkout
 
@@ -252,11 +278,14 @@ Example source launcher:
 }
 ```
 
-### Cursor
+### Cursor and Grok Build
 
-Configure an stdio MCP server in Cursor settings with the absolute Python
-executable and absolute [server.py](server.py) path. Restart the MCP connection
-after source or wheel changes.
+For the Windows release, use the installed launcher as an absolute stdio command.
+[`installer.txt`](installer.txt) shows the shared Cursor/Grok Build local
+configuration and the alternative Grok Build terminal registration. For a source
+checkout, configure the absolute Python executable and absolute
+[server.py](server.py) path instead. Restart the MCP connection after source or
+wheel changes.
 
 ## Updating
 
@@ -266,10 +295,11 @@ the MCP connection. No reinstall is needed for source-only changes.
 For a wheel:
 
 1. Stop editor MCP connections.
-2. Close all VS Code and Cursor windows.
-3. Run the Windows installer with the new wheel.
-4. Check `gitlab-security-mcp --version` or server progress for the new version.
-5. Reload/restart the editor connection.
+2. Close the clients, extract the new ZIP, and run the included installer.
+3. In VS Code and Cursor, run **Developer: Reload Window**. Restart the MCP
+   connection in each client you use.
+4. Compare the MCP output startup version, the installed **GitLab Security
+   Progress** extension version in each editor, and the ZIP version.
 
 Do not install a wheel from this checkout over a running
 `gitlab-security-mcp.exe`; Windows may lock it.
@@ -331,15 +361,26 @@ Full receipts remain in local run state and reports.
 
 ## Building and releasing
 
-### Wheel
+### Windows release ZIP
 
-Windows:
+With PowerShell 7 and the checkout `.venv` ready, run:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip wheel --no-deps --wheel-dir dist .
+.\Build-SecurityMcpFixer.ps1
 ```
 
-macOS/Linux:
+The build writes `dist/security-mcp-fixer_<YYYYMMDDTHHMMSSZ>_<version>.zip`
+with the Windows installer, the freshly built wheel, and `installer.txt` at the
+archive root. The timestamp is UTC and the version is taken from the built wheel.
+The installer generates the matching progress VSIX from that wheel; no separate
+VSIX download is needed. The build uses isolation by default. For local builds
+with the required build backend already installed, `-NoBuildIsolation` reuses it.
+
+In editor chat, **rebuild** creates this ZIP at the current version. **Increment
+version and rebuild** bumps the patch version first, unless you specify another
+version, then creates the ZIP with that version.
+
+### Standalone wheel (macOS/Linux)
 
 ```bash
 .venv/bin/python -m pip wheel --no-deps --wheel-dir dist .

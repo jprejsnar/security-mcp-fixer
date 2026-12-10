@@ -9,7 +9,7 @@ import hashlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, WithJsonSchema, field_validator
+from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
 
 from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
@@ -33,6 +33,9 @@ from gitlab_security_mcp.util import read_bounded, resolve_inside
 _PROMPT_DELIVERED = "prompt_delivered"
 _AUDIT_REVIEW_TOOL = "choose_software_audit_action"
 _PHASE_REASON_FIELD = "not_applicable_phases"
+_PREFLIGHT_PROGRESS_FIELD = "generation_preflight_done"
+_PROGRESS_MESSAGE_FIELD = "message"
+_PREFLIGHT_PROGRESS_MESSAGE = "Generation preflight complete."
 _HIGH_RISK_CITATION_GUIDANCE = (
     'For high-risk "none" verdicts in deep-review categories, cite a real guard '
     "line in rejected_leads. If a file has no lines, cite the real caller or "
@@ -156,6 +159,18 @@ class SoftwareAuditProgress(BaseModel):
         default_factory=dict,
         description="Object mapping phase names to reasons; omit if every phase applies.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _preflight_progress_message(cls, value: object) -> object:
+        """Supply the status text omitted by the documented preflight payload."""
+        if (
+            isinstance(value, dict)
+            and value.get(_PREFLIGHT_PROGRESS_FIELD) is True
+            and _PROGRESS_MESSAGE_FIELD not in value
+        ):
+            return {**value, _PROGRESS_MESSAGE_FIELD: _PREFLIGHT_PROGRESS_MESSAGE}
+        return value
 
     @field_validator(_PHASE_REASON_FIELD, mode="before")
     @classmethod
