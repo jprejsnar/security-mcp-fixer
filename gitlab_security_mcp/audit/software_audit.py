@@ -18,7 +18,12 @@ from ruamel.yaml.error import YAMLError
 
 from gitlab_security_mcp.commands import resolve_tool
 from gitlab_security_mcp.dependencies.manifests import SKIP_DIRS, iter_files
-from gitlab_security_mcp.util import atomic_write_text, checkout_file_id, resolve_inside
+from gitlab_security_mcp.util import (
+    atomic_write_text,
+    checkout_file_id,
+    log_task,
+    resolve_inside,
+)
 
 logger = logging.getLogger("gitlab_security_mcp")
 
@@ -26,6 +31,7 @@ _RAISE_THE_SOFTWARE_AUDIT_REPORT_MUST_BE_WRITTEN_IN = (
     "The software audit report must be written in the home directory."
 )
 _RAISE_UNKNOWN_AUDIT_REVIEW_PHASE = "Unknown audit review phase."
+_AUDIT_COVERAGE_TASK = "record_audit_coverage"
 _RAISE_AUDIT_TIMESTAMP_IS_NOT_USABLE_IN_A_FILE = (
     "Audit timestamp is not usable in a file name: {}"
 )
@@ -412,6 +418,12 @@ def persist_audit_draft(
         f"- Activity: {message}\n"
         f"- Completed phases: {', '.join(coverage.get('completed_phases', [])) or 'None yet'}\n"
     )
+    try:
+        if _draft_has_new_progress(report, receipt):
+            _append_draft_progress(report, receipt)
+        return
+    except FileNotFoundError:
+        pass
     initial = (
         f"{_DRAFT_MARKER}\n# Software audit report - INCOMPLETE\n\n"
         "**This is a progress draft, not a completed audit or a clean bill of health.**\n\n"
@@ -425,15 +437,23 @@ def persist_audit_draft(
     try:
         atomic_write_text(report, initial, exclusive=True)
     except FileExistsError:
-        with report.open(encoding="utf-8") as stream:
-            text = stream.read()
-        if not audit_report_is_draft(text):
-            return
-        # The server and both editor hooks persist the same batch. Skip a duplicate receipt.
-        if _progress_body(text) == _progress_body(receipt):
-            return
-        with report.open("a", encoding="utf-8", newline="") as stream:
-            stream.write(receipt)
+        if _draft_has_new_progress(report, receipt):
+            _append_draft_progress(report, receipt)
+
+
+def _draft_has_new_progress(report: Path, receipt: str) -> bool:
+    """Check for a changed receipt without reading completed findings."""
+    with report.open(encoding="utf-8") as stream:
+        if not audit_report_is_draft(stream.read(len(_DRAFT_MARKER))):
+            return False
+        # The server and editor hooks can persist the same batch.
+        return _progress_body(stream.read()) != _progress_body(receipt)
+
+
+def _append_draft_progress(report: Path, receipt: str) -> None:
+    """Append one receipt using the same line endings as the initial draft."""
+    with report.open("a", encoding="utf-8", newline="") as stream:
+        stream.write(receipt)
 
 
 _COVERAGE_APPENDIX = "## Server coverage appendix"
@@ -894,17 +914,29 @@ def _line_count(path: Path) -> int:
         return sum(1 for _ in stream)
 
 
+def _receipt_line_count(path: Path, line_counts: dict[Path, int]) -> int:
+    """Share one line count per cited path within the current receipt batch."""
+    if path not in line_counts:
+        line_counts[path] = _line_count(path)
+    return line_counts[path]
+
+
 def _check_citations(
-    root: Path, name: str, own_lines: int, text: str, inventory: list[str]
+    root: Path,
+    name: str,
+    reviewed_path: Path,
+    text: str,
+    inventory: list[str],
+    line_counts: dict[Path, int],
 ) -> int:
     """Reject cited lines that do not exist; return how many citations were found."""
     found = 0
     for match in _LINE_CITATION.finditer(text):
         found += 1
+        own_lines = _receipt_line_count(reviewed_path, line_counts)
         if not 1 <= int(match.group(1)) <= own_lines:
             error = _RAISE_BAD_CITATION if own_lines else _RAISE_EMPTY_FILE_CITATION
             raise ValueError(error.format(name, match.group(0)))
-    line_counts: dict[Path, int] = {}
     for match in _FILE_CITATION.finditer(text):
         cited = match.group(1).removeprefix(_CITATION_CHECKOUT_PREFIX)
         line = int(match.group(2))
@@ -915,7 +947,7 @@ def _check_citations(
             continue
         found += 1
         if cited == name:
-            if 1 <= line <= own_lines:
+            if 1 <= line <= _receipt_line_count(reviewed_path, line_counts):
                 continue
             raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
         direct = resolve_inside(root, cited)
@@ -933,9 +965,7 @@ def _check_citations(
         for path in paths:
             if path is None or not path.is_file():
                 continue
-            if path not in line_counts:
-                line_counts[path] = _line_count(path)
-            if 1 <= line <= line_counts[path]:
+            if 1 <= line <= _receipt_line_count(path, line_counts):
                 break
         else:
             raise ValueError(_RAISE_BAD_CITATION.format(name, match.group(0)))
@@ -943,7 +973,11 @@ def _check_citations(
 
 
 def _validate_receipt(
-    root: Path, path: Path, review: dict, inventory: list[str]
+    root: Path,
+    path: Path,
+    review: dict,
+    inventory: list[str],
+    line_counts: dict[Path, int],
 ) -> None:
     """Require a per-category checklist, rejected leads, risk, and known phases."""
     name = review["path"]
@@ -962,10 +996,10 @@ def _validate_receipt(
     ]
     if invalid:
         raise ValueError(_RAISE_RECEIPT_CHECKLIST.format(name, ", ".join(invalid)))
-    line_count = _line_count(path)
     for category in CHECKLIST_CATEGORIES:
         if checklist[category] == _NO_CANDIDATE:
             continue
+        line_count = _receipt_line_count(path, line_counts)
         for candidate in checklist[category]:
             line = candidate.get("line") if isinstance(candidate, dict) else None
             note = candidate.get("note") if isinstance(candidate, dict) else None
@@ -979,7 +1013,7 @@ def _validate_receipt(
                 raise ValueError(
                     _RAISE_RECEIPT_CANDIDATE.format(name, category, line_count)
                 )
-            if not _check_citations(root, name, line_count, note, inventory):
+            if not _check_citations(root, name, path, note, inventory, line_counts):
                 raise ValueError(
                     _RAISE_CANDIDATE_NEEDS_CALLER.format(name, category, line)
                 )
@@ -996,7 +1030,12 @@ def _validate_receipt(
     if reason is not None and risk != _HIGH_RISK:
         raise ValueError(_RAISE_FORCED_HIGH_RISK.format(name, reason))
     citations = _check_citations(
-        root, name, line_count, str(review.get("rejected_leads") or ""), inventory
+        root,
+        name,
+        path,
+        str(review.get("rejected_leads") or ""),
+        inventory,
+        line_counts,
     )
     if risk == _HIGH_RISK:
         unexplained = [
@@ -1020,7 +1059,11 @@ def _validate_receipt(
 
 
 def _accept_receipt(
-    root: Path, review: dict, updated: dict, inventory_paths: set[str]
+    root: Path,
+    review: dict,
+    updated: dict,
+    inventory_paths: set[str],
+    line_counts: dict[Path, int],
 ) -> None:
     """Validate one receipt against the current file and store it in updated."""
     path = resolve_inside(root, review["path"])
@@ -1038,7 +1081,7 @@ def _accept_receipt(
         raise ValueError(
             _RAISE_AUDIT_REVIEW_NEEDS_THE_CURRENT_FILE_HASH_AND.format(review["path"])
         )
-    _validate_receipt(root, path, review, updated["files"])
+    _validate_receipt(root, path, review, updated["files"], line_counts)
     updated["reviews"][review["path"]] = {
         **review,
         "phases": _phases(review.get("phases")),
@@ -1046,6 +1089,7 @@ def _accept_receipt(
     }
 
 
+@log_task(_AUDIT_COVERAGE_TASK)
 def record_audit_coverage(
     root: Path,
     coverage: dict,
@@ -1096,12 +1140,13 @@ def record_audit_coverage(
             if key in inventory_paths
         },
     }
+    line_counts: dict[Path, int] = {}
     for review in reviews:
         if rejected is None:
-            _accept_receipt(root, review, updated, inventory_paths)
+            _accept_receipt(root, review, updated, inventory_paths, line_counts)
             continue
         try:
-            _accept_receipt(root, review, updated, inventory_paths)
+            _accept_receipt(root, review, updated, inventory_paths, line_counts)
         except ValueError as exc:
             rejected.append({"path": review["path"], "reason": str(exc)})
     # A phase is complete only with file evidence or an explicit reason it does not apply.
@@ -1188,6 +1233,9 @@ def audit_coverage_gaps(root: Path, coverage: dict) -> dict:
 
 _STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{6}Z$")
 _UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f]')
+_MAX_PROJECT_NAME_BYTES = 96
+_PROJECT_NAME_DIGEST_LENGTH = 12
+_FALLBACK_PROJECT_NAME = "gitlab-project"
 _SELECTABLE = re.compile(r"^###\s+(?:\d+\.\s+)?selectable findings$", re.IGNORECASE)
 _ITEM = re.compile(
     r"^-\s+([A-Z][A-Z0-9]{1,8})\s+\|\s+([^|]+?)\s+\|\s+([^|]+?)\s+\|\s+(.+?)\s*$"
@@ -1375,11 +1423,18 @@ def render_audit_prompt(
 
 
 def project_file_name(project_path: str | None, fallback: str) -> str:
-    """Return the last GitLab project segment, safe for a Windows file name."""
+    """Return a bounded project stem with room for report and archive suffixes."""
     raw = (project_path or "").strip().replace("\\", "/").strip("/")
     segment = raw.rsplit("/", 1)[-1] if raw else fallback
     cleaned = _UNSAFE_NAME.sub("-", segment).strip(" .")
-    return cleaned or "gitlab-project"
+    if not cleaned:
+        return _FALLBACK_PROJECT_NAME
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= _MAX_PROJECT_NAME_BYTES:
+        return cleaned
+    digest = hashlib.sha256(encoded).hexdigest()[:_PROJECT_NAME_DIGEST_LENGTH]
+    prefix = encoded[: _MAX_PROJECT_NAME_BYTES - len(digest) - len("-")]
+    return f"{prefix.decode('utf-8', errors='ignore').rstrip(' .')}-{digest}"
 
 
 def audit_report_path(project_name: str, when: datetime, root: Path) -> Path:

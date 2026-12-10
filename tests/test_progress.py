@@ -11,6 +11,21 @@ from gitlab_security_mcp.progress import publish as progress
 from gitlab_security_mcp.util import atomic_write_text
 
 
+def test_atomic_write_replaces_long_file_name(tmp_path):
+    """Do not enlarge a legal destination name with a temporary-file suffix."""
+    # Arrange
+    name = "x" * 250
+    path = tmp_path / name
+    path.write_text("before", encoding="utf-8")
+
+    # Act
+    atomic_write_text(path, "after")
+
+    # Assert
+    assert path.read_text(encoding="utf-8") == "after"
+    assert list(tmp_path.iterdir()) == [path]
+
+
 @pytest.mark.parametrize("failure", ["transient", "persistent", "unrelated"])
 def test_atomic_progress_write_handles_windows_reader_locks(
     tmp_path, monkeypatch, failure

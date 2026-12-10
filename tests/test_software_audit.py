@@ -623,6 +623,26 @@ def test_report_path_uses_the_project_and_a_windows_safe_utc_stamp(
     assert ":" not in path.name
 
 
+def test_long_project_names_produce_distinct_writable_reports(tmp_path, monkeypatch):
+    """Leave room for the timestamp, checkout identity, and suffix in a component."""
+    # Arrange
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    moment = datetime(2026, 11, 18, tzinfo=UTC)
+    prefix = "\u6e2c" * 200
+
+    # Act
+    paths = [
+        audit_report_path(project_file_name(None, prefix + ending), moment, tmp_path)
+        for ending in ("first", "second")
+    ]
+    for path in paths:
+        path.write_text(path.name, encoding="utf-8")
+
+    # Assert
+    assert len(set(paths)) == len(paths)
+    assert all(path.read_text(encoding="utf-8") == path.name for path in paths)
+
+
 @pytest.mark.parametrize(
     "heading",
     ["### 7. Selectable findings", "### Selectable findings"],
@@ -2183,7 +2203,7 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
     """One bad receipt must not discard the batch or resend source the host already has."""
     # Arrange
     engine = _engine(tmp_path / "checkout")
-    for name in ("a.py", "b.py", "c.py"):
+    for name in ("a.py", "b.py", "c.py", "d.py"):
         (engine.repo_root / name).write_text("x = 1\n", encoding="utf-8")
     monkeypatch.setattr(server, "_engine_for", lambda root: engine)
     monkeypatch.setenv("PROGRESS_CONSOLE", "off")
@@ -2198,6 +2218,11 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
     unexplained = _receipt("b.py", risk="high")
     malformed = _receipt("c.py")
     malformed["checklist"]["iso8601_datetime"] = "startFrom has no offset."
+    wrong_shape = _receipt("d.py")
+    invalid_lead = "Do not echo this invalid input."
+    wrong_shape["rejected_leads"] = [invalid_lead]
+    wrong_shape["risk"] = "medium"
+    compact = {**_receipt("a.py"), "checklist": "all_none"}
 
     # Act
     result = asyncio.run(
@@ -2206,7 +2231,7 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
             str(engine.repo_root),
             progress={
                 "message": "batch",
-                "files": [_receipt("a.py"), unexplained, malformed],
+                "files": [compact, unexplained, malformed, wrong_shape],
                 "completed_phases": ["data_access"],
             },
         )
@@ -2215,18 +2240,55 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
     # Assert
     assert result["status"] == "ERROR"
     assert [item.get("path") for item in result["rejected_receipts"]] == [
+        "d.py",
         "b.py",
         "c.py",
         None,
     ]
-    assert "iso8601_datetime" in result["rejected_receipts"][1]["reason"]
-    assert result["rejected_receipts"][2]["phase"] == "data_access"
+    assert "rejected_leads" in result["rejected_receipts"][0]["reason"]
+    assert "risk" in result["rejected_receipts"][0]["reason"]
+    assert invalid_lead not in json.dumps(result)
+    assert "iso8601_datetime" in result["rejected_receipts"][2]["reason"]
+    assert result["rejected_receipts"][3]["phase"] == "data_access"
     assert "next_sources" not in result and "next_files" not in result
     assert "resend only" in result["message"]
     saved = engine.state.software_audit["coverage"]
     assert set(saved["reviews"]) == {"a.py"}
+    assert saved["reviews"]["a.py"]["checklist"] == _receipt("a.py")["checklist"]
     assert "data_access" not in saved["completed_phases"]
     assert result["progress"]["reviewed_files"] == 1
+
+
+def test_audit_batch_counts_a_shared_caller_once(tmp_path, monkeypatch):
+    """Check real citations without reading the same caller for every receipt."""
+    # Arrange
+    from gitlab_security_mcp.audit import software_audit
+
+    caller = "caller.py"
+    paths = ("a.py", "b.py")
+    for name in (*paths, caller):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    receipts = [
+        {**_receipt(path), "rejected_leads": f"security: constants at {caller}:1"}
+        for path in paths
+    ]
+    count_lines = software_audit._line_count
+    reads = []
+
+    def counted(path):
+        """Record each file opened for line counting."""
+        reads.append(path.name)
+        return count_lines(path)
+
+    monkeypatch.setattr(software_audit, "_line_count", counted)
+
+    # Act
+    saved = record_audit_coverage(tmp_path, coverage, receipts, [])
+
+    # Assert
+    assert set(saved["reviews"]) == set(paths)
+    assert reads == [caller]
 
 
 def test_audit_partial_receipts_reuse_source_but_changes_and_resume_replay_it(

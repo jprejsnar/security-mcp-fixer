@@ -1,12 +1,17 @@
 # GitLab Security MCP
 
-This repository contains a local Python MCP server for evidence-based GitLab
-security remediation. It reads active findings, verifies package and advisory
-evidence, prepares supported edits, and writes local reports. It runs over stdio;
-it has no HTTP listener.
+## Prologue
 
-The server does not commit, push, open merge requests, or publish code. GitLab
-findings are read-only except for human-approved false-positive dismissals.
+GitLab Security MCP helps you review and fix GitLab security findings from
+VS Code or Cursor. It reads the findings for your repository, checks which
+package updates are compatible, and works with your editor's AI to review
+source and configuration findings. You decide which fixes to apply and which
+false positives to dismiss. You can also choose to run a deeper software audit.
+
+At the end of the run, the server writes a local report and an evidence ZIP so
+you can see what changed, what was checked, and what still needs attention.
+The server runs locally over standard input and output, with no HTTP listener.
+It does not commit, push, open merge requests, or publish code.
 
 ## Quick start
 
@@ -130,7 +135,9 @@ checkout path is the engine key. The software-audit prompt includes a language
 contract only when the inventory contains that language. Completing generation
 preflight unlocks source delivery and does not require a separate progress
 message; other audit progress updates still require one. Coverage checks index
-the current inventory by path to avoid scanning the full list for each receipt.
+the current inventory by path and share cited-file line counts within a batch.
+An invalid file receipt does not discard valid receipts in the same submission;
+the response identifies the receipts that need correction.
 An audit tool result does not copy its progress transcript. The final remediation
 report is the tool text, and the structured result does not repeat that Markdown.
 
@@ -330,6 +337,9 @@ the shared API rate limit, and retry cooldowns. HTTP timing records identify
 NVD requests, and server diagnostics record the batch size, separately from
 the network duration. CPU, memory, and GC samples describe the server process,
 not compiler or build subprocesses.
+Audit coverage and handoffs have separate task-performance records. Long
+project names are shortened with a stable digest in report and archive names;
+atomic writes use short temporary names independent of the destination name.
 
 ### AI context size
 
@@ -358,6 +368,9 @@ only to reuse an existing exact-target qualification. A changed checkout,
 target, or policy requires fresh evidence. New review input is validated in
 full. Reuse never grants human approval or replaces build and resolution checks.
 Full receipts remain in local run state and reports.
+For a file with no candidates in any checked category, an audit receipt can
+use `"checklist": "all_none"` instead of spelling out every `"none"`. The
+server saves the full checklist and still requires the same evidence.
 
 ## Building and releasing
 

@@ -83,6 +83,8 @@ _LABELED_IDENTIFIER = re.compile(
 _LOG_RESOLVE_INSIDE = "Could not resolve %s inside %s: %s"
 _SERVER_LOG_DIRECTORY = "gitlab-security-mcp"
 _ATOMIC_REPLACE_ATTEMPTS = 10
+_ATOMIC_WRITE_PREFIX = ".mcp-"
+_ATOMIC_WRITE_SUFFIX = ".tmp"
 _MAX_SAFE_TOKEN_LENGTH = 300
 _ATOMIC_REPLACE_RETRY_SECONDS = 0.02
 _ATOMIC_REPLACE_MAX_RETRY_SECONDS = 0.25
@@ -1143,7 +1145,7 @@ def atomic_write_text(path: Path, text: str, *, exclusive: bool = False) -> None
     not a multi-file transaction or cross-process editing lock.
     """
     descriptor, temporary = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}-", suffix=".tmp"
+        dir=path.parent, prefix=_ATOMIC_WRITE_PREFIX, suffix=_ATOMIC_WRITE_SUFFIX
     )
     try:
         try:

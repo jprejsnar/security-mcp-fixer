@@ -4,6 +4,12 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-09
 
+Audit progress keeps valid receipts when other files fail schema validation.
+Candidate-free receipts can use a compact checklist without waiving evidence.
+Coverage logs and handoff logs report their costs separately; validation shares
+line counts across a batch, and routine draft updates skip temporary creation.
+Atomic writes and generated report names leave room for filesystem name limits.
+
 When Windows declines a normal editor close request, the installer waits for
 the user to close the editor instead of aborting immediately.
 

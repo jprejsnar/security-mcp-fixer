@@ -9,9 +9,17 @@ import hashlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ValidationError,
+    WithJsonSchema,
+    field_validator,
+    model_validator,
+)
 
 from gitlab_security_mcp.audit.software_audit import (
+    _NO_CANDIDATE,
     CHECKLIST_CATEGORIES,
     NO_SELECTABLE_FINDINGS,
     REVIEW_PHASES,
@@ -28,13 +36,18 @@ from gitlab_security_mcp.audit.software_audit import (
     render_audit_prompt,
 )
 from gitlab_security_mcp.engine import Engine
-from gitlab_security_mcp.util import read_bounded, resolve_inside
+from gitlab_security_mcp.util import log_task, read_bounded, resolve_inside
 
 _PROMPT_DELIVERED = "prompt_delivered"
 _AUDIT_REVIEW_TOOL = "choose_software_audit_action"
 _PHASE_REASON_FIELD = "not_applicable_phases"
 _PREFLIGHT_PROGRESS_FIELD = "generation_preflight_done"
 _PROGRESS_MESSAGE_FIELD = "message"
+_RECEIPT_LIST_FIELD = "files"
+_CHECKLIST_FIELD = "checklist"
+_ALL_NONE: Literal["all_none"] = "all_none"
+_INVALID_RECEIPT = "Receipt at files[{}]: {}"
+_AUDIT_HANDOFF_TASK = "audit_review_handoff"
 _PREFLIGHT_PROGRESS_MESSAGE = "Generation preflight complete."
 _HIGH_RISK_CITATION_GUIDANCE = (
     'For high-risk "none" verdicts in deep-review categories, cite a real guard '
@@ -98,27 +111,31 @@ class AuditFileReceipt(AuditReviewedFile):
     # The advertised schema is strict, but a malformed category value is checked
     # per receipt by record_audit_coverage, so one bad receipt does not discard
     # every other receipt in the same call.
-    checklist: dict[
-        str,
-        Annotated[
-            Any,
-            WithJsonSchema(
-                {
-                    "anyOf": [
-                        {"const": "none"},
-                        {
-                            "type": "array",
-                            "items": AuditCandidateLine.model_json_schema(),
-                        },
-                    ]
-                }
-            ),
-        ],
-    ] = Field(
+    checklist: (
+        dict[
+            str,
+            Annotated[
+                Any,
+                WithJsonSchema(
+                    {
+                        "anyOf": [
+                            {"const": "none"},
+                            {
+                                "type": "array",
+                                "items": AuditCandidateLine.model_json_schema(),
+                            },
+                        ]
+                    }
+                ),
+            ],
+        ]
+        | Literal["all_none"]
+    ) = Field(
         description=(
             "Every category in "
             + ", ".join(CHECKLIST_CATEGORIES)
-            + ': "none" or the exact candidate lines.'
+            + ': "none" or the exact candidate lines. Use "all_none" only when '
+            "every category was checked and has no candidate."
         )
     )
     rejected_leads: str = Field(
@@ -132,6 +149,18 @@ class AuditFileReceipt(AuditReviewedFile):
         default_factory=list,
         description="Review phases this file was examined under.",
     )
+
+    @field_validator(_CHECKLIST_FIELD)
+    @classmethod
+    def _expand_all_none(
+        cls, value: dict[str, Any] | Literal["all_none"]
+    ) -> dict[str, Any]:
+        """Normalize shorthand before coverage validates and saves the receipt."""
+        return (
+            dict.fromkeys(CHECKLIST_CATEGORIES, _NO_CANDIDATE)
+            if value == _ALL_NONE
+            else value
+        )
 
 
 class AuditGeneratedExclusion(BaseModel):
@@ -177,6 +206,59 @@ class SoftwareAuditProgress(BaseModel):
     def _empty_phase_reasons(cls, value: object) -> object:
         """Treat an empty array as omission, not as a phase waiver."""
         return {} if value == [] else value
+
+
+def progress_validation_reason(exc: ValidationError) -> str:
+    """Report field errors without echoing the submitted evidence."""
+    return "; ".join(
+        f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
+        for issue in exc.errors(include_input=False, include_url=False)
+    )
+
+
+def validate_audit_progress(
+    payload: dict[str, Any], rejected: list[dict]
+) -> SoftwareAuditProgress:
+    """Retain well-formed file receipts, but reject an invalid progress envelope."""
+    try:
+        return SoftwareAuditProgress.model_validate(payload)
+    except ValidationError as exc:
+        files = payload.get(_RECEIPT_LIST_FIELD)
+        if not isinstance(files, list):
+            raise
+        by_index: dict[int, list[str]] = {}
+        for issue in exc.errors(include_input=False, include_url=False):
+            location = issue["loc"]
+            if (
+                len(location) < 2
+                or location[0] != _RECEIPT_LIST_FIELD
+                or not isinstance(location[1], int)
+            ):
+                raise
+            index, parts = location[1], location[2:]
+            name = ".".join(map(str, parts))
+            by_index.setdefault(index, []).append(
+                f"{name}: {issue['msg']}" if name else issue["msg"]
+            )
+        details = SoftwareAuditProgress.model_validate(
+            {
+                **payload,
+                _RECEIPT_LIST_FIELD: [
+                    item for index, item in enumerate(files) if index not in by_index
+                ],
+            }
+        )
+        for index, reasons in sorted(by_index.items()):
+            item = files[index]
+            path = item.get("path") if isinstance(item, dict) else None
+            rejected.append(
+                {
+                    "index": index,
+                    **({"path": path} if isinstance(path, str) and path else {}),
+                    "reason": _INVALID_RECEIPT.format(index, "; ".join(reasons)),
+                }
+            )
+        return details
 
 
 def _audit_revision(engine: Engine) -> str:
@@ -641,6 +723,7 @@ def _audit_report_guide(prompt: str | None) -> str | None:
     return prompt[start:end].rstrip().removesuffix("---").rstrip()
 
 
+@log_task(_AUDIT_HANDOFF_TASK)
 def _audit_review_handoff(
     root: Path,
     result: dict[str, Any],

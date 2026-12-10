@@ -54,7 +54,7 @@ Write a short threat model for section 1 from the entry-point batch, once that s
 
 When unsure, choose `high`. A file that a high-risk caller depends on for a security or failure decision is high-risk too. The server also forces `high` for a non-test path whose name contains a trust-boundary, data-access, shared-state, or PHI word (for example `controller`, `auth`, `repository`, `query`, `client`, `worker`, `cache`, `patient`) and for container, nginx, CI, and SQL files. A path word does not force stylesheets (`.css`, `.scss`, `.sass`, `.less`).
 
-Every line you cite in `rejected_leads`, as `line 40` in this file or `path/File.cs:12` in another, must exist. The server rejects a citation to a missing line or file.
+Every line you cite in `rejected_leads`, as `line 40` in this file or `path/File.cs:12` in another, must exist. Use the exact checkout-relative path, including its casing, and a line number you read. The server rejects a citation to a missing line or file.
 If a high-risk file is empty, cite a real caller or configuration reference as `path:line`, not a line in the empty file.
 
 ## Per-file review checklist
@@ -79,7 +79,8 @@ Apply every item to every reviewed file. A candidate still needs the evidence ba
 Every file receipt is structured. The server rejects one that is not:
 
 - `checklist`: an object with every key named above. Each value is `"none"` or a list of `{"line": <1-based line in this file>, "note": "<what happens on that line, for which input, and one caller as path:line or line N>"}`. Keys: `security` (including PHI/PII), `performance`, `scalability`, `concurrency`, `locking`, `memory_cpu_growth`, `resource_lifetime`, `exception_handling`, `error_handling`, `deprecated_api`, `iso8601_datetime`, `general_defect`, `language_quality`. A candidate is a line worth proving, not yet a finding. The server rejects a candidate note that does not cite a caller.
-- `rejected_leads`: at least one sentence that starts with the receipt keys you checked and rejected, and why. Example: "security: the user id at line 40 is hashed by the logger filter at Log.cs:12". When nothing looked suspicious, still name the keys you examined and why they do not apply. Example: "security, iso8601_datetime: constants only at line 1; no input or date-time". The server rejects text that names no receipt key. On a high-risk file, a deep-review `"none"` also needs a real `line N` or `path:line` in this sentence.
+- Only if you checked every category and found no candidates, send `"checklist": "all_none"` instead of repeating each `"none"`. This attests to the same checks and does not waive any rejected-lead evidence.
+- `rejected_leads`: one string, not an array, with at least one sentence that starts with the receipt keys you checked and rejected, and why. Example: "security: the user id at line 40 is hashed by the logger filter at path/Log.cs:12". When nothing looked suspicious, still name the keys you examined and why they do not apply. Example: "security, iso8601_datetime: constants only at line 1; no input or date-time". The server rejects text that names no receipt key. On a high-risk file, a deep-review `"none"` also needs a real `line N` or `path:line` in this sentence.
 - `risk`: `"high"` or `"standard"`.
 - `phases`: the phases this file was examined under.
 - `assessment`: what you read and which behavior and callers you traced.

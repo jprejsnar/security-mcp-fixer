@@ -34,7 +34,7 @@ from mcp.types import (
     ToolAnnotations,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 import gitlab_security_mcp.approval.forms as approval_forms
 import gitlab_security_mcp.audit.delivery as audit_delivery
@@ -3309,7 +3309,8 @@ _AUDIT_HANDOFF_ACTION = (
     "replace the receipt with revised risk for security/failure decisions.\n"
     + _AUDIT_REVIEW_CONTRACT
     + " Cite source for rejected high-risk deep-review leads.\n"
-    "- Submit one receipt per file in one call: checklist, risk, rejected_leads, phases. "
+    "- Submit progress.message and one receipt per file in one call: path, assessment, checklist, "
+    'risk ("high" or "standard"), rejected_leads (one string), and phases. '
     "Checklist keys are not phases. Complete phases only with receipts naming them or a not_applicable_phases reason.\n"
     "- {reread}.\n"
     "- After context loss, recover via get_run_status(include_audit_details=True) "
@@ -3329,6 +3330,7 @@ _AUDIT_RECEIPTS_REJECTED = (
 _LOG_AUDIT_RECEIPTS_REJECTED = (
     "Software audit coverage rejected %d receipt(s) or phase(s) and saved %d: %s"
 )
+_INVALID_AUDIT_PROGRESS = "Invalid audit progress: {}"
 # Prompt sections the host needs to write the report from candidate_notes.
 _AUDIT_REPORT_GUIDE_START = "## Severity"
 _AUDIT_REPORT_GUIDE_END = "## Guidelines for the auditor"
@@ -3582,11 +3584,15 @@ async def choose_software_audit_action(
             "message": "Obtain human audit consent, generate the complete report, then select findings. A fix choice cannot authorize a scan.",
         }
     if progress is not None:
+        rejected: list[dict] = []
         try:
-            details = SoftwareAuditProgress.model_validate(progress)
-        except ValueError as exc:
-            log_unexpected(exc, "software audit progress")
-            return {"status": "ERROR", "reason": f"Invalid audit progress: {exc}"}
+            details = audit_delivery.validate_audit_progress(progress, rejected)
+        except ValidationError as exc:
+            reason = _INVALID_AUDIT_PROGRESS.format(
+                audit_delivery.progress_validation_reason(exc)
+            )
+            logger.warning("%s", reason)
+            return {"status": "ERROR", "reason": reason}
         reviewed_files, total_files = details.reviewed_files, details.total_files
         if (
             report_ready
@@ -3607,7 +3613,7 @@ async def choose_software_audit_action(
                 "status": "ERROR",
                 "reason": "Audit progress requires an active scan, a message, and valid paired file counts; do not combine it with a choice or report_ready.",
             }
-        rejected: list[dict] = []
+        schema_rejections = len(rejected)
         try:
             coverage = await asyncio.to_thread(
                 record_audit_coverage,
@@ -3652,7 +3658,8 @@ async def choose_software_audit_action(
             logger.warning(
                 _LOG_AUDIT_RECEIPTS_REJECTED,
                 len(rejected),
-                len(details.files) - sum("path" in item for item in rejected),
+                len(details.files)
+                - sum("path" in item for item in rejected[schema_rejections:]),
                 "; ".join(item["reason"] for item in rejected),
             )
             return _first_prompt_delivery(
