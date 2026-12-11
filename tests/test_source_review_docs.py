@@ -32,7 +32,7 @@ _PACKAGE_EDIT_INSTRUCTION_FRAGMENTS = (
     "Mention a file only in a diff/thread that includes it",
     "supported frozen-lockfile check",
     "ESM/CommonJS format or declared ranges alone do not establish incompatibility",
-    "Node runtimes, module-loading support",
+    "Unknown compatibility is not an exclusion, even for a transitive major",
     "Adjust only a proven target-package blocker",
     "minimumReleaseAgeExclude and the advisory floor",
     "Update relevant scoped pins; no overlapping unscoped pin",

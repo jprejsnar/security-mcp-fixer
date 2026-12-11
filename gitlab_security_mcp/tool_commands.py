@@ -36,6 +36,7 @@ _STATUS_FAILED_SUFFIX = "_FAILED"
 _FAILED_RESULT_STATUSES = {"ERROR", "FAILED"}
 _LOG_WORKFLOW_BLOCKED = "Workflow blocked status=%s checkout=%s reason=%s"
 _STAGE_CONFIGURATION = "configuration"
+_FINALIZING_PRECHECK = "Wait for the current run to finish archiving its evidence."
 _NO_CHANGES_ATTEMPTED = "no_changes_attempted"
 _TOOL_CREATE_SECURITY_BRANCH = "create_security_branch"
 _TOOL_QUALIFY_PACKAGE_UPDATE = "qualify_package_update"
@@ -76,18 +77,10 @@ def dispatch_tool(
         command = _table(mcp_server)[tool_name]
         if command.call == _CALL_STATUS:
             return mcp_server._live_run_status(selected, **kwargs)
-        if command.jobs and (blocked := _workflow().require(selected, *command.jobs)):
-            return blocked
-        for step in command.before:
-            early = _BEFORE[step](mcp_server, selected, args)
-            if early is not None:
-                return early
-        if command.call == _CALL_APPROVED:
-            return selected.run_approved_fix(tool_name, *args, **kwargs)
-        result = getattr(selected, tool_name)(*args, **kwargs)
-        for step in command.after:
-            result = _AFTER[step](mcp_server, selected, result)
-        return result
+        if command.after:
+            with selected._tool_access():
+                return _execute(mcp_server, selected, command, args, kwargs)
+        return _execute(mcp_server, selected, command, args, kwargs)
     except Exception as exc:
         mcp_server.logger.exception(mcp_server._LOG_TOOL_FAILED, tool_name)
         mcp_server._log_run_receipt(
@@ -102,6 +95,22 @@ def dispatch_tool(
             "server_cwd": os.getcwd(),
             "action": _TOOL_FAILURE_ACTION,
         }
+
+
+def _execute(mcp_server, selected, command: ToolCommand, args, kwargs) -> dict:
+    """Keep job gates and transitions inside the same transaction as the command."""
+    if command.jobs and (blocked := _workflow().require(selected, *command.jobs)):
+        return blocked
+    for step in command.before:
+        early = _BEFORE[step](mcp_server, selected, args)
+        if early is not None:
+            return early
+    if command.call == _CALL_APPROVED:
+        return selected.run_approved_fix(command.name, *args, **kwargs)
+    result = getattr(selected, command.name)(*args, **kwargs)
+    for step in command.after:
+        result = _AFTER[step](mcp_server, selected, result)
+    return result
 
 
 def _workflow():
@@ -214,7 +223,13 @@ def _failed(result: dict[str, Any]) -> bool:
 
 def _precheck_window(mcp_server: Any, selected: Any, args: tuple[Any, ...]):
     """Reject a precheck that is not the open job or the final report."""
-    del mcp_server, args
+    del args
+    if selected._report_finalizing.is_set():
+        return {
+            "status": mcp_server._STATUS_REMEDIATION_RUNNING,
+            "message": _FINALIZING_PRECHECK,
+            _NO_CHANGES_ATTEMPTED: True,
+        }
     if selected.state.workflow and selected.state.workflow["current"] not in {
         JOB_PRECHECKS,
         JOB_REPORT,

@@ -2,7 +2,7 @@ Security MCP Fixer - Windows
 ============================
 
 1. Extract the ZIP. Save your work, finish any active MCP runs, and close
-   Grok Build sessions. The command in step 2 closes VS Code and Cursor.
+   standalone Grok Build terminal sessions.
    You'll need Git, PowerShell 7, and Python 3.15.2 or a later 3.15 patch
    with the Windows py launcher and pip.
 
@@ -10,14 +10,15 @@ Security MCP Fixer - Windows
    extracted folder. Paste this line and answer Yes for the editors you
    want configured:
 
-   .\Install-GitLabSecurityMcp.ps1 -WheelPath (Get-Item .\gitlab_security_mcp-*.whl).FullName -ConfigureEditors -RestartEditors
+   .\Install-GitLabSecurityMcp.ps1 -WheelPath ".\{WHEEL_FILENAME}" -ConfigureEditors -RestartEditors
 
-   -RestartEditors closes VS Code and Cursor normally and reopens them
-   after a successful upgrade. If an editor doesn't close automatically,
-   save your work and close it while the installer waits. If the wait times
-   out, close any remaining windows and retry. The reopened editor starts
-   the new MCP server when it connects to its tools. Omit -RestartEditors
-   only if you close VS Code and Cursor yourself before installing.
+   -RestartEditors first tries to close VS Code, VS Code Insiders, and
+   Cursor (including Cursor-hosted Grok Build sessions) normally. If any
+   editor processes are still running in your Windows session, it lists them
+   and asks before force-closing. Unsaved work may be lost. Enter Y to stop
+   the listed processes; otherwise the installer stops without upgrading.
+   After a successful upgrade, it reopens the editors that had windows.
+   Omit -RestartEditors if you close the editors yourself before installing.
 
    Existing gitlab-security-mcp.exe registrations are switched to the installed
    launcher in VS Code, Copilot's separate user MCP config, and Cursor.

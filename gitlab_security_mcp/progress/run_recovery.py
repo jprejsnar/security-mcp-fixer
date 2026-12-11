@@ -55,6 +55,8 @@ def _recovery_root(arguments: object) -> Path | None:
     with mcp_server._registry_lock:
         if len(mcp_server._engines) == 1:
             return next(iter(mcp_server._engines))
+        if mcp_server._engines:
+            return None
     return mcp_server._workspace_checkout()
 
 

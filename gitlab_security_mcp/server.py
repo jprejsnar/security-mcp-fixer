@@ -15,7 +15,7 @@ import sys
 import threading
 import zipfile
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import partial, wraps
@@ -85,12 +85,13 @@ from gitlab_security_mcp.review.project_guardrails import (
 from gitlab_security_mcp.review.source_findings import (
     _CITED_WINDOW_BODY,
     _CITED_WINDOW_INSTRUCTION,
+    FALSE_POSITIVE_REASON_GUIDANCE,
     SourceEvidence,
     SourceReview,
     cited_lines,
 )
 from gitlab_security_mcp.session.fix_selection import PACKAGE_SHORTLISTED
-from gitlab_security_mcp.state import REPORT_GENERATED
+from gitlab_security_mcp.state import REPORT_GENERATED, RunState
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     attach_server_log,
@@ -380,38 +381,31 @@ Package selection and review (npm, NuGet/.NET 10, Maven/Gradle Java)
   stable release, including majors. The advisory floor is not the target; never prefer
   a smaller bump for its own sake. Flag every paid release for investigation; never
   auto-upgrade to paid terms. Warn explicitly about unknown licensing; corporate policy may be stricter.
-- ESM/CommonJS format or declared ranges alone do not establish incompatibility.
-  Check actual Node runtimes, module-loading support, synchronous module graph and production,
-  test and installed-dependency callers/APIs. Block incompatibility or unproven safety,
-  except the limited build_only trial below. For npm transitive majors, cite callers
-  in this checkout's node_modules, not extracted copies.
+- Block known framework/runtime incompatibility or required source or test changes.
+  ESM/CommonJS format or declared ranges alone do not establish incompatibility.
+  Unknown compatibility is not an exclusion, even for a transitive major.
 - Use exact plans for select_security_fixes(package_reviews keyed by finding ID).
-  A Windows shortlist is not approval. On PACKAGE_REVIEW_REQUIRED, review only returned
-  findings and retry in this turn. Final unchecked approval shows eligible choices and risks.
+  A Windows shortlist is not approval. On PACKAGE_REVIEW_REQUIRED, gather and submit
+  exact-target evidence as directed in the handoff. Wait for final unchecked approval.
   On PROJECT_GUARDRAILS_REQUIRED, read the rules and retain project_guardrails_receipt.
   Cite every manager_documentation URL in documentation.sources and the strategy in documentation.summary.
 - Release review: target:<exact reviewed eligible version or null if none>,
-  supported:true,runtime_compatible:true (honest values if target=null),
+  supported:true,runtime_compatible:true or null when unknown (honest values if target=null),
   sources:[official HTTPS URLs],assessment,excluded_releases:[{version,
   reason:unsupported|runtime_incompatible|paid,sources:[official HTTPS URLs],assessment}].
-- Qualification: ecosystem,package,target,documentation:{complete:true,sources,summary},
-  compatible:true,compatible_without_code_changes:true,api_changes,
-  frameworks:[{name,version,source_url,assessment}],source_fixes:[].
+- Qualification: ecosystem,package,target,documentation:{complete:true,sources,summary}.
+  Report known blockers with blocked_reason, compatible:false, known_incompatibilities,
+  or compatible_without_code_changes:false as applicable. Do not infer a blocker from
+  unavailable runtime or caller evidence. Set compatible and compatible_without_code_changes
+  to true only when established; otherwise omit them or use null.
   Only standalone qualify_package_update may infer ecosystem/package/target from the selected plan.
   Omit review only to reuse a prior qualification; if stale, supply fresh evidence.
 - Without corporate policy add license:{expression,sources,commercial_use_permitted:true,
   no_license_fees:true,obligations,assessment}. Obligations and assessment are nonempty
   evidence strings, not lists. Explicit null for permissions/fees warns; false blocks.
-- If proposed major_upgrade=true add major_upgrade:{scan_id:proposed_fix.caller_scan.scan_id,
-  compatible_without_code_changes:true,caller_breakages_found:false,
-  migration_sources:[official HTTPS URLs],api_comparison,caller_assessment,
-  dependency_assessment,reviewed_files:[{path,assessment}]}. Omit sha256; the server hashes files.
-- Non-major trial only for unknown transitive caller behavior, not known incompatibility,
-  required source changes or majors. Read current package/manager docs and license;
-  keep normal documentation, api_changes, frameworks, license and source_fixes=[] evidence.
-  Set review.validation_mode="build_only", compatible=null, compatible_without_code_changes=null,
-  known_incompatibilities=[] and describe unknowns in compatibility_limitations.
-  Disclose before approval; retain only after production builds and exact resolution.
+- The server labels unknown compatibility as a build-only trial. Describe specific
+  unknowns in compatibility_limitations when available. No major-only evidence is required.
+  Retain only after production builds and exact resolution.
   This proves neither runtime nor test compatibility. Assess each advisory separately;
   another finding on the same package may still require unresolved source work.
 
@@ -426,8 +420,7 @@ Execution and validation
   Investigate failing baselines; isolate/revert failures and retain passes. Missing tools
   are not success. Do not change source, tests or check scripts to force a pass.
 - Call complete_security_run after each approved batch, even when all findings are blocked
-  or none selected. If review cannot finish before final approval, call it with
-  defer_package_updates=true; report blockers and continue to job 4. Reading false-positive
+  or none selected. If job 3 cannot proceed, follow its deferral guidance. Reading false-positive
   candidates neither opens approval nor finishes the run.
 - Job 5 may apply selected documented Dockerfile, nginx or GitLab CI line fixes.
   generate_aaa_test is only for a selected supported base-image change in that source/config job.
@@ -1634,7 +1627,7 @@ async def verify_security_finding(
     repo_root: str | None = None,
     source_review: SourceReview | None = None,
 ) -> dict[str, Any]:
-    """Review cited code, callers and inputs. Limit reason to 2 sentences/400 chars. HOST_REVIEW_REQUIRED is unfinished."""
+    """Review cited code, callers and inputs. HOST_REVIEW_REQUIRED is unfinished."""
     result = await asyncio.to_thread(
         _run,
         _TOOL_VERIFY_SECURITY_FINDING,
@@ -1752,9 +1745,10 @@ def run_validation_matrix(repo_root: str | None = None) -> dict[str, Any]:
 _desktop_fix_selection_tasks: dict[str, asyncio.Task] = {}
 _NATIVE_SELECTION_HANDOFF_TOOL = "choose_software_audit_action"
 _DEFER_PACKAGE_UPDATES_GUIDANCE = (
-    "If package reviews cannot be completed, call "
-    "complete_security_run with defer_package_updates=true and the same repo_root "
-    "to leave unapproved updates unresolved and continue to false-positive approval."
+    "Submit completed package reviews and a specific blocked_reason for each target whose required "
+    "check failed or could not be completed. Only if the entire package job cannot proceed, call "
+    "complete_security_run with defer_package_updates=true, the same repo_root, and "
+    "package_deferral_reason naming the failed or unavailable check. Unapproved updates remain unresolved."
 )
 _PACKAGE_APPROVAL_REQUIRED = "PACKAGE_APPROVAL_REQUIRED"
 _PACKAGE_APPROVAL_MESSAGE = (
@@ -1808,9 +1802,8 @@ _STATUS_FINDING_REVIEW_REQUIRED = "FINDING_REVIEW_REQUIRED"
 _HOST_SOURCE_REVIEW_REASON = (
     f"{_CITED_WINDOW_INSTRUCTION} "
     "Call verify_security_finding again only with an evidence-backed source_review. Do not send sha256; "
-    "the server hashes each reviewed path. Write reason in everyday words, "
-    "at most 2 sentences and 400 characters: what was flagged and what the "
-    "review established. If evidence is missing, leave unresolved. No false-positive conclusion has been recorded."
+    f"the server hashes each reviewed path. {FALSE_POSITIVE_REASON_GUIDANCE} "
+    "No false-positive conclusion has been recorded."
 )
 _FINDING_REVIEW_MESSAGE = (
     "Call verify_security_finding for each id, all in this turn; do not end the "
@@ -2436,15 +2429,24 @@ async def complete_security_run(
     code_results: list[dict[str, Any]] | None = None,
     progress: dict[str, Any] | None = None,
     defer_package_updates: bool = False,
+    package_deferral_reason: str | None = None,
 ) -> CallToolResult | InputRequiredResult:
-    """Advance jobs; defer_package_updates leaves unapproved job 3 updates unresolved."""
+    """Advance jobs; deferring job 3 requires a specific package_deferral_reason."""
     selected = await asyncio.to_thread(_engine_for, repo_root)
     if not selected.state.workflow and not defer_package_updates:
         return await _complete_legacy(ctx, repo_root)
-    lock = _workflow_locks.setdefault(selected.repo_root, asyncio.Lock())
-    async with lock:
+    if selected._workflow_advancing or selected._audit_submission_active:
+        return _report_for_host(
+            {"status": _STATUS_REMEDIATION_RUNNING, "message": _WORKFLOW_ADVANCE_BUSY},
+            _WORKFLOW_ADVANCE_BUSY,
+            failed=False,
+        )
+    selected._workflow_advancing = True
+    try:
         if defer_package_updates and code_results is None and progress is None:
-            deferred = await asyncio.to_thread(selected.defer_package_updates)
+            deferred = await asyncio.to_thread(
+                selected.defer_package_updates, package_deferral_reason
+            )
             if deferred["status"] == "SKIPPED":
                 result = await _continue_workflow(ctx, selected, None, None)
             elif selected.state.workflow.get("current") == JOB_AUDIT:
@@ -2458,6 +2460,8 @@ async def complete_security_run(
             result = {"status": "ERROR", "reason": _PACKAGE_DEFERRAL_COMBINED_ERROR}
         else:
             result = await _continue_workflow(ctx, selected, code_results, progress)
+    finally:
+        selected._workflow_advancing = False
     if isinstance(result, InputRequiredResult):
         return result
     return _report_for_host(
@@ -2470,10 +2474,11 @@ async def complete_security_run(
     )
 
 
-_workflow_locks: dict[Path, asyncio.Lock] = {}
+_WORKFLOW_ADVANCE_BUSY = "Another request is already advancing this checkout's run."
 _PACKAGE_DEFERRAL_COMBINED_ERROR = (
     "Do not combine package deferral with code outcomes or progress."
 )
+_FINAL_REPORT_BUSY = "The current run is still finalizing its report and evidence."
 
 
 class CodeFixResult(BaseModel):
@@ -2890,6 +2895,61 @@ async def _continue_workflow(
             else _AUDIT_JOB_SKIPPED,
         )
     if state.workflow["current"] == JOB_REPORT:
+        if selected._report_finalizing.is_set():
+            return {
+                "status": _STATUS_REMEDIATION_RUNNING,
+                "message": _FINAL_REPORT_BUSY,
+            }
+        if state.workflow.get(workflow.OWNER_MANAGED) and not workflow.owns_run(
+            selected.repo_root
+        ):
+            return deepcopy(state.workflow["final_result"])
+        finalizing = progress_host._FINALIZING_CHECKOUTS.get()
+        owned = workflow.owns_run(selected.repo_root)
+        selected._report_finalizing.set()
+        if owned and finalizing is not None:
+            finalizing[selected.repo_root] = selected
+        try:
+            result = await _finalize_workflow_report(selected, state)
+            if (
+                owned
+                and finalizing is None
+                and result["log_archive"]["status"]
+                in {
+                    "ARCHIVED",
+                    "NO_LOGS",
+                }
+            ):
+                workflow.clear_checkpoint(selected.repo_root)
+                workflow.release_run(selected.repo_root)
+            return result
+        finally:
+            if not owned or finalizing is None:
+                selected._report_finalizing.clear()
+    raise RuntimeError(_RAISE_UNEXPECTED_WORKFLOW_JOB)
+
+
+async def _report_worker[**Params, Result](
+    function: Callable[Params, Result], *args: Params.args, **kwargs: Params.kwargs
+) -> Result:
+    """Wait for a report writer to exit even if the host cancels its request."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        try:
+            await worker
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+            log_unexpected(exc, _FINAL_REPORT_CANCELLED_WORKER)
+        raise
+
+
+_FINAL_REPORT_CANCELLED_WORKER = "final report worker after host cancellation"
+
+
+async def _finalize_workflow_report(selected: Engine, state: RunState) -> dict:
+    """Build the report and copy evidence while ownership is still held."""
+    if state.workflow["current"] == JOB_REPORT:
         if state.workflow.get("final_report"):
             result = deepcopy(state.workflow["final_result"])
             if (result.get("log_archive") or {}).get("status") in {
@@ -2898,8 +2958,8 @@ async def _continue_workflow(
             } and not await asyncio.to_thread(run_log_files, selected.repo_root):
                 return result
         else:
-            await asyncio.to_thread(selected.generate_local_report)
-            result = await asyncio.to_thread(
+            await _report_worker(selected.generate_local_report)
+            result = await _report_worker(
                 write_unresolved_report, selected.repo_root, state
             )
             state.workflow["final_report"] = True
@@ -2907,6 +2967,7 @@ async def _continue_workflow(
             workflow.advance(
                 selected,
                 message="Final unresolved report is ready; opening Markdown preview.",
+                release_owner=False,
             )
             workflow.activity(selected, result["message"], status="FINISHED")
         archive_at = state.workflow.setdefault(
@@ -2928,7 +2989,7 @@ async def _continue_workflow(
 
         log_run_model_usage(selected.repo_root)
         try:
-            result["log_archive"] = await asyncio.to_thread(
+            result["log_archive"] = await _report_worker(
                 archive_run_logs, *archive_args, **archive_kwargs
             )
             state.workflow["final_result"] = result
@@ -2940,9 +3001,7 @@ async def _continue_workflow(
             )
             if result["log_archive"]["status"] == "ARCHIVED":
                 # Include the persisted completion receipt without losing earlier logs.
-                await asyncio.to_thread(
-                    archive_run_logs, *archive_args, **archive_kwargs
-                )
+                await _report_worker(archive_run_logs, *archive_args, **archive_kwargs)
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             logger.exception(_LOG_ARCHIVE_FAILED)
             result["log_archive"] = {"status": "ERROR", "path": None, "error": str(exc)}
@@ -2970,6 +3029,10 @@ def _refresh_final_tool_archive(repo_root: str | None, archive: dict) -> dict:
                 state.workflow.get("current") != JOB_REPORT
                 or (cached.get("log_archive") or {}).get("path") != archive.get("path")
                 or not state.workflow.get("log_archive_at")
+                or (
+                    state.workflow.get(workflow.OWNER_MANAGED)
+                    and not workflow.owns_run(selected.repo_root)
+                )
             ):
                 logger.warning(_LOG_FINAL_TOOL_ARCHIVE_STALE, selected.repo_root)
                 return archive
@@ -3546,6 +3609,36 @@ async def choose_software_audit_action(
         and progress is None
     ):
         await _wait_for_audit_handoff(selected)
+    if progress is None and not report_ready:
+        return await _choose_audit_action(
+            ctx, selected, choice, selected_ids, report_ready, progress
+        )
+    if selected._audit_submission_active or selected._workflow_advancing:
+        return {
+            "status": _STATUS_REMEDIATION_RUNNING,
+            "message": _AUDIT_SUBMISSION_BUSY,
+        }
+    selected._audit_submission_active = True
+    try:
+        return await _choose_audit_action(
+            ctx, selected, choice, selected_ids, report_ready, progress
+        )
+    finally:
+        selected._audit_submission_active = False
+
+
+_AUDIT_SUBMISSION_BUSY = "Another audit submission for this checkout is still running."
+
+
+async def _choose_audit_action(
+    ctx: Context,
+    selected: Engine,
+    choice: str | None,
+    selected_ids: list[str] | None,
+    report_ready: bool,
+    progress: dict[str, Any] | None,
+) -> dict[str, Any] | InputRequiredResult:
+    """Handle one audit submission or a read of the current handoff."""
     blocked = _software_audit_blocked(selected)
     if blocked is not None:
         return blocked

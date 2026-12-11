@@ -805,8 +805,55 @@ def test_native_preparation_reports_every_review_gap_in_one_response(tmp_path):
     reason = result["required_reviews"][0]["reason"]
     assert "compatibility/license review" in reason
     assert "complete official package documentation" in reason
+    assert "documentation with complete=true" in reason
     assert "official manager docs" in reason
     assert "review.license" in reason
+
+
+@pytest.mark.parametrize(
+    "package,installed,target,major",
+    [("css-what", "8.0.0", "8.1.0", False), ("msgpackr", "1.12.1", "2.1.4", True)],
+)
+def test_native_preparation_offers_unconfirmed_updates(
+    tmp_path, package, installed, target, major
+):
+    """Unverified transitive callers do not keep either archived upgrade off the form."""
+    # Arrange
+    plan = {
+        "ecosystem": "npm",
+        "package": package,
+        "installed": installed,
+        "target": target,
+        "major_upgrade": major,
+        "manager": "pnpm",
+        "strategy": "override",
+        "release_selection": {"status": "SELECTED", "target": target},
+    }
+    (tmp_path / "package.json").write_text(
+        '{"scripts":{"build":"fixture"}}', encoding="utf-8"
+    )
+    engine = Engine(
+        tmp_path, gitlab=Mock(), advisory=Mock(), docs=Mock(), runner=Mock()
+    )
+    engine.state.status = "FINDINGS_LISTED"
+    engine.state.findings = [{"id": "one", "proposedFix": plan}]
+    engine.state.decisions = {"one": {"decision": "CHANGE_REQUIRED"}}
+    review = _review(package, "npm")
+    review.update(target=target, compatible=None, compatible_without_code_changes=None)
+    for field in ("frameworks", "api_changes", "source_fixes"):
+        review.pop(field)
+
+    # Act
+    result = engine.prepare_package_updates(
+        engine.fix_selection_candidates()["candidates"], {"one": review}
+    )
+
+    # Assert
+    assert result["status"] == "READY"
+    assert result["all_blocked"] is False
+    assert result["reviews"]["one"]["validation_mode"] == "build_only"
+    assert result["reviews"]["one"]["compatibility_limitations"]
+    engine.runner.run.assert_not_called()
 
 
 def test_native_preparation_reports_license_gaps_with_manager_gaps(tmp_path):
@@ -879,11 +926,11 @@ def test_native_preparation_keeps_accepted_reviews_for_the_retry(
     monkeypatch.setattr(engine, "_require_package_version", lambda plan: None)
     good = _review(plans["good"]["package"], "Maven")
     bad = _review(plans["bad"]["package"], "Maven")
-    del bad["api_changes"]
+    license_review = bad.pop("license")
     candidates = engine.fix_selection_candidates()["candidates"]
     first = engine.prepare_package_updates(candidates, {"good": good, "bad": bad})
     (required,) = first["required_reviews"]
-    correction = {"api_changes": "No caller changes"}
+    correction = {"license": license_review}
     retry = {
         "review_id": required["review_id"],
         "corrections": correction,
@@ -903,7 +950,7 @@ def test_native_preparation_keeps_accepted_reviews_for_the_retry(
 
     # Assert
     assert required["finding_id"] == "bad"
-    assert "API-change analysis" in required["reason"]
+    assert "review.license" in required["reason"]
     if retry_mode in {"checkout_changed", "target_changed"}:
         assert retried["status"] == "PACKAGE_REVIEW_REQUIRED"
         rejected_by_id = {row["finding_id"]: row for row in retried["required_reviews"]}
@@ -925,20 +972,20 @@ def test_native_preparation_keeps_accepted_reviews_for_the_retry(
     assert not engine.state.package_review_drafts
 
 
-def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path):
-    """A registry without the advisory endpoint is reported once, then skipped."""
+def test_rejected_audit_endpoint_does_not_poison_later_validation(tmp_path):
+    """A transient registry failure cannot disable later audits for this checkout."""
     # Arrange
     calls = []
 
     def run(argv, **_kwargs):
-        """Fail only the audit as a Nexus proxy does."""
+        """Fail the first audit, then simulate a recovered registry."""
         calls.append(argv)
-        audit = "audit" in argv
+        rejected = "audit" in argv and sum("audit" in call for call in calls) == 1
         return CommandResult(
             argv,
-            1 if audit else 0,
+            1 if rejected else 0,
             "",
-            "Error: ERR_PNPM_AUDIT_BAD_RESPONSE" if audit else "",
+            "Error: ERR_PNPM_AUDIT_BAD_RESPONSE" if rejected else "",
             1,
             False,
             "",
@@ -954,9 +1001,9 @@ def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path)
 
     # Assert
     assert first[1]["status"] == "INFORMATIONAL"
-    assert second[1]["status"] == "SKIPPED"
+    assert second[1]["status"] == "PASSED"
     assert second[1]["required"] is False
-    assert sum("audit" in argv for argv in calls) == 1
+    assert sum("audit" in argv for argv in calls) == 2
     assert sum("install" in argv for argv in calls) == 2
 
 
@@ -967,11 +1014,10 @@ def test_rejected_audit_endpoint_is_not_requeried_for_the_same_project(tmp_path)
         "compatible_without_code_changes",
         "known_incompatibilities",
         "source_fixes",
-        "compatibility_limitations",
     ],
 )
-def test_build_only_trial_cannot_hide_known_breakage_or_missing_evidence(invalid):
-    """Uncertainty permits a disclosed trial, never a known break or missing review."""
+def test_build_only_trial_cannot_hide_known_breakage(invalid):
+    """Uncertainty permits a disclosed trial, never a known break."""
     # Arrange
     from gitlab_security_mcp.review.qualification import review_package
 
@@ -987,8 +1033,6 @@ def test_build_only_trial_cannot_hide_known_breakage_or_missing_evidence(invalid
         False
         if invalid in {"compatible", "compatible_without_code_changes"}
         else ["known caller change"]
-        if invalid in {"known_incompatibilities", "source_fixes"}
-        else ""
     )
 
     # Act
@@ -997,23 +1041,6 @@ def test_build_only_trial_cannot_hide_known_breakage_or_missing_evidence(invalid
 
     # Assert
     assert review["validation_mode"] == "build_only"
-
-
-@pytest.mark.parametrize("installed,target", [("1.0.0", "2.0.0"), (None, "1.0.1")])
-def test_build_only_trial_requires_known_nonmajor_versions(tmp_path, installed, target):
-    """Do not bypass major-upgrade review or guess an unknown upgrade size."""
-    # Arrange
-    from gitlab_security_mcp.review.qualification import review_major_upgrade
-
-    review = {"validation_mode": "build_only"}
-    plan = {"installed": installed, "target": target}
-
-    # Act
-    with pytest.raises(ValueError):
-        review_major_upgrade(tmp_path, plan, review)
-
-    # Assert
-    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -1150,7 +1177,6 @@ def test_native_approval_automatically_updates_selected_gradle_packages(
     if outcome in {"build_only", "build_only_failure"}:
         for finding_id in ("0", "1"):
             reviews[finding_id].update(
-                validation_mode="build_only",
                 compatible=None,
                 compatible_without_code_changes=None,
                 known_incompatibilities=[],

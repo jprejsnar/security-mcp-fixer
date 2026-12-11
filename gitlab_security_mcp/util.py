@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import gc
 import hashlib
 import json
@@ -101,7 +102,6 @@ _OPERATION_MARK_SERVER_LOG_START = (
 )
 _WINDOWS_MEMORY_QUERY_FAILED = "Windows process memory query failed"
 _memory_log_lock = threading.Lock()
-_atomic_replace_lock = threading.Lock()
 _last_http_lock = threading.Lock()
 _diagnostic_guard = threading.local()
 _memory_unavailable_logged = False
@@ -327,18 +327,32 @@ def _close_server_log() -> None:
 
 
 _FILE_LOCK_BYTES = 1
+_FILE_LOCK_TIMEOUT_SECONDS = 2
+_FILE_LOCK_POLL_SECONDS = 0.025
+_FILE_LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
+_FILE_LOCK_TIMEOUT_MESSAGE = "Timed out acquiring shared file lock: {}"
 
 
 @contextmanager
 def cross_process_lock(path: Path) -> Generator[None]:
     """Hold an exclusive OS lock on ``path`` shared by every server process.
 
-    Windows ``LK_LOCK`` retries for about 10 seconds, then raises ``OSError``;
-    POSIX ``flock`` waits. Keep the guarded section short.
+    Retry contention for a bounded interval on every platform.
     """
     handle = os.open(path, os.O_CREAT | os.O_RDWR)
     try:
-        _lock_handle(handle)
+        deadline = perf_counter() + _FILE_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                _lock_handle(handle)
+                break
+            except OSError as exc:
+                if exc.errno not in _FILE_LOCK_BUSY_ERRNOS:
+                    raise
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError(_FILE_LOCK_TIMEOUT_MESSAGE.format(path)) from exc
+                sleep(min(_FILE_LOCK_POLL_SECONDS, remaining))
         try:
             yield
         finally:
@@ -348,15 +362,15 @@ def cross_process_lock(path: Path) -> Generator[None]:
 
 
 def _lock_handle(handle: int) -> None:
-    """Block until this process owns the lock on any supported OS."""
+    """Attempt the OS lock once without a platform-specific wait."""
     if sys.platform == "win32":
         import msvcrt
 
-        msvcrt.locking(handle, msvcrt.LK_LOCK, _FILE_LOCK_BYTES)
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, _FILE_LOCK_BYTES)
         return
     import fcntl
 
-    fcntl.flock(handle, fcntl.LOCK_EX)
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _unlock_handle(handle: int) -> None:
@@ -1160,29 +1174,25 @@ def atomic_write_text(path: Path, text: str, *, exclusive: bool = False) -> None
         if exclusive:
             os.link(temporary, path)
         else:
-            with _atomic_replace_lock:
-                for attempt in range(_ATOMIC_REPLACE_ATTEMPTS):
-                    try:
-                        os.replace(temporary, path)
-                        break
-                    except PermissionError as exc:
-                        if (
-                            getattr(exc, "winerror", None)
-                            not in _WINDOWS_TRANSIENT_FILE_ERRORS
-                            or attempt == _ATOMIC_REPLACE_ATTEMPTS - 1
-                        ):
-                            raise
-                        # A retried replace that later succeeds is not a failure,
-                        # so its traceback is not logged; an exhausted retry
-                        # propagates to the caller's warning.
-                        if attempt == 0:
-                            logger.info(_LOG_ATOMIC_REPLACE_RETRY, path, exc)
-                        sleep(
-                            min(
-                                _ATOMIC_REPLACE_RETRY_SECONDS * 2**attempt,
-                                _ATOMIC_REPLACE_MAX_RETRY_SECONDS,
-                            )
+            for attempt in range(_ATOMIC_REPLACE_ATTEMPTS):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError as exc:
+                    if (
+                        getattr(exc, "winerror", None)
+                        not in _WINDOWS_TRANSIENT_FILE_ERRORS
+                        or attempt == _ATOMIC_REPLACE_ATTEMPTS - 1
+                    ):
+                        raise
+                    if attempt == 0:
+                        logger.info(_LOG_ATOMIC_REPLACE_RETRY, path, exc)
+                    sleep(
+                        min(
+                            _ATOMIC_REPLACE_RETRY_SECONDS * 2**attempt,
+                            _ATOMIC_REPLACE_MAX_RETRY_SECONDS,
                         )
+                    )
     finally:
         Path(temporary).unlink(missing_ok=True)
 

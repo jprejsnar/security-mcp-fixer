@@ -26,7 +26,7 @@ from gitlab_security_mcp.review.project_guardrails import (
 from gitlab_security_mcp.review.qualification import (
     PACKAGE_ECOSYSTEMS,
     PACKAGE_REVIEW_IDENTITY,
-    review_major_upgrade,
+    disclose_package_compatibility,
 )
 from gitlab_security_mcp.session.packages import _require_current_qualification
 from gitlab_security_mcp.state import PackageReviewDraft
@@ -264,7 +264,7 @@ def pending_fix_selection(self, request_id: str) -> dict:
     }
 
 
-def defer_package_updates(self) -> dict:
+def defer_package_updates(self, reason: str | None) -> dict:
     """Close a package job that has no approval without authorizing edits."""
     from gitlab_security_mcp import engine as engine_module
 
@@ -276,11 +276,23 @@ def defer_package_updates(self) -> dict:
             "status": engine_module._STATUS_PACKAGE_DEFERRAL_UNAVAILABLE,
             "reason": engine_module._PACKAGE_DEFERRAL_UNAVAILABLE_REASON,
         }
+    if not reason or not (blocker := reason.strip()):
+        from gitlab_security_mcp import server as mcp_server
+
+        engine_module.logger.warning(engine_module._PACKAGE_DEFERRAL_REASON_REQUIRED)
+        return {
+            "status": engine_module._STATUS_PACKAGE_DEFERRAL_REASON_REQUIRED,
+            "reason": engine_module._PACKAGE_DEFERRAL_REASON_REQUIRED,
+            "next_tool": mcp_server._TOOL_SELECT_SECURITY_FIXES,
+        }
     snapshot = self.fix_selection_candidates()
     if snapshot["status"] != "OK":
         return snapshot
     return self.record_fix_selection(
-        snapshot["candidates"], [], "SKIPPED", engine_module._PACKAGE_DEFERRAL_REASON
+        snapshot["candidates"],
+        [],
+        "SKIPPED",
+        engine_module._PACKAGE_DEFERRAL_REASON.format(blocker),
     )
 
 
@@ -514,6 +526,7 @@ def prepare_package_updates(
 ) -> dict:
     """Require target-specific AI evidence before opening an autonomous package form."""
     from gitlab_security_mcp import engine as engine_module
+    from gitlab_security_mcp import server as mcp_server
 
     current = self.fix_selection_candidates()
     if current["status"] != "OK":
@@ -581,6 +594,10 @@ def prepare_package_updates(
             "plan": engine_module._review_retry_plan(plan),
             "manager_documentation": manager_documentation(plan),
         }
+        try:
+            self._require_package_version(plan)
+        except ValueError:
+            retry["version_selection_tool"] = mcp_server._TOOL_SELECT_PACKAGE_VERSION
         draft = drafts.get(finding_id)
         is_correction = isinstance(review, dict) and (
             _REVIEW_ID in review or _REVIEW_CORRECTIONS in review
@@ -669,10 +686,6 @@ def prepare_package_updates(
                 problems = engine_module._package_review_problems(
                     plan, review, license_required=license_required
                 )
-                try:
-                    review_major_upgrade(self.repo_root, plan, review)
-                except ValueError as exc:
-                    problems.append(str(exc))
                 if problems:
                     raise ValueError(engine_module._PROBLEM_SEPARATOR.join(problems))
                 policy = self._package_policy(plan, review)
@@ -702,6 +715,8 @@ def prepare_package_updates(
                     retry[_REVIEW_ID] = draft.review_id
             required.append(retry)
         else:
+            if "blocked_reason" not in review:
+                review = disclose_package_compatibility(review)
             drafts.pop(finding_id, None)
             prepared[item["id"]] = deepcopy(review)
             if (snapshot_digest := checkout_digest()) is not None:
@@ -806,15 +821,6 @@ def execute_selected_package_updates(
         package_ids = [
             finding_id for finding_id in selected_ids if finding_id in reviews
         ]
-        package_ids.sort(
-            key=lambda finding_id: (
-                not bool(
-                    ((self._finding(finding_id) or {}).get("proposedFix") or {}).get(
-                        "major_upgrade"
-                    )
-                )
-            )
-        )
         config_ids = [
             finding_id
             for finding_id in selected_ids

@@ -316,15 +316,18 @@ def test_nested_pnpm_plan_applies_only_in_frontend(
 
 
 @pytest.mark.parametrize("directory", ["backend", "backend/Api"])
-@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize(
+    "direct, central", [(True, False), (False, False), (True, True), (False, True)]
+)
+@pytest.mark.parametrize("restore_exact_target", [True, False])
 def test_nested_nuget_update_restores_backend_without_changing_frontend(
-    tmp_path, directory, direct
+    tmp_path, directory, direct, central, restore_exact_target
 ):
     """Refresh the owning backend's lockfile in a split Node/.NET checkout."""
     # Arrange
     from unittest.mock import Mock
 
-    from gitlab_security_mcp.commands import CommandResult
+    from gitlab_security_mcp.commands import CommandResult, assert_allowed
     from gitlab_security_mcp.dependencies.remediate import apply_plan
 
     frontend = tmp_path / "frontend"
@@ -334,17 +337,39 @@ def test_nested_nuget_update_restores_backend_without_changing_frontend(
     frontend_manifest.write_text(frontend_contents, encoding="utf-8")
     backend = tmp_path.joinpath(*directory.split("/"))
     backend.mkdir(parents=True)
+    central_props = tmp_path / "backend" / "Directory.Packages.props"
+    central_contents = (
+        "<Project><PropertyGroup>"
+        "<ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>"
+        "</PropertyGroup></Project>"
+    )
+    if central:
+        central_props.write_text(central_contents, encoding="utf-8")
+    version_attribute = "VersionOverride" if central else "Version"
     project = backend / "App.csproj"
+    decoy = tmp_path / "Other.csproj"
+    decoy_contents = (
+        '<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" '
+        'Version="13.0.4" /></ItemGroup></Project>'
+    )
+    decoy.write_text(decoy_contents, encoding="utf-8")
+    decoy_lock = tmp_path / "packages.lock.json"
+    decoy_lock_contents = (
+        '{"dependencies":{"net10.0":{"Newtonsoft.Json":{"resolved":"13.0.4"}}}}'
+    )
+    decoy_lock.write_text(decoy_lock_contents, encoding="utf-8")
     reference = (
-        '<PackageReference Include="Newtonsoft.Json" Version="13.0.1" />'
+        f'<PackageReference Include="Newtonsoft.Json" {version_attribute}="13.0.1" />'
         if direct
         else ""
     )
-    project.write_text(
+    properties = (
         "<Project>\n<PropertyGroup><TargetFramework>net10.0</TargetFramework>"
-        f"</PropertyGroup>\n<ItemGroup>\n{reference}\n</ItemGroup>\n</Project>\n",
-        encoding="utf-8",
+        "</PropertyGroup>\n"
     )
+    if direct:
+        properties += f"<ItemGroup>\n{reference}\n</ItemGroup>\n"
+    project.write_text(properties + "</Project>\n", encoding="utf-8")
     lock = backend / "packages.lock.json"
     lock.write_text(
         json.dumps(
@@ -352,15 +377,21 @@ def test_nested_nuget_update_restores_backend_without_changing_frontend(
         ),
         encoding="utf-8",
     )
-    hit, _truncated = locate_package(tmp_path, "Newtonsoft.Json", "13.0.1")
+    relative_lock = lock.relative_to(tmp_path).as_posix()
+    relative_project = project.relative_to(tmp_path).as_posix()
+    hit, _truncated = locate_package(
+        tmp_path, "Newtonsoft.Json", "13.0.1", location_file=relative_lock
+    )
     plan, reason = plan_remediation(tmp_path, {}, hit, "13.0.3")
     assert plan is not None, reason
+    assert plan.files == [relative_project, relative_lock]
     runner = Mock()
 
     def restore(argv, **kwargs):
         """Model dotnet restore requiring a project in its working directory."""
+        assert_allowed(argv, tmp_path)
         correct_directory = kwargs.get("cwd", tmp_path) == backend
-        if correct_directory:
+        if correct_directory and restore_exact_target:
             data = json.loads(lock.read_text(encoding="utf-8"))
             data["dependencies"]["net10.0"]["Newtonsoft.Json"]["resolved"] = "13.0.3"
             lock.write_text(json.dumps(data), encoding="utf-8")
@@ -381,18 +412,104 @@ def test_nested_nuget_update_restores_backend_without_changing_frontend(
     result = apply_plan(tmp_path, plan, runner, lambda name: name)
 
     # Assert
-    assert result["status"] == "APPLIED", result
-    assert runner.run.call_args.args[0] == ["dotnet", "restore"]
+    assert result["status"] == (
+        "APPLIED" if restore_exact_target else "FIX_FAILED_LOCKFILE"
+    ), result
+    assert runner.run.call_args.args[0] == ["dotnet", "restore", str(project)]
     assert runner.run.call_args.kwargs["cwd"] == backend
-    assert 'Version="13.0.3"' in project.read_text(encoding="utf-8")
-    assert (
-        json.loads(lock.read_text(encoding="utf-8"))["dependencies"]["net10.0"][
-            "Newtonsoft.Json"
-        ]["resolved"]
-        == "13.0.3"
-    )
+    assert f'{version_attribute}="13.0.3"' in project.read_text(encoding="utf-8")
+    if central:
+        assert central_props.read_text(encoding="utf-8") == central_contents
+    assert json.loads(lock.read_text(encoding="utf-8"))["dependencies"]["net10.0"][
+        "Newtonsoft.Json"
+    ]["resolved"] == ("13.0.3" if restore_exact_target else "13.0.1")
     assert frontend_manifest.read_text(encoding="utf-8") == frontend_contents
-    assert not (tmp_path / "packages.lock.json").exists()
+    assert decoy.read_text(encoding="utf-8") == decoy_contents
+    assert decoy_lock.read_text(encoding="utf-8") == decoy_lock_contents
+
+
+def test_nuget_refreshes_only_the_owner_and_its_dependent_lockfiles(tmp_path):
+    """Keep locked restores working across transitive project references."""
+    # Arrange
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.commands import (
+        DOTNET_RESTORE,
+        CommandResult,
+        assert_allowed,
+    )
+    from gitlab_security_mcp.dependencies.remediate import apply_plan
+
+    original = '{"dependencies":{"net10.0":{"Sample":{"resolved":"1.0.0"}}}}'
+    refreshed = original.replace("1.0.0", "2.0.0")
+    chain = ("Library", "Service", "Tests")
+    projects = {}
+    locks = {}
+    for name, ref in zip(
+        (*chain, "Unrelated"), ("", "Library", "Service", ""), strict=True
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        projects[name] = folder / f"{name}.csproj"
+        locks[name] = folder / "packages.lock.json"
+        reference = (
+            f'<ItemGroup><ProjectReference Include="..\\{ref}\\{ref}.csproj" /></ItemGroup>'
+            if ref
+            else ""
+        )
+        projects[name].write_text(f"<Project>{reference}</Project>", encoding="utf-8")
+        locks[name].write_text(original, encoding="utf-8")
+    owner_lock = locks[chain[0]].relative_to(tmp_path).as_posix()
+    hit, _ = locate_package(tmp_path, "Sample", "1.0.0", location_file=owner_lock)
+    alternate_root = tmp_path / ".." / tmp_path.name
+    discovered, _ = iter_files(alternate_root)
+    plan, reason = plan_remediation(tmp_path, {}, hit, "2.0.0", discovered)
+    assert plan is not None, reason
+    runner = Mock()
+
+    def restore(argv, **kwargs):
+        """Simulate NuGet rewriting the lockfile beside its requested project."""
+        assert_allowed(argv, tmp_path)
+        (kwargs["cwd"] / "packages.lock.json").write_text(refreshed, encoding="utf-8")
+        return CommandResult(argv, 0, "", "", 0, False, "", "")
+
+    runner.run.side_effect = restore
+
+    # Act
+    outcome = apply_plan(tmp_path, plan, runner, lambda name: name)
+
+    # Assert
+    assert outcome["status"] == "APPLIED", outcome
+    assert plan.files == [
+        projects[chain[0]].relative_to(tmp_path).as_posix(),
+        *(locks[name].relative_to(tmp_path).as_posix() for name in chain),
+    ]
+    assert [call.args[0] for call in runner.run.call_args_list] == [
+        ["dotnet", DOTNET_RESTORE, str(projects[name])] for name in chain
+    ]
+    assert all(locks[name].read_text(encoding="utf-8") == refreshed for name in chain)
+    assert locks["Unrelated"].read_text(encoding="utf-8") == original
+
+
+def test_cited_nuget_lock_does_not_guess_between_sibling_projects(tmp_path):
+    """Block planning when the cited lock cannot identify a unique project."""
+    # Arrange
+    for name in ("App.csproj", "Other.csproj"):
+        (tmp_path / name).write_text("<Project />", encoding="utf-8")
+    lock = tmp_path / "packages.lock.json"
+    lock.write_text(
+        '{"dependencies":{"net10.0":{"Example":{"resolved":"1.0.0"}}}}',
+        encoding="utf-8",
+    )
+    hit, _ = locate_package(tmp_path, "Example", location_file=lock.name)
+
+    # Act
+    plan, reason = plan_remediation(tmp_path, {}, hit, "2.0.0")
+
+    # Assert
+    assert plan is None
+    assert lock.name in reason
+    assert "unique NuGet project" in reason
 
 
 @pytest.mark.parametrize("ecosystem", ["npm", "NuGet", "Maven"])

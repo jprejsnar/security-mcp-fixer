@@ -2,6 +2,44 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md).
 
+## 2026-12-10
+
+NuGet package remediation now uses the GitLab-cited lockfile to select the
+owning project in multi-project checkouts. It restores that project and checks
+the resolved version in the lockfile before reporting the update as applied.
+The command runner now accepts that project-targeted restore inside the
+checkout instead of rejecting it and rolling back the update.
+Project-local NuGet pins respect Central Package Management without editing
+the shared package versions.
+NuGet remediation refreshes dependent project lockfiles before locked
+validation.
+Package review requests identify findings that still need version selection
+and specify the required format for license evidence.
+
+Windows release instructions now name the exact bundled wheel. The installer
+tries a normal editor shutdown first, then asks before force-closing remaining
+VS Code, VS Code Insiders, and Cursor processes in the current Windows session.
+
+Package approval now allows major updates with unknown runtime or caller
+compatibility as disclosed build-only trials. Known incompatibility, required
+source changes, and licensing restrictions still block automatic updates.
+
+Package review requests now direct the host to gather exact-version evidence
+before native approval. Deferring the entire package job requires a specific
+blocker, which remains in the unresolved report.
+
+Release-review retries include the required evidence fields and distinguish
+unknown runtime compatibility from documented incompatibility. Out-of-order
+calls during the audit point back to the audit tool.
+
+Source false-positive dismissals send the short, human-approved justification
+to GitLab GraphQL. Detailed review evidence remains in local reports.
+
+The server keeps checkout ownership through the final archive, rereads recovery
+checkpoints only after acquiring ownership, and bounds shared file-lock waits.
+Overlapping workflow and audit submissions return busy. Command output readers
+no longer wait for editor progress writes.
+
 ## 2026-12-09
 
 Audit progress keeps valid receipts when other files fail schema validation.

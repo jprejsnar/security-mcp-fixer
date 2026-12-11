@@ -11,6 +11,24 @@ from gitlab_security_mcp.progress import publish as progress
 from gitlab_security_mcp.util import atomic_write_text
 
 
+def test_shared_file_lock_has_a_bounded_wait(tmp_path, monkeypatch):
+    """A competing process cannot make a shared diagnostics lock wait indefinitely."""
+    # Arrange
+    from gitlab_security_mcp import util
+
+    name = tmp_path / "contended.lock"
+    tick = iter((0.0, 1.0))
+    monkeypatch.setattr(util, "_FILE_LOCK_TIMEOUT_SECONDS", 0.5)
+    with util.cross_process_lock(name):
+        monkeypatch.setattr(util, "perf_counter", lambda: next(tick))
+
+        # Act
+        with pytest.raises(TimeoutError, match="contended"):
+            with util.cross_process_lock(name):
+                # Assert
+                pytest.fail("A second independent handle acquired the occupied lock")
+
+
 def test_atomic_write_replaces_long_file_name(tmp_path):
     """Do not enlarge a legal destination name with a temporary-file suffix."""
     # Arrange

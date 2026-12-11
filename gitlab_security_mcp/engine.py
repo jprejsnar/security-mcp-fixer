@@ -70,7 +70,6 @@ from gitlab_security_mcp.review.qualification import (
     changed_dependency_files,
     license_review_problems,
     load_policy,
-    review_major_upgrade,
     review_manager_guidance,
     review_package,
     reviewed_license_policy,
@@ -114,7 +113,6 @@ _DELEGATED_IMPORTS = (
     parse_version,
     re,
     resolve_inside,
-    review_major_upgrade,
     review_package,
     run_validation,
     tree_snapshot,
@@ -146,7 +144,7 @@ _CONTAINER_PACKAGE_INSTRUCTIONS = (
 _RELEASE_RUNTIME_REVIEW_GUIDANCE = (
     " Check supported runtimes, module loading and production and test callers. "
     "Do not infer incompatibility solely from ESM/CommonJS or declared ranges. "
-    "Document exclusions; require proven compatibility."
+    "Document known exclusions; disclose unknown compatibility."
 )
 _VALIDATION_NOT_RUN_APPLICATION_FAILED = "NOT_RUN_FIX_APPLICATION_FAILED"
 _ROLLBACK_RESTORED = "ROLLED_BACK"
@@ -207,8 +205,13 @@ _REUSED_PACKAGE_EDIT_DETAIL = (
 )
 _STATUS_PACKAGE_DEFERRAL_UNAVAILABLE = "PACKAGE_DEFERRAL_UNAVAILABLE"
 _PACKAGE_DEFERRAL_UNAVAILABLE_REASON = "Only job 3 without a pending approval window or an approved selection can be deferred."
+_STATUS_PACKAGE_DEFERRAL_REASON_REQUIRED = "PACKAGE_DEFERRAL_REASON_REQUIRED"
+_PACKAGE_DEFERRAL_REASON_REQUIRED = (
+    "Continue gathering exact-target evidence. To defer the package job, provide "
+    "package_deferral_reason naming the required check that failed or could not be completed."
+)
 _PACKAGE_DEFERRAL_REASON = (
-    "Unapproved package updates were deferred and remain unresolved."
+    "Unapproved package updates were deferred and remain unresolved. Blocker: {}"
 )
 # qualify_package_update is refused until the human selects, so reviews must travel
 # with select_security_fixes; a stored review from an earlier call is still reused.
@@ -226,12 +229,20 @@ _PROBLEM_SEPARATOR = " "
 # A review that passed in a batch with other rejected reviews; reused on retry.
 _ACCEPTED_PACKAGE_REVIEW = "acceptedPackageReview"
 _PACKAGE_REVIEW_REQUIRED_MESSAGE = (
-    "- Resolve reason or shared_review_reasons[reason_ref]; cite any shared_manager_documentation[manager_docs_ref].\n"
+    "- For rows with a version_selection_tool, call it with that finding ID first. "
+    "Review the selected target, not the advisory minimum. "
+    "For every exact target, include upstream release and license documentation; "
+    "license evidence fields such as obligations must be nonempty strings, not lists. "
+    "Cite any "
+    "shared_manager_documentation[manager_docs_ref].\n"
+    "- Resolve reason or shared_review_reasons[reason_ref]. Missing runtime or caller evidence "
+    "allows a disclosed build-only trial, including for major updates.\n"
     "- Retry with package_reviews keyed by finding ID. If review_id is returned, send "
     "{review_id, corrections:{changed top-level fields only}}; objects and lists replace whole fields. "
-    "Otherwise send the full exact-target review. api_changes is a nonempty string.\n"
-    "- If unsafe, submit identity and blocked_reason. Do not invent evidence.\n"
-    "- No unchanged retries. If review cannot finish, use the returned deferral guidance. "
+    "Otherwise send the exact-target review.\n"
+    "- Submit identity and a specific blocked_reason for known framework/runtime, source adaptation, "
+    "or licensing blockers; submit reviews for the others. Do not invent evidence.\n"
+    "- No unchanged retries. Wait for final native human approval before editing. "
     "Do not call qualify_package_update now; the Windows form handles selected updates."
 )
 _UNVERIFIED_TARGET_WARNING = (
@@ -613,6 +624,11 @@ class Engine:
         self._lock = threading.RLock()
         self._verification_done = threading.Condition(self._lock)
         self._verifying: set[str | None] = set()
+        self._waiting_for_exclusive = 0
+        self._exclusive_owner: int | None = None
+        self._report_finalizing = threading.Event()
+        self._audit_submission_active = False
+        self._workflow_advancing = False
         self.runner = runner if runner is not None else CommandRunner(self.repo_root)
         self.git = GitOps(self.repo_root, self.runner)
         self._owns_gitlab = gitlab is None
@@ -763,18 +779,30 @@ class Engine:
     ) -> Generator[None]:
         """Exclude mutations until all reserved finding assessments finish."""
         with logged_lock(self._lock, "engine"):
-            self._verification_done.wait_for(
-                lambda: (
-                    (
-                        finding_id not in self._verifying
+            caller = threading.get_ident()
+            if self._exclusive_owner == caller:
+                yield
+                return
+            if verification:
+                self._verification_done.wait_for(
+                    lambda: (
+                        not self._waiting_for_exclusive
+                        and finding_id not in self._verifying
                         and len(self._verifying) < MAX_WORKERS
                     )
-                    if verification
-                    else not self._verifying
                 )
-            )
-            if not verification:
-                yield
+            else:
+                self._waiting_for_exclusive += 1
+                try:
+                    self._verification_done.wait_for(lambda: not self._verifying)
+                finally:
+                    self._waiting_for_exclusive -= 1
+                    self._verification_done.notify_all()
+                self._exclusive_owner = caller
+                try:
+                    yield
+                finally:
+                    self._exclusive_owner = None
                 return
             self._verifying.add(finding_id)
         try:
@@ -1007,13 +1035,13 @@ class Engine:
         return pending_fix_selection_body(self, request_id)
 
     @_serialized
-    def defer_package_updates(self) -> dict:
+    def defer_package_updates(self, reason: str | None) -> dict:
         """Close a package job that has no selection without authorizing edits."""
         from gitlab_security_mcp.session.fix_selection import (
             defer_package_updates as defer_package_updates_body,
         )
 
-        return defer_package_updates_body(self)
+        return defer_package_updates_body(self, reason)
 
     @_serialized
     def record_fix_selection(
@@ -1127,13 +1155,7 @@ class Engine:
 
     @_serialized
     def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
-        """Require reviewed APIs/license terms; defer product checks to the batch.
-
-        The hosting AI supplies its complete official-documentation review
-        without production or unit-test adaptations. Configured/existing corporate
-        policies remain mandatory; otherwise documented license review is
-        used without inventing corporate approval. Requalify after changes.
-        """
+        """Check known compatibility and license blockers; defer builds to the batch."""
         from gitlab_security_mcp.session.packages import (
             qualify_package_update as qualify_package_update_body,
         )

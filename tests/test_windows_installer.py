@@ -21,6 +21,10 @@ RESTART_EDITORS_FLAG = "-RestartEditors"
 CLOSE_EDITORS = "Close-EditorsForUpgrade"
 EDITOR_EXIT_TIMEOUT = 30
 EDITOR_WAIT_FAILURE = "Simulated editor exit failure."
+EDITOR_GRACEFUL = "graceful"
+EDITOR_FORCE_DECLINED = "declined"
+EDITOR_FORCE_APPROVED = "approved"
+EDITOR_WAIT_ERROR = "wait_error"
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows installer")
 
 
@@ -295,18 +299,26 @@ def test_previous_product_launcher_is_replaced_without_a_prompt(
         }
 
 
-@pytest.mark.parametrize("exit_fails", [False, True])
-@pytest.mark.parametrize("close_accepted", [False, True])
-def test_restart_editors_waits_before_returning_reopen_paths(
-    tmp_path, exit_fails, close_accepted
-):
-    """Return a path only after the editor closes and its processes exit."""
+@pytest.mark.parametrize(
+    "outcome",
+    [EDITOR_GRACEFUL, EDITOR_FORCE_DECLINED, EDITOR_FORCE_APPROVED, EDITOR_WAIT_ERROR],
+)
+def test_restart_editors_waits_before_returning_reopen_paths(tmp_path, outcome):
+    """Gracefully close Windows editors; stop only consented remaining PIDs."""
     # Arrange
-    editor = tmp_path / "Code.exe"
+    editor = tmp_path / "Code - Insiders.exe"
     editor.touch()
-    wait_result = f"throw {_quote(EDITOR_WAIT_FAILURE)}" if exit_fails else ""
-    close_result = "$true" if close_accepted else "$false"
-    manual_close_notice = "Close it normally now; the installer will wait."
+    answer = "y" if outcome == EDITOR_FORCE_APPROVED else ""
+    first_wait = (
+        f"throw {_quote(EDITOR_WAIT_FAILURE)}"
+        if outcome == EDITOR_WAIT_ERROR
+        else "$window.HasExited = $true; $helper.HasExited = $true"
+        if outcome == EDITOR_GRACEFUL
+        else (
+            "$window.HasExited = $true; "
+            "throw [System.TimeoutException]::new('Mocked editor shutdown timeout')"
+        )
+    )
     command = (
         "$ErrorActionPreference = 'Stop'; $env:TERM_PROGRAM = ''; "
         f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_quote(INSTALLER)}, [ref]$null, [ref]$null); "
@@ -315,16 +327,31 @@ def test_restart_editors_waits_before_returning_reopen_paths(
         f"-and $node.Name -eq '{CLOSE_EDITORS}'"
         "}, $false); . ([scriptblock]::Create($definition.Extent.Text)); "
         "$script:closed = $false; "
-        "$editor = [pscustomobject]@{SessionId = 1; MainWindowHandle = 1; "
-        f"Path = {_quote(editor)}; HasExited = $false; ProcessName = 'Code'}}; "
-        "$editor | Add-Member ScriptMethod CloseMainWindow "
-        f"{{$script:closed = $true; return {close_result}}}; "
-        "function Get-Process { param($Id, $Name, $ErrorAction) "
-        "if ($Id) {[pscustomobject]@{SessionId = 1}} else {$editor} }; "
+        "$script:waited = $false; "
+        "$window = [pscustomobject]@{SessionId = 1; Id = 100; MainWindowHandle = 1; "
+        f"Path = {_quote(editor)}; HasExited = $false; ProcessName = 'Code - Insiders'}}; "
+        "$helper = [pscustomobject]@{SessionId = 1; Id = 200; MainWindowHandle = 0; "
+        "HasExited = $false; ProcessName = 'Cursor'}; "
+        "$otherSession = [pscustomobject]@{SessionId = 2; Id = 300; MainWindowHandle = 1; "
+        "HasExited = $false; ProcessName = 'Code'}; "
+        "$window | Add-Member ScriptMethod CloseMainWindow "
+        "{$script:closed = $true; return $false}; "
+        "function Get-Process { param($Id, $ErrorAction) "
+        "if ($Id) {[pscustomobject]@{SessionId = 1}} else { "
+        "@($window, $helper, $otherSession) | Where-Object { -not $_.HasExited } "
+        "} }; "
         "function Wait-Process { [CmdletBinding()] param("
-        "[Parameter(ValueFromPipeline)] $InputObject, $Timeout) process { "
-        f"if (-not $script:closed -or $Timeout -ne {EDITOR_EXIT_TIMEOUT}) {{ throw 'Invalid close order or timeout' }}; "
-        f"{wait_result} }} }}; "
+        "[Parameter(ValueFromPipeline)] $InputObject, $Timeout) "
+        "process { "
+        f"if (-not $script:closed -or $Timeout -ne {EDITOR_EXIT_TIMEOUT} -or $InputObject.Id -eq 300) "
+        "{ throw 'Invalid close order, timeout, or process' } "
+        "} end { if (-not $script:waited) { $script:waited = $true; "
+        f"{first_wait} }} }} }}; "
+        "function Read-Host { param($Prompt) Write-Host $Prompt; "
+        f"return '{answer}' }}; "
+        "function Stop-Process { [CmdletBinding(SupportsShouldProcess)] param($Id, [switch]$Force) "
+        "if ($Id -ne $helper.Id -or -not $Force) { throw 'Unexpected force-close' }; "
+        '$helper.HasExited = $true; Write-Host "Stopped PID $Id" }; '
         f"{CLOSE_EDITORS}"
     )
 
@@ -339,10 +366,18 @@ def test_restart_editors_waits_before_returning_reopen_paths(
     )
 
     # Assert
-    assert (manual_close_notice in result.stdout) is not close_accepted
-    if exit_fails:
+    assert "Close it normally now; the installer will wait." in result.stdout
+    assert ("Force-close the remaining editor processes" in result.stdout) == (
+        outcome in {EDITOR_FORCE_APPROVED, EDITOR_FORCE_DECLINED}
+    )
+    assert ("Stopped PID 200" in result.stdout) == (outcome == EDITOR_FORCE_APPROVED)
+    if outcome in {EDITOR_FORCE_DECLINED, EDITOR_WAIT_ERROR}:
         assert result.returncode != 0
-        assert EDITOR_WAIT_FAILURE in result.stderr
+        assert (
+            EDITOR_WAIT_FAILURE
+            if outcome == EDITOR_WAIT_ERROR
+            else "Force-close declined"
+        ) in result.stderr
         assert str(editor) not in result.stdout
     else:
         assert result.returncode == 0, result.stdout + result.stderr

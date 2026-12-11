@@ -26,6 +26,8 @@ _SOURCE_BUILD_COMMAND = ["pnpm", "run", "build"]
 _SOURCE_HANDOFF_MAX_FRACTION = 0.2
 _REPEATED_SCANNER_TEXT_SIZE = 2000
 _COMPLETION_TOOL_NAME = "complete_security_run"
+_PACKAGE_SELECTION_TOOL_NAME = "select_security_fixes"
+_PACKAGE_DEFERRAL_REASON_REQUIRED_STATUS = "PACKAGE_DEFERRAL_REASON_REQUIRED"
 _AI_TOKEN_LOG_EVENT = "ai_tokens"
 _TOOLS_CALL_METHOD = "tools/call"
 _LOG_ARCHIVE_GLOB = "*.zip"
@@ -124,34 +126,48 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
 def test_unreviewed_packages_can_be_deferred_to_false_positive_approval(
     tmp_path, monkeypatch
 ):
-    """A missing release review must not strand the run or authorize updates."""
+    """Keep the package job open until the host supplies a specific blocker."""
     # Arrange
     engine = _ordered_engine(tmp_path, monkeypatch)
     ctx = _context()
     approval = AsyncMock(return_value={"status": "AWAITING_HUMAN"})
     monkeypatch.setattr(server, "submit_false_positive_approvals", approval)
     repo_root = str(tmp_path)
+    blocker = "The exact release tarball is not available from the approved registry."
 
     async def exercise():
-        """Compare normal completion with an explicit package deferral."""
+        """Compare missing review, missing blocker, and explicit deferral."""
         before = await server.complete_security_run(ctx, repo_root)
-        after = await server.complete_security_run(
-            ctx, repo_root, defer_package_updates=True
+        refused = await server.complete_security_run(
+            ctx, repo_root, defer_package_updates=True, package_deferral_reason=" "
         )
-        return before.structured_content, after.structured_content
+        assert engine.state.workflow["current"] == workflow.JOB_PACKAGES
+        assert not engine.state.fix_selection
+        approval.assert_not_awaited()
+        after = await server.complete_security_run(
+            ctx, repo_root, defer_package_updates=True, package_deferral_reason=blocker
+        )
+        return (
+            before.structured_content,
+            refused.structured_content,
+            after.structured_content,
+        )
 
     # Act
-    before, after = asyncio.run(exercise())
+    before, refused, after = asyncio.run(exercise())
 
     # Assert
     assert before["status"] == "PACKAGE_SELECTION_REQUIRED"
     assert "defer_package_updates=true" in before["defer_package_updates"]
+    assert refused["status"] == _PACKAGE_DEFERRAL_REASON_REQUIRED_STATUS
+    assert refused["next_tool"] == _PACKAGE_SELECTION_TOOL_NAME
     assert after["status"] == "AWAITING_HUMAN"
     assert engine.state.workflow["current"] == workflow.JOB_FALSE_POSITIVES
     selection = engine.state.workflow["package_selection"]
     assert selection["status"] == "SKIPPED"
     assert selection["selected_ids"] == []
     assert selection["candidate_ids"] == ["one", "two"]
+    assert blocker in selection["reason"]
     assert not engine.state.changes
     approval.assert_awaited_once_with(ctx, repo_root)
 
@@ -379,6 +395,27 @@ def test_background_completion_does_not_offer_stale_job_continuation(
     receipt = server._background_for(engine)[0]
     assert receipt["next_tool"] is None
     assert "Next: complete_security_run" not in caplog.text
+
+
+def test_package_selection_during_audit_redirects_to_the_audit_tool(
+    tmp_path, monkeypatch
+):
+    """Do not tell a stale selection call to replay the prior job."""
+    # Arrange
+    engine = _engine(tmp_path)
+    engine.state.workflow = {"current": workflow.JOB_AUDIT}
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    audit_tool = "choose_software_audit_action"
+    order_status = "JOB_ORDER_REQUIRED"
+
+    # Act
+    result = asyncio.run(
+        server.select_security_fixes(_context(), repo_root=str(tmp_path))
+    )
+
+    # Assert
+    assert result["status"] == order_status
+    assert result["next_tool"] == audit_tool
 
 
 def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkeypatch):
@@ -1188,6 +1225,53 @@ def test_final_tool_token_record_is_included_in_the_same_archive(
     assert "audit skipped" in state["workflow"]["jobs"][-2]["message"]
 
 
+def test_final_archive_retains_checkout_ownership_through_middleware(
+    tmp_path, monkeypatch, isolated_log_archives
+):
+    """A second IDE cannot take ownership between the report and archive footer."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=7)
+    metadata = tmp_path / ".git"
+    metadata.mkdir(exist_ok=True)
+    monkeypatch.setattr(engine.git, "git_directory", lambda: metadata)
+    assert workflow.claim_run(tmp_path, engine.git) is None
+    engine.state.workflow[workflow.OWNER_MANAGED] = True
+    monkeypatch.setattr(engine, "generate_local_report", Mock(return_value={}))
+    context = SimpleNamespace(
+        method=_TOOLS_CALL_METHOD,
+        params={
+            "name": _COMPLETION_TOOL_NAME,
+            "arguments": {"repo_root": str(tmp_path)},
+        },
+        session=SimpleNamespace(report_progress=AsyncMock()),
+    )
+    archive = server.archive_run_logs
+    owner_checks = []
+
+    def checked_archive(*args, **kwargs):
+        """Check OS lock contention using a second independent handle."""
+        lock_path = metadata / "gitlab-security-mcp.owner.lock"
+        owner_checks.append(workflow._lock_file(tmp_path, lock_path, create=False))
+        return archive(*args, **kwargs)
+
+    async def complete(request):
+        """Drive the production completion path through the middleware."""
+        return await server.complete_security_run(_context(), str(tmp_path))
+
+    monkeypatch.setattr(server, "archive_run_logs", checked_archive)
+
+    # Act
+    try:
+        result = asyncio.run(server._progress_middleware(context, complete))
+
+        # Assert
+        assert result.structured_content["log_archive"]["status"] == "ARCHIVED"
+        assert owner_checks and all(handle is None for handle in owner_checks)
+        assert not workflow.owns_run(tmp_path)
+    finally:
+        engine.close()
+
+
 def test_final_tool_archive_failure_is_reported_and_not_cached_as_success(
     tmp_path, monkeypatch, isolated_log_archives, caplog
 ):
@@ -1736,7 +1820,6 @@ def test_selection_explains_package_versions_and_scoped_code_action(
         assert "rebuild production code and all unit-test projects" in details
         assert "rerun the full existing unit-test suite" in details
         assert "every unit test passes" in details
-        assert "API/caller compatibility review is still required" in details
     else:
         assert "SEVERE WARNING" not in details
     code_details = fields["finding_1"].description
@@ -2159,6 +2242,7 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
         assert review_request["next_tool"] == "select_security_fixes"
         (required,) = review_request["required_reviews"]
         assert required["finding_id"] == "one"
+        assert required["version_selection_tool"] == "select_package_version"
         assert review_request["shared_review_reasons"][required["reason_ref"]]
         assert review_request["shared_manager_documentation"][
             required["manager_docs_ref"]
@@ -2172,7 +2256,12 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
             server.apply_minimal_fix("one", root)["status"] == "FIX_APPROVAL_REQUIRED"
         )
         if outcome == "defer":
-            await server.complete_security_run(ctx, root, defer_package_updates=True)
+            await server.complete_security_run(
+                ctx,
+                root,
+                defer_package_updates=True,
+                package_deferral_reason="The approved registry did not provide the exact tarball.",
+            )
             return
 
         retry = await server.select_security_fixes(ctx, root)

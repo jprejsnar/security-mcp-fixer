@@ -15,7 +15,6 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from subprocess import SubprocessError
@@ -30,7 +29,6 @@ from gitlab_security_mcp.dependencies.validate import (
     _run_result,
     java_wrapper,
 )
-from gitlab_security_mcp.dependencies.versions import is_major_upgrade, parse_version
 from gitlab_security_mcp.review.official_docs import manager_documentation
 from gitlab_security_mcp.util import (
     atomic_write_text,
@@ -53,41 +51,19 @@ _RAISE_REQUIRES_REVIEWED_OFFICIAL_HTTPS_SOURCES = (
 )
 _RAISE_PACKAGE_REVIEW_MUST_BE_AN_OBJECT = "Package review must be an object"
 _RAISE_REVIEW_THE_COMPLETE_OFFICIAL_PACKAGE_DOCUMENTATION_BEFORE_QUALIFICATION = (
-    "Review the complete official package documentation before qualification"
+    "Review the complete official package documentation before qualification. "
+    "Send documentation with complete=true, official HTTPS sources, and a "
+    "nonempty summary of the exact-target review."
 )
 _RAISE_VALIDATION_MODE_MUST_BE_REVIEWED_OR_BUILD_ONLY = (
     "validation_mode must be reviewed or build_only"
 )
-_RAISE_UNSUPPORTED_OR_UNCERTAIN_FRAMEWORK_RUNTIME_COMPATIBILITY_REQUIRES_MANUAL = (
-    "Unsupported or uncertain framework/runtime compatibility requires manual review"
+_RAISE_PACKAGE_VERSION_UPDATES_CANNOT_REQUIRE_PRODUCTION_OR_UNIT = (
+    "Package version updates cannot require production or unit-test code changes"
 )
-_RAISE_PACKAGE_UPDATE_REQUIRES_EXPLICIT_CONFIRMATION_THAT_NEITHER_PRODUCTION = "Package update requires explicit confirmation that neither production nor unit-test callers need API changes"
-_RAISE_REVIEW_THE_PRODUCT_S_ACTUAL_RUNTIME_FRAMEWORK_AND = (
-    "Review the product's actual runtime, framework, and BOM versions"
-)
-_RAISE_PACKAGE_VERSION_UPDATES_CANNOT_REQUIRE_PRODUCTION_OR_UNIT = "Package version updates cannot require production or unit-test code changes; source_fixes must be []"
-_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST = (
-    "Automatic major updates cannot adjust source or test code"
-)
-_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW = (
-    "Major update requires API comparison and caller review evidence"
-)
-_RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND = (
-    "Caller scan changed or is missing; set major_upgrade.scan_id={} and review "
-    "the current callers: {}"
-)
-_NO_REFERENCES = "none"
-_RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW = "Caller breakages or uncertain API compatibility require review, not an automatic major update"
-_RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS = "Review actual caller source files, including dependency callers for transitive packages"
-_RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER = (
-    "Review every source reference identified by the caller scan; add reviewed_files "
-    "for: {}"
-)
-_RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER = (
-    "Transitive npm major updates require installed dependency caller source "
-    "review: cite installed files under this checkout's node_modules that "
-    "reference {}; copies extracted outside the checkout are not accepted"
-)
+_REVIEWED = "reviewed"
+_BUILD_ONLY = "build_only"
+_UNVERIFIED_COMPATIBILITY = "Framework, runtime, or caller compatibility is unverified."
 _RAISE_NO_CORPORATE_POLICY_IS_CONFIGURED_PROVIDE_REVIEW_LICENSE = "No corporate policy is configured. Provide review.license with expression, official sources, commercial_use_permitted and no_license_fees (true or explicit null when unverified), obligations, and assessment. No corporate approval file is required."
 _RAISE_UNLICENSED_TERMS_CANNOT_QUALIFY_A_PACKAGE_UPDATE = (
     "Unlicensed terms cannot qualify a package update"
@@ -150,34 +126,6 @@ _RAISE_AI_DOCUMENTATION_CHANGED_DURING_VALIDATION_RETRY_AGAINST_A = (
 _RAISE_REQUIRES_HTTPS_URLS_WITHOUT_CREDENTIALS = (
     "{} requires HTTPS URLs without credentials"
 )
-_RAISE_A_BUILD_ONLY_TRIAL_REQUIRES_KNOWN_INCOMPATIBILITIES = (
-    "A build-only trial requires known_incompatibilities: []"
-)
-_RAISE_FRAMEWORK_EVIDENCE_MUST_BE_AN_OBJECT = "Framework evidence must be an object"
-_RAISE_BUILD_ONLY_TRIALS_REQUIRE_COMPARABLE_INSTALLED_AND_TARGET = (
-    "Build-only trials require comparable installed and target versions"
-)
-_RAISE_MAJOR_UPGRADES_REQUIRE_CONFIRMED_API_CALLER_COMPATIBILITY_NOT = (
-    "Major upgrades require confirmed API/caller compatibility, not a build-only trial"
-)
-_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256 = (
-    "Caller evidence must be an object with a source path and assessment"
-)
-_RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE = (
-    "Reviewed caller {} must be an existing file inside the checkout"
-)
-_RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS = (
-    "Reviewed caller {} changed after review; read it again. Omit sha256; the "
-    "server hashes each path"
-)
-_MAJOR_MIGRATION_SOURCES_LABEL = "Major-version API/migration references"
-_MAJOR_EVIDENCE_TEXT_FIELDS = (
-    "api_comparison",
-    "caller_assessment",
-    "dependency_assessment",
-)
-_CALLER_ASSESSMENT_LABEL = "Caller API assessment"
-_PATH_SEPARATOR = ", "
 _RAISE_LICENSE_MUST_BE_TRUE_OR_EXPLICITLY_NULL_WHEN = (
     "License {} must be true or explicitly null when unverified"
 )
@@ -204,12 +152,12 @@ _RAISE_DEPENDENCY_FILE_MOVED_OUTSIDE_THE_REPOSITORY = (
     "Dependency file moved outside the repository"
 )
 _RAISE_AI_DOCUMENTATION_MUST_CHANGE_ONLY_EXACT_REVIEWED_PACKAGE = "AI documentation {} must change only exact reviewed package versions; unknown or ambiguous version ownership requires review"
-_RAISE_BUILD_ONLY_REVIEW_MUST_EXPLICITLY_SUPPLY_USING_NULL = (
-    "Build-only review must explicitly supply {}, using null when unknown"
+_RAISE_KNOWN_INCOMPATIBILITY = (
+    "Known framework/runtime incompatibility blocks the package update"
 )
-_RAISE_KNOWN_INCOMPATIBILITY_CANNOT_BE_BYPASSED_WITH_A_BUILD = (
-    "Known incompatibility cannot be bypassed with a build-only trial"
-)
+_PACKAGE_BLOCKER_LABEL = "Package blocker"
+_RAISE_INVALID_COMPATIBILITY_FLAG = "{} must be true, false, or null when unknown"
+_COMPATIBILITY_FLAGS = ("compatible", "compatible_without_code_changes")
 _RAISE_CALLER_REFERENCE_SCAN_EXCEEDS_ITS_EVIDENCE_LIMIT = (
     "Caller reference scan exceeds its evidence limit"
 )
@@ -245,7 +193,6 @@ MAX_POLICY_BYTES = 1024 * 1024
 _MAX_EVIDENCE_TEXT = 32768
 _MAX_EVIDENCE_SOURCES = 50
 _MAX_REFERENCE_LINES = 100
-_MAX_REVIEWED_FILES = 100
 _HASH_BLOCK_BYTES = 65536
 _MAX_REPORTED_CHANGES = 10
 _RAISE_UNDECLARED_CHECKOUT_CHANGES = "Undeclared checkout changes require re-review: "
@@ -501,9 +448,11 @@ def identify_package_review(review: dict, plan: dict) -> dict:
 
 
 def review_package(review: dict) -> None:
-    """Require reviewed compatibility or an explicitly disclosed build-only trial."""
+    """Reject known incompatibilities, not missing compatibility evidence."""
     if not isinstance(review, dict):
         raise ValueError(_RAISE_PACKAGE_REVIEW_MUST_BE_AN_OBJECT)
+    if "blocked_reason" in review:
+        raise ValueError(_text(review["blocked_reason"], _PACKAGE_BLOCKER_LABEL))
     documentation = review.get("documentation")
     if not isinstance(documentation, dict) or documentation.get("complete") is not True:
         raise ValueError(
@@ -511,51 +460,50 @@ def review_package(review: dict) -> None:
         )
     _sources(documentation.get("sources"), "Documentation")
     _text(documentation.get("summary"), "Documentation summary")
-    mode = review.get("validation_mode", "reviewed")
-    if mode not in {"reviewed", "build_only"}:
+    mode = review.get("validation_mode", _REVIEWED)
+    if mode not in (_REVIEWED, _BUILD_ONLY):
         raise ValueError(_RAISE_VALIDATION_MODE_MUST_BE_REVIEWED_OR_BUILD_ONLY)
-    trial = mode == "build_only"
-    if trial:
-        if review.get("known_incompatibilities") != []:
-            raise ValueError(_RAISE_A_BUILD_ONLY_TRIAL_REQUIRES_KNOWN_INCOMPATIBILITIES)
-        _text(
-            review.get("compatibility_limitations"),
-            "Build-only compatibility limitations",
+    for field in _COMPATIBILITY_FLAGS:
+        value = review.get(field)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(_RAISE_INVALID_COMPATIBILITY_FLAG.format(field))
+    if review.get("compatible") is False or review.get(
+        "known_incompatibilities"
+    ) not in (None, []):
+        raise ValueError(_RAISE_KNOWN_INCOMPATIBILITY)
+    major = review.get("major_upgrade")
+    if (
+        review.get("compatible_without_code_changes") is False
+        or review.get("source_fixes") not in (None, [])
+        or (
+            isinstance(major, dict)
+            and (
+                major.get("compatible_without_code_changes") is False
+                or major.get("caller_breakages_found") is True
+            )
         )
-        for field in ("compatible", "compatible_without_code_changes"):
-            if field not in review:
-                raise ValueError(
-                    _RAISE_BUILD_ONLY_REVIEW_MUST_EXPLICITLY_SUPPLY_USING_NULL.format(
-                        field
-                    )
-                )
-            if review.get(field) is not None and review[field] is not True:
-                raise ValueError(
-                    _RAISE_KNOWN_INCOMPATIBILITY_CANNOT_BE_BYPASSED_WITH_A_BUILD
-                )
-    if not trial and review.get("compatible") is not True:
-        raise ValueError(
-            _RAISE_UNSUPPORTED_OR_UNCERTAIN_FRAMEWORK_RUNTIME_COMPATIBILITY_REQUIRES_MANUAL
-        )
-    _text(review.get("api_changes"), "API-change analysis")
-    if not trial and review.get("compatible_without_code_changes") is not True:
-        raise ValueError(
-            _RAISE_PACKAGE_UPDATE_REQUIRES_EXPLICIT_CONFIRMATION_THAT_NEITHER_PRODUCTION
-        )
-    frameworks = review.get("frameworks")
-    if not isinstance(frameworks, list) or not frameworks:
-        raise ValueError(_RAISE_REVIEW_THE_PRODUCT_S_ACTUAL_RUNTIME_FRAMEWORK_AND)
-    for framework in frameworks:
-        if not isinstance(framework, dict):
-            raise ValueError(_RAISE_FRAMEWORK_EVIDENCE_MUST_BE_AN_OBJECT)
-        for key in ("name", "version", "assessment"):
-            _text(framework.get(key), f"Framework {key}")
-        _sources([framework.get("source_url")], "Framework compatibility")
-    fixes = review.get("source_fixes")
-    if fixes != []:
+    ):
         raise ValueError(
             _RAISE_PACKAGE_VERSION_UPDATES_CANNOT_REQUIRE_PRODUCTION_OR_UNIT
         )
+
+
+def disclose_package_compatibility(review: dict) -> dict:
+    """Label unconfirmed upgrades for approval and reporting without inventing evidence."""
+    if review.get("validation_mode") != _BUILD_ONLY and all(
+        review.get(field) is True for field in _COMPATIBILITY_FLAGS
+    ):
+        return review
+    limitations = review.get("compatibility_limitations")
+    return {
+        **review,
+        "validation_mode": _BUILD_ONLY,
+        "compatibility_limitations": (
+            limitations.strip()
+            if isinstance(limitations, str) and limitations.strip()
+            else _UNVERIFIED_COMPATIBILITY
+        ),
+    }
 
 
 def _package_reference(package: str) -> re.Pattern[str]:
@@ -627,135 +575,6 @@ def scan_package_callers(root: Path, plan: dict) -> dict:
         "references": references,
         "limitations": "Lexical references are hints only. Review wrappers, dynamic calls, runtime requirements, and installed dependency callers; no direct imports does not prove compatibility.",
     }
-
-
-def review_major_upgrade(root: Path, plan: dict, review: dict) -> dict | None:
-    """Require fresh, explicit API/caller evidence without source adaptations."""
-    if review.get("validation_mode") == "build_only":
-        if (
-            parse_version(plan.get("installed")) is None
-            or parse_version(plan.get("target")) is None
-        ):
-            raise ValueError(
-                _RAISE_BUILD_ONLY_TRIALS_REQUIRE_COMPARABLE_INSTALLED_AND_TARGET
-            )
-        if plan.get("major_upgrade") or is_major_upgrade(
-            plan["installed"], plan["target"]
-        ):
-            raise ValueError(
-                _RAISE_MAJOR_UPGRADES_REQUIRE_CONFIRMED_API_CALLER_COMPATIBILITY_NOT
-            )
-    if not plan.get("major_upgrade"):
-        return None
-    problems = []
-
-    def check(validate: Callable[[], object]) -> None:
-        """Record one independent evidence gap instead of stopping at it."""
-        try:
-            validate()
-        except ValueError as exc:
-            problems.append(str(exc))
-
-    if review.get("source_fixes") != []:
-        problems.append(_RAISE_AUTOMATIC_MAJOR_UPDATES_CANNOT_ADJUST_SOURCE_OR_TEST)
-    evidence = review.get("major_upgrade")
-    if not isinstance(evidence, dict):
-        problems.append(_RAISE_MAJOR_UPDATE_REQUIRES_API_COMPARISON_AND_CALLER_REVIEW)
-        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
-    scan = scan_package_callers(root, plan)
-    if evidence.get("scan_id") != scan["scan_id"] or scan != plan.get("caller_scan"):
-        # Adopt the current scan so the host can review it without re-verifying.
-        plan["caller_scan"] = scan
-        problems.append(
-            _RAISE_CALLER_SCAN_CHANGED_OR_IS_MISSING_REVERIFY_AND.format(
-                scan["scan_id"],
-                _PATH_SEPARATOR.join(item["path"] for item in scan["references"])
-                or _NO_REFERENCES,
-            )
-        )
-    if (
-        evidence.get("compatible_without_code_changes") is not True
-        or evidence.get("caller_breakages_found") is not False
-    ):
-        problems.append(
-            _RAISE_CALLER_BREAKAGES_OR_UNCERTAIN_API_COMPATIBILITY_REQUIRE_REVIEW
-        )
-    check(
-        lambda: _sources(
-            evidence.get("migration_sources"),
-            _MAJOR_MIGRATION_SOURCES_LABEL,
-        )
-    )
-    for key in _MAJOR_EVIDENCE_TEXT_FIELDS:
-        check(lambda key=key: _text(evidence.get(key), key))
-    reviewed = evidence.get("reviewed_files")
-    if (
-        not isinstance(reviewed, list)
-        or not reviewed
-        or len(reviewed) > _MAX_REVIEWED_FILES
-    ):
-        problems.append(
-            _RAISE_REVIEW_ACTUAL_CALLER_SOURCE_FILES_INCLUDING_DEPENDENCY_CALLERS
-        )
-        reviewed = []
-    reviewed_paths = set()
-    dependency_callers = set()
-    for item in reviewed:
-        if not isinstance(item, dict):
-            problems.append(_RAISE_CALLER_EVIDENCE_MUST_NAME_A_SOURCE_PATH_SHA256)
-            continue
-        relative = item.get("path")
-        path = (
-            resolve_inside(root, relative)
-            if isinstance(relative, str) and relative.strip()
-            else None
-        )
-        if path is None or not path.is_file():
-            problems.append(
-                _RAISE_REVIEWED_CALLER_MUST_BE_AN_EXISTING_SOURCE_FILE.format(relative)
-            )
-            continue
-        if path.suffix.lower() not in SOURCE_SUFFIXES:
-            # A manifest or lockfile read for context is not a caller; it neither
-            # counts toward caller coverage nor fails the review.
-            continue
-        contents = _read_bounded(path, MAX_SOURCE_BYTES)
-        # The server hashes each reviewed path; a supplied hash only detects drift.
-        digest = hashlib.sha256(contents).hexdigest()
-        supplied = item.get("sha256") or ""
-        if supplied and supplied != digest:
-            problems.append(
-                _RAISE_REVIEWED_CALLER_SOURCE_CHANGED_OR_ITS_SHA256_IS.format(relative)
-            )
-            continue
-        item["sha256"] = digest
-        check(lambda item=item: _text(item.get("assessment"), _CALLER_ASSESSMENT_LABEL))
-        canonical = path.relative_to(root.resolve()).as_posix()
-        reviewed_paths.add(canonical)
-        if "node_modules" in path.parts and _package_reference(plan["package"]).search(
-            contents.decode("utf-8")
-        ):
-            dependency_callers.add(canonical)
-    unreviewed = sorted({item["path"] for item in scan["references"]} - reviewed_paths)
-    if unreviewed:
-        problems.append(
-            _RAISE_REVIEW_EVERY_SOURCE_REFERENCE_IDENTIFIED_BY_THE_CALLER.format(
-                _PATH_SEPARATOR.join(unreviewed)
-            )
-        )
-    if (
-        plan.get("ecosystem") == "npm"
-        and plan.get("strategy") == "override"
-        and not dependency_callers
-    ):
-        problems.append(
-            _RAISE_TRANSITIVE_NPM_MAJOR_UPDATES_REQUIRE_INSTALLED_DEPENDENCY_CALLER.format(
-                plan["package"]
-            )
-        )
-    if problems:
-        raise ValueError(_PROBLEM_SEPARATOR.join(problems))
-    return {"scan": scan, "evidence": evidence}
 
 
 def _check_args(manager: str, kind: str) -> list[str]:

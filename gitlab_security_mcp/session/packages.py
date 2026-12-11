@@ -23,6 +23,7 @@ from gitlab_security_mcp.review.qualification import (
     capture_version_alignment,
     changed_dependency_files,
     dependency_file_hashes,
+    disclose_package_compatibility,
     identify_package_review,
     package_script_hashes,
     render_version_alignment,
@@ -35,15 +36,20 @@ _LOG_RELEASE_REVIEW_TARGET_MISMATCH = (
     "Package release review target mismatch for %s: %s"
 )
 _RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
+_SELECT_PACKAGE_VERSION_TOOL = "select_package_version"
 _RELEASE_REVIEW_REQUIREMENTS = (
-    "Use the release schema. Cite exact-target support, runtime and fees; flag paid "
-    "releases. A major alone is not an exclusion. None eligible: target=null."
+    "Send review with target (exact version or null if none eligible), supported "
+    "(true for an eligible target), runtime_compatible (true if confirmed, null if "
+    "unknown), sources (official HTTPS URLs), and assessment (nonempty text covering "
+    "support, runtime and fees). List exclusions in excluded_releases with version, "
+    "reason (unsupported, runtime_incompatible, or paid), sources and assessment. "
+    "A major alone is not an exclusion."
 )
 _SELECTED_TARGET_REVIEW = (
     "Review exact target; prior qualification is invalid. Obtain fresh human approval."
 )
-_SELECTED_MAJOR_REVIEW = " Major: API/caller evidence required; no build_only."
 _SELECTED_MANAGER_REVIEW = " Cite manager_documentation; explain the strategy."
+_SELECTED_RELEASE_EVIDENCE = "Latest eligible stable target: {}; {}."
 _REVIEW_TARGET_RETRY = (
     "Retry only with evidence for required_target. Never resend the prior assessment. "
     "Reopen the catalog only to check other versions."
@@ -63,6 +69,7 @@ _MISSING_PNPM_PUBLICATION_WARNING = (
 _QUALIFICATION_CONTRACT = "production-build-resolution-no-tests-v6"
 _QUALIFIED = "QUALIFIED"
 _QUALIFICATION_REQUIRED = "QUALIFICATION_REQUIRED"
+_REVIEWING_PACKAGE_BLOCKERS = "Checking exact-target compatibility and license blockers"
 
 
 def _package_pin_note(finding: dict, proposed: dict) -> str:
@@ -109,6 +116,9 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
     """Select the latest supported stable release before human fix approval."""
     from gitlab_security_mcp import engine as engine_module
 
+    requirements = (
+        _RELEASE_REVIEW_REQUIREMENTS + engine_module._RELEASE_RUNTIME_REVIEW_GUIDANCE
+    )
     finding = self._finding(finding_id)
     plan = (finding or {}).get("proposedFix") or {}
     if (
@@ -157,8 +167,7 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 },
                 "advisory_floor": floor,
                 "manager_documentation": engine_module.manager_documentation(plan),
-                "requirements": _RELEASE_REVIEW_REQUIREMENTS
-                + engine_module._RELEASE_RUNTIME_REVIEW_GUIDANCE,
+                "requirements": requirements,
             }
         selection = reviewed_selection(
             catalog, plan.get("advisory_floor", plan["target"]), review
@@ -187,6 +196,8 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
                 "reason": reason,
                 "required_target": target,
                 "eligible_for_auto_fix": False,
+                "requirements": requirements,
+                "next_tool": _SELECT_PACKAGE_VERSION_TOOL,
                 "message": _REVIEW_TARGET_RETRY,
             }
         if selection["target"] is None:
@@ -251,9 +262,7 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
             for item in finding.get("evidence", [])
             if item.startswith("PAID VERSION:")
         )
-        evidence.append(
-            f"Latest supported runtime-compatible stable target: {target}; {catalog['source']}."
-        )
+        evidence.append(_SELECTED_RELEASE_EVIDENCE.format(target, catalog["source"]))
         if selection.get("advisory_warning"):
             evidence.append(selection["advisory_warning"])
         finding["evidence"] = evidence
@@ -288,7 +297,6 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
             "next_tool": "select_security_fixes",
             "message": (
                 _SELECTED_TARGET_REVIEW
-                + (_SELECTED_MAJOR_REVIEW if proposed.get("major_upgrade") else "")
                 + (_SELECTED_MANAGER_REVIEW if manager_docs else "")
             ),
         }
@@ -300,6 +308,14 @@ def select_package_version(self, finding_id: str, review: dict | None = None) ->
             "finding_id": finding_id,
             "reason": str(exc),
             "eligible_for_auto_fix": False,
+            **(
+                {
+                    "requirements": requirements,
+                    "next_tool": _SELECT_PACKAGE_VERSION_TOOL,
+                }
+                if review is not None
+                else {}
+            ),
         }
 
 
@@ -323,15 +339,13 @@ def _require_current_qualification(self, plan: dict, receipt: dict) -> None:
         raise ValueError(
             engine_module._RAISE_CHECKOUT_OR_QUALIFICATION_POLICY_CHANGED_REQUALIFY_THE_EXACT
         )
-    engine_module.review_major_upgrade(self.repo_root, plan, receipt["review"])
 
 
 def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
-    """Require reviewed APIs/license terms; defer product checks to the batch.
+    """Check for explicit blockers; defer product checks to the batch.
 
-    The hosting AI supplies its complete official-documentation review
-    without production or unit-test adaptations. Configured/existing corporate
-    policies remain mandatory; otherwise documented license review is
+    Unknown compatibility is disclosed as a build-only trial.
+    Configured/existing corporate policies remain mandatory; otherwise documented license review is
     used without inventing corporate approval. Requalify after changes.
     """
     from gitlab_security_mcp import engine as engine_module
@@ -401,11 +415,9 @@ def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
             raise ValueError(
                 engine_module._RAISE_DOCUMENTATION_REVIEW_MUST_IDENTIFY_THE_EXACT_ECOSYSTEM_PACKAGE
             )
-        self._progress(
-            finding_id, "Reviewing exact-target APIs, callers, and license policy"
-        )
+        self._progress(finding_id, _REVIEWING_PACKAGE_BLOCKERS)
         engine_module.review_package(review)
-        major_review = engine_module.review_major_upgrade(self.repo_root, plan, review)
+        review = disclose_package_compatibility(review)
         policy = self._package_policy(plan, review)
         self._require_package_version(plan)
         tree = engine_module.tree_snapshot(self.repo_root)
@@ -422,10 +434,6 @@ def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
             finding_id,
             "Configured product checks are deferred to final batch validation",
         )
-        if major_review is not None:
-            major_review = engine_module.review_major_upgrade(
-                self.repo_root, plan, review
-            )
         validate_edits(
             self.repo_root,
             {"tree": tree, "package_script_hashes": scripts},
@@ -436,7 +444,6 @@ def qualify_package_update(self, finding_id: str, review: dict | None) -> dict:
             "status": _QUALIFIED,
             "plan": engine_module.deepcopy(plan),
             "review": engine_module.deepcopy(review),
-            "major_review": major_review,
             **policy,
             "tree": tree,
             "version_alignment_before": alignment_before,

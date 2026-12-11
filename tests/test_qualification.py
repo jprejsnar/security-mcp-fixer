@@ -19,7 +19,6 @@ from gitlab_security_mcp.review.qualification import (
     dependency_file_hashes,
     identify_package_review,
     load_policy,
-    review_major_upgrade,
     review_package,
     rollback_dependency_files,
     run_checks,
@@ -1783,10 +1782,10 @@ def test_preexisting_product_failures_are_detected_only_after_updates(
 
 
 @pytest.mark.parametrize("confirmation", [None, False, "true"])
-def test_api_changes_or_uncertain_no_code_compatibility_blocks_qualification(
+def test_only_explicit_source_adaptation_blocks_qualification(
     package_engine, package_review, confirmation
 ):
-    """Api changes or uncertain no code compatibility blocks qualification."""
+    """Uncertainty can reach approval; a known required adaptation cannot."""
     # Arrange
     package_review["compatible_without_code_changes"] = confirmation
 
@@ -1794,10 +1793,15 @@ def test_api_changes_or_uncertain_no_code_compatibility_blocks_qualification(
     result = package_engine.qualify_package_update("package", package_review)
 
     # Assert
-    assert result["status"] == "QUALIFICATION_REQUIRED"
-    assert (
-        "neither production nor unit-test callers need API changes" in result["reason"]
-    )
+    if confirmation is False:
+        assert result["status"] == "QUALIFICATION_REQUIRED"
+        assert "cannot require production or unit-test code changes" in result["reason"]
+    elif confirmation is not None:
+        assert result["status"] == "QUALIFICATION_REQUIRED"
+        assert "must be true, false, or null" in result["reason"]
+    else:
+        assert result["status"] == "QUALIFIED"
+        assert result["validation_mode"] == "build_only"
     package_engine.runner.run.assert_not_called()
 
 
@@ -1911,141 +1915,6 @@ def test_existing_invalid_policy_does_not_fall_back(package_engine, package_revi
     package_engine.runner.run.assert_not_called()
 
 
-def test_major_review_requires_hashed_callers_and_no_code_changes(
-    tmp_path, package_review
-):
-    """Major review requires hashed callers and no code changes."""
-    # Arrange
-    import hashlib
-
-    source = tmp_path / "app.ts"
-    source.write_text('import example from "example";\nexample();\n', encoding="utf-8")
-    plan = {
-        "major_upgrade": True,
-        "ecosystem": "npm",
-        "package": "example",
-        "installed": "1.0.0",
-        "target": "2.0.0",
-        "strategy": "manifest_bump",
-        "files": ["package.json"],
-    }
-    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
-    package_review["major_upgrade"] = {
-        "scan_id": plan["caller_scan"]["scan_id"],
-        "compatible_without_code_changes": True,
-        "caller_breakages_found": False,
-        "migration_sources": ["https://example.test/migration/2"],
-        "api_comparison": "The used default export is unchanged across versions",
-        "caller_assessment": "The app call uses the unchanged signature",
-        "dependency_assessment": "No transitive consumer uses this direct dependency",
-        "reviewed_files": [
-            {
-                "path": "app.ts",
-                "assessment": "Unchanged call signature",
-            }
-        ],
-    }
-
-    # Act
-    accepted = review_major_upgrade(tmp_path, plan, package_review)
-
-    # Assert
-    assert accepted["scan"]["source_files_scanned"] == 1
-    assert accepted["scan"]["references"] == [{"path": "app.ts", "lines": [1, 2]}]
-    reviewed = package_review["major_upgrade"]["reviewed_files"][0]
-    assert reviewed["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    package_review["source_fixes"] = [{"path": "app.ts", "reason": "Adapt API"}]
-    with pytest.raises(ValueError, match="cannot adjust"):
-        review_major_upgrade(tmp_path, plan, package_review)
-    package_review["source_fixes"] = []
-    source.write_text("changed();", encoding="utf-8")
-    with pytest.raises(ValueError, match="scan changed"):
-        review_major_upgrade(tmp_path, plan, package_review)
-
-
-def test_major_upgrade_review_reports_every_gap_in_one_error(tmp_path, package_review):
-    """A host following one error at a time paid for a full resend per gap."""
-    # Arrange
-    source = tmp_path / "app.ts"
-    source.write_text('import example from "example";\n', encoding="utf-8")
-    plan = {
-        "major_upgrade": True,
-        "ecosystem": "npm",
-        "package": "example",
-        "installed": "1.0.0",
-        "target": "2.0.0",
-        "strategy": "manifest_bump",
-        "files": ["package.json"],
-    }
-    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
-    package_review["major_upgrade"] = {
-        "scan_id": plan["caller_scan"]["scan_id"],
-        "compatible_without_code_changes": True,
-        "caller_breakages_found": False,
-        "migration_sources": ["https://example.test/migration/2"],
-        "caller_assessment": "Reviewed",
-        "dependency_assessment": "Reviewed",
-        "reviewed_files": [{"path": "missing.ts", "assessment": "Reviewed"}],
-    }
-
-    # Act
-    with pytest.raises(ValueError) as raised:
-        review_major_upgrade(tmp_path, plan, package_review)
-
-    # Assert
-    message = str(raised.value)
-    assert "api_comparison" in message
-    assert "missing.ts" in message
-    assert "add reviewed_files for: app.ts" in message
-
-
-def test_major_upgrade_ignores_manifests_and_adopts_a_changed_scan(
-    tmp_path, package_review
-):
-    """A reviewed manifest is context, and a changed scan is returned, not re-verified."""
-    # Arrange
-    source = tmp_path / "app.ts"
-    source.write_text('import example from "example";\n', encoding="utf-8")
-    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
-    plan = {
-        "major_upgrade": True,
-        "ecosystem": "npm",
-        "package": "example",
-        "installed": "1.0.0",
-        "target": "2.0.0",
-        "strategy": "manifest_bump",
-        "files": ["package.json"],
-    }
-    plan["caller_scan"] = scan_package_callers(tmp_path, plan)
-    package_review["major_upgrade"] = {
-        "scan_id": plan["caller_scan"]["scan_id"],
-        "compatible_without_code_changes": True,
-        "caller_breakages_found": False,
-        "migration_sources": ["https://example.test/migration/2"],
-        "api_comparison": "Reviewed",
-        "caller_assessment": "Reviewed",
-        "dependency_assessment": "Reviewed",
-        "reviewed_files": [
-            {"path": "package.json", "assessment": "Manifest context"},
-            {"path": "app.ts", "assessment": "Default import unchanged"},
-        ],
-    }
-    accepted = review_major_upgrade(tmp_path, plan, package_review)
-    source.write_text('import example from "example";\nexample();\n', encoding="utf-8")
-
-    # Act
-    with pytest.raises(ValueError) as raised:
-        review_major_upgrade(tmp_path, plan, package_review)
-    package_review["major_upgrade"]["scan_id"] = plan["caller_scan"]["scan_id"]
-    package_review["major_upgrade"]["reviewed_files"][1].pop("sha256")
-    readopted = review_major_upgrade(tmp_path, plan, package_review)
-
-    # Assert
-    assert accepted is not None
-    assert plan["caller_scan"]["scan_id"] in str(raised.value)
-    assert readopted["scan"] == plan["caller_scan"]
-
-
 def test_caller_scan_does_not_confuse_glob_with_global(tmp_path):
     """Caller scan does not confuse glob with global."""
     # Arrange
@@ -2100,10 +1969,10 @@ def major_package_update(tmp_path, package_engine, package_policy, package_revie
 
 
 @pytest.mark.parametrize("stale", [False, True])
-def test_approved_batch_attempts_major_before_other_dependency_edits(
+def test_approved_batch_allows_earlier_dependency_edits_but_rejects_outside_edits(
     major_package_update, monkeypatch, stale
 ):
-    """Keep earlier minor edits from invalidating major review without bypassing freshness."""
+    """Batch-owned edits do not block a later major, but outside edits do."""
     # Arrange
     engine, review, source = major_package_update
     engine.state.findings.append({"id": "minor", "proposedFix": {}})
@@ -2113,6 +1982,7 @@ def test_approved_batch_attempts_major_before_other_dependency_edits(
         "selected_ids": ["minor", "package"],
         "package_execution": {"status": "QUEUED"},
     }
+    approved_tree = tree_snapshot(engine.repo_root)
     if stale:
         source.write_text(
             'import example from "example";\nexample("changed");\n', encoding="utf-8"
@@ -2142,17 +2012,23 @@ def test_approved_batch_attempts_major_before_other_dependency_edits(
     result = engine.execute_selected_package_updates(
         "batch",
         {"minor": {}, "package": review},
-        tree_snapshot(engine.repo_root),
+        approved_tree,
         threading.Event(),
     )
 
     # Assert
-    assert calls[0] == ("qualify_package_update", "package")
-    assert result["status"] == ("PARTIAL_FAILURE" if stale else "COMPLETED")
-    assert (("apply_minimal_fix", "package") in calls) is not stale
-    assert ("apply_minimal_fix", "minor") in calls
     if stale:
-        assert "Caller scan changed" in result["reason"]
+        assert result["status"] == "BLOCKED"
+        assert "outside the approved batch" in result["reason"].lower()
+        assert not calls
+    else:
+        assert result["status"] == "COMPLETED"
+        assert calls == [
+            ("qualify_package_update", "minor"),
+            ("apply_minimal_fix", "minor"),
+            ("qualify_package_update", "package"),
+            ("apply_minimal_fix", "package"),
+        ]
 
 
 @pytest.mark.parametrize(
@@ -2209,15 +2085,12 @@ def test_major_update_requires_passing_checks_without_code_adjustments(
     [
         ("compatible_without_code_changes", False),
         ("caller_breakages_found", True),
-        ("migration_sources", []),
-        ("reviewed_files", []),
-        ("api_comparison", ""),
     ],
 )
-def test_major_update_refuses_missing_or_breaking_review(
+def test_major_update_refuses_reported_caller_breakage(
     major_package_update, field, value
 ):
-    """Major update refuses missing or breaking review."""
+    """Major updates with reported caller breakage still require manual work."""
     # Arrange
     engine, review, _source = major_package_update
     review["major_upgrade"][field] = value
@@ -2237,21 +2110,21 @@ def test_major_update_refuses_missing_or_breaking_review(
     engine.runner.run.assert_not_called()
 
 
-def test_transitive_major_update_requires_dependency_source_review(
-    major_package_update,
-):
-    """Transitive major update requires dependency source review."""
+def test_major_update_qualifies_without_caller_evidence(major_package_update):
+    """Unverified caller compatibility is disclosed, not treated as breakage."""
     # Arrange
     engine, review, _source = major_package_update
-    plan = engine.state.findings[0]["proposedFix"]
-    plan["strategy"] = "override"
+    review.pop("major_upgrade")
+    review.pop("compatible_without_code_changes")
 
     # Act
-    with pytest.raises(ValueError, match="installed dependency caller") as raised:
-        review_major_upgrade(engine.repo_root, plan, review)
+    result = engine.qualify_package_update("package", review)
 
     # Assert
-    assert "installed dependency caller" in str(raised.value)
+    assert result["status"] == "QUALIFIED"
+    assert result["validation_mode"] == "build_only"
+    assert result["compatibility_limitations"]
+    engine.runner.run.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2469,13 +2342,13 @@ def test_unapproved_license_or_version_is_refused(tmp_path, package_policy, key,
     "field,value",
     [
         ("compatible", False),
-        ("frameworks", []),
-        ("api_changes", ""),
-        ("source_fixes", None),
+        ("compatible_without_code_changes", False),
+        ("known_incompatibilities", ["Runtime framework upgrade required"]),
+        ("blocked_reason", "Framework does not support this release"),
     ],
 )
-def test_unknown_or_breaking_compatibility_is_refused(package_review, field, value):
-    """Never infer framework compatibility from a same-major version bump."""
+def test_known_incompatibility_is_refused(package_review, field, value):
+    """Never ignore explicit incompatibility for a same-major version bump."""
     # Arrange
     package_review[field] = value
 

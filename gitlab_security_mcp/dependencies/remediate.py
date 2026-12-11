@@ -7,9 +7,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from gitlab_security_mcp.commands import CommandRunner, resolve_tool
+from gitlab_security_mcp.commands import DOTNET_RESTORE, CommandRunner, resolve_tool
 from gitlab_security_mcp.dependencies.manifests import (
     DEPENDENCY_SECTIONS,
+    NUGET_LOCKFILE,
+    NUGET_PROJECT_SUFFIXES,
     PackageHit,
     add_java_override,
     add_npm_override,
@@ -21,6 +23,10 @@ from gitlab_security_mcp.dependencies.manifests import (
     gradle_version_files,
     image_name_tag,
     is_modern_yarn,
+    iter_files,
+    nuget_dependent_locks,
+    nuget_lock_owner,
+    nuget_lock_versions,
     pnpm_override_selectors,
     spec_already_allows,
     update_csproj_version,
@@ -46,6 +52,16 @@ _RAISE_REFUSING_A_LOCKFILE_REFRESH_OUTSIDE_THE_REPOSITORY = (
     "Refusing a lockfile refresh outside the repository: {}"
 )
 _PNPM_LOCKFILE_REQUIRED = "A pnpm override requires the owning pnpm-lock.yaml; no workspace-only edit was planned."
+_NUGET_OWNER_REQUIRED = "Could not identify a unique NuGet project beside {}. No package reference was edited."
+_NUGET_REFERENCE_ADD_FAILED = "Could not safely add a PackageReference for {} to {}."
+_NUGET_OVERRIDE_DESCRIPTION = (
+    "Add a direct PackageReference in {} so transitive {} resolves to {}."
+)
+_NUGET_RESOLUTION_MISMATCH = "{} did not resolve {} to {} in every recorded entry."
+_NUGET_DEPENDENT_REFRESH = " Refresh existing dependent project lockfiles: {}."
+_NUGET_DEPENDENT_DISCOVERY_INCOMPLETE = (
+    "Project discovery was truncated; dependent NuGet lockfiles could not be scoped."
+)
 _PNPM_SCOPED_PLAN = (
     "Update transitive {package} from {installed} to {target} with pnpm selectors "
     "{selectors}; preserve unrelated pins and refresh the lockfile. "
@@ -172,7 +188,33 @@ def plan_remediation(
         return None, f"Installed version {installed} is already at or above {fixed}."
 
     image_plan = _image_plan(root, finding, fixed, files)
+    if hit is not None and hit.manager == "nuget" and not hit.manifest:
+        return None, _NUGET_OWNER_REQUIRED.format(hit.lockfile or NUGET_LOCKFILE)
     package_plan = _package_plan(hit, fixed) if hit else None
+    if (
+        hit
+        and package_plan
+        and hit.manager == "nuget"
+        and hit.lockfile
+        and hit.manifest
+        and Path(hit.manifest).suffix.lower() in NUGET_PROJECT_SUFFIXES
+    ):
+        owner = resolve_inside(root, hit.manifest)
+        if owner is None:
+            return None, _NUGET_OWNER_REQUIRED.format(hit.lockfile)
+        try:
+            projects, truncated = iter_files(root) if files is None else (files, False)
+            if truncated:
+                return None, _NUGET_DEPENDENT_DISCOVERY_INCOMPLETE
+            dependent_locks = nuget_dependent_locks(root, owner, projects)
+        except (OSError, ValueError) as exc:
+            log_unexpected(exc, "planning NuGet dependent lockfile refresh")
+            return None, str(exc)
+        if dependent_locks:
+            package_plan.files.extend(dependent_locks)
+            package_plan.description += _NUGET_DEPENDENT_REFRESH.format(
+                ", ".join(dependent_locks)
+            )
     if (
         package_plan
         and package_plan.manager == "pnpm"
@@ -380,11 +422,11 @@ def _package_plan(hit: PackageHit, fixed: str) -> Plan | None:
             manager=hit.manager,
             description=f"Set {hit.name} in {hit.manifest} to {fixed}.",
         )
-    if hit.manager == "nuget":
-        files = [hit.manifest] if hit.manifest else []
+    if hit.manager == "nuget" and hit.manifest:
+        files = [hit.manifest]
         if hit.lockfile:
             files.append(hit.lockfile)
-        if hit.direct and hit.manifest:
+        if hit.direct:
             return Plan(
                 strategy="manifest_bump",
                 score=2,
@@ -403,9 +445,11 @@ def _package_plan(hit: PackageHit, fixed: str) -> Plan | None:
             package=hit.name,
             installed=hit.version,
             target=fixed,
-            files=files or ["*.csproj"],
+            files=files,
             manager="nuget",
-            description=f"Add a direct PackageReference so transitive {hit.name} resolves to {fixed}.",
+            description=_NUGET_OVERRIDE_DESCRIPTION.format(
+                hit.manifest, hit.name, fixed
+            ),
         )
     return None
 
@@ -734,43 +778,61 @@ def _refresh_node_lock(
 
 def _apply_nuget(root, plan, runner, which, edited, commands) -> dict:
     """Edit NuGet references and restore an existing dependency lockfile."""
-    if plan.strategy == "manifest_bump" and plan.files:
-        manifest = plan.files[0]
+    locks = [path for path in plan.files if Path(path).name == NUGET_LOCKFILE]
+    manifest = next(
+        (path for path in plan.files if Path(path).name != NUGET_LOCKFILE), None
+    )
+    if manifest is None:
+        return _failed("FIX_FAILED", plan, _NUGET_OWNER_REQUIRED.format(NUGET_LOCKFILE))
+    if plan.strategy == _MANIFEST_BUMP:
         if not update_csproj_version(
             root, manifest, plan.package, plan.target, pin_note=plan.pin_note
         ):
             return _failed(
                 "FIX_FAILED", plan, f"Could not update {plan.package} in {manifest}."
             )
-        edited.append(manifest)
     else:
-        manifest = add_nuget_reference(
-            root, plan.package, plan.target, pin_note=plan.pin_note
-        )
-        if not manifest:
+        if not add_nuget_reference(
+            root, manifest, plan.package, plan.target, pin_note=plan.pin_note
+        ):
             return _failed(
                 "FIX_FAILED",
                 plan,
-                "Could not add a PackageReference. More than one project, or no ItemGroup.",
+                _NUGET_REFERENCE_ADD_FAILED.format(plan.package, manifest),
             )
-        edited.append(manifest)
-    if any(path.endswith("packages.lock.json") for path in plan.files):
-        lock = next(path for path in plan.files if path.endswith("packages.lock.json"))
+    edited.append(manifest)
+    if not locks:
+        return _applied(plan, edited, commands)
+    tool = resolve_tool("dotnet", which)
+    if not tool:
+        return _failed(
+            "FIX_FAILED_LOCKFILE",
+            plan,
+            "dotnet is not on PATH, so packages.lock.json was not refreshed.",
+            edited,
+        )
+    for index, lock in enumerate(locks):
         resolved = resolve_inside(root, lock)
         if resolved is None:
             raise ValueError(
                 _RAISE_REFUSING_A_LOCKFILE_REFRESH_OUTSIDE_THE_REPOSITORY.format(lock)
             )
-        tool = resolve_tool("dotnet", which)
-        if not tool:
-            return _failed(
-                "FIX_FAILED_LOCKFILE",
-                plan,
-                "dotnet is not on PATH, so packages.lock.json was not refreshed.",
-                edited,
-            )
+        args = [tool, DOTNET_RESTORE]
+        if index:
+            project = nuget_lock_owner(root, resolved)
+            if project is None:
+                return _failed(
+                    "FIX_FAILED_LOCKFILE",
+                    plan,
+                    _NUGET_OWNER_REQUIRED.format(lock),
+                    edited,
+                    commands,
+                )
+            args.append(str(project))
+        elif Path(manifest).suffix.lower() in NUGET_PROJECT_SUFFIXES:
+            args.append(str(resolve_inside(root, manifest)))
         result = runner.run(
-            [tool, "restore"],
+            args,
             timeout=PACKAGE_TIMEOUT,
             check=False,
             cwd=resolved.parent,
@@ -785,6 +847,17 @@ def _apply_nuget(root, plan, runner, which, edited, commands) -> dict:
                 commands,
             )
         edited.append(lock)
+        if index:
+            continue
+        versions = nuget_lock_versions(resolved, plan.package)
+        if not versions or any(version != plan.target for _, version in versions):
+            return _failed(
+                "FIX_FAILED_LOCKFILE",
+                plan,
+                _NUGET_RESOLUTION_MISMATCH.format(lock, plan.package, plan.target),
+                edited,
+                commands,
+            )
     return _applied(plan, edited, commands)
 
 

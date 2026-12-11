@@ -1495,6 +1495,13 @@ def test_mcp_progress_is_delivered_while_tool_is_running(monkeypatch):
 
     updates = []
     console = Mock()
+    reader_returned = threading.Event()
+
+    def console_write(_text):
+        """Model a console that cannot make progress until the pipe reader returns."""
+        assert reader_returned.wait(2)
+
+    console.write.side_effect = console_write
     monkeypatch.setattr(server, "_progress_console", console)
 
     async def exercise():
@@ -1510,8 +1517,9 @@ def test_mcp_progress_is_delivered_while_tool_is_running(monkeypatch):
             """Block SDK tool completion until a live message crosses the MCP loop."""
             sink = progress_sink.get()
             sink("Tests [##########..........] 1/2 tests (50%)")
-            console.write.assert_called_once()
+            reader_returned.set()
             assert received.wait(2)
+            console.write.assert_called_once()
             return {"status": "DONE"}
 
         async def call_next(context):

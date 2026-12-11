@@ -46,17 +46,6 @@ _MAX_JUNIT_REPORT_BYTES = 10 * 1024 * 1024
 _TRUNCATED_DETAIL_LENGTH = 400
 _MAX_DETAIL_LENGTH = 500
 _FAILURE_TAIL_LENGTH = 2000
-# Corporate proxies such as Nexus often reject the npm bulk-advisory endpoint.
-_AUDIT_ENDPOINT_UNSUPPORTED_MARKERS = (
-    "ERR_PNPM_AUDIT_BAD_RESPONSE",
-    "audit endpoint returned an error",
-)
-_AUDIT_ENDPOINT_UNSUPPORTED_DETAIL = (
-    "The configured registry rejected the advisory audit endpoint earlier in this "
-    "server process; the informational audit is not repeated. GitLab findings remain "
-    "the advisory source."
-)
-_audit_endpoint_unsupported: set[Path] = set()
 _UNLOCKED_NODE_PROJECT = (
     "{} has no {}; this side library was not changed by package remediation and "
     "a locked install does not apply. Other Node projects in the checkout were validated."
@@ -331,10 +320,6 @@ def _prepare_node(
     install_row = _run(runner, [tool, *install], timeout, required=True, cwd=root)
     if audit is None:
         return [install_row]
-    if root in _audit_endpoint_unsupported:
-        audit_row = _row(None, "SKIPPED", False, _AUDIT_ENDPOINT_UNSUPPORTED_DETAIL)
-        audit_row["cwd"] = str(root)
-        return [install_row, audit_row]
     audit_row = _run(
         runner,
         [tool, *audit],
@@ -343,10 +328,6 @@ def _prepare_node(
         informational=True,
         cwd=root,
     )
-    if audit_row["status"] == "INFORMATIONAL" and any(
-        marker in audit_row["detail"] for marker in _AUDIT_ENDPOINT_UNSUPPORTED_MARKERS
-    ):
-        _audit_endpoint_unsupported.add(root)
     return [install_row, audit_row]
 
 

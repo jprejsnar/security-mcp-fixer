@@ -477,7 +477,7 @@ def archive_run_logs(
     """
     root = repo_root / ".security-mcp"
     # A coalesced progress write landing mid-archive would change a hashed file.
-    flush_pending()
+    flush_pending(repo_root)
     snapshot = _archive_snapshot(repo_root, reports, log_stale=True)
     audit_info = None
     if audit_report is not None:

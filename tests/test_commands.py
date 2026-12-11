@@ -10,7 +10,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from gitlab_security_mcp.commands import CommandRunner, _child_env, assert_allowed
+from gitlab_security_mcp.commands import (
+    DOTNET_RESTORE,
+    CommandRunner,
+    _child_env,
+    assert_allowed,
+)
 from gitlab_security_mcp.git_ops import branch_name_for, meaningful_status
 
 DOCKER_BUILD_CHECK = ["docker", "build", "--check", "-f", "Dockerfile", "."]
@@ -50,6 +55,30 @@ def test_docker_build_check_is_not_allowlisted(tmp_path):
 
     # Assert
     assert error.value
+
+
+def test_dotnet_project_restore_rejects_unscoped_targets_and_extra_args(tmp_path):
+    """Project restore accepts neither alternate command options nor external paths."""
+    # Arrange
+    root = tmp_path / "checkout"
+    root.mkdir()
+    project = root / "App.csproj"
+    rejected = (
+        [str(root / ".." / project.name)],
+        [project.name],
+        [str(root / "App.sln")],
+        [str(project), "--source", "other-feed"],
+    )
+    errors = []
+
+    # Act
+    for args in rejected:
+        with pytest.raises(PermissionError) as error:
+            assert_allowed(["dotnet", DOTNET_RESTORE, *args], root)
+        errors.append(str(error.value))
+
+    # Assert
+    assert all("not on the allowlist" in detail for detail in errors)
 
 
 @pytest.mark.parametrize(

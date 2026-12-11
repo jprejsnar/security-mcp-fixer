@@ -327,3 +327,22 @@ def test_a_finished_run_leaves_nothing_to_resume(repo):
     # Assert
     assert owned is False
     assert workflow.interrupted_run(repo) is None
+
+
+def test_abort_does_not_stash_work_after_checkpoint_disappears(repo):
+    """A stale recovery prompt cannot stash changes without a live checkpoint."""
+    # Arrange
+    pending = repo / "unsaved.txt"
+    pending.write_text("user work\n", encoding="utf-8")
+    engine = Engine(repo, gitlab=Mock(), advisory=Mock())
+
+    # Act
+    try:
+        result = workflow.abort_run(engine)
+
+        # Assert
+        assert result["status"] == "NO_INTERRUPTED_RUN"
+        assert pending.read_text(encoding="utf-8") == "user work\n"
+        assert not workflow.owns_run(repo)
+    finally:
+        engine.close()

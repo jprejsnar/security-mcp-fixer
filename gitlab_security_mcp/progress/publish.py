@@ -222,15 +222,15 @@ def _flush_now(root: Path) -> None:
         logger.warning(_LOG_DEFERRED_PROGRESS_WRITE_FAILED, root, exc_info=True)
 
 
-def flush_pending() -> None:
-    """Write every coalesced snapshot now; used before archiving."""
+def flush_pending(root: Path | None = None) -> None:
+    """Flush one checkout before archiving, or every checkout during cleanup."""
     with _lock:
-        roots = list(_pending)
-        timers = [_pending.pop(root) for root in roots]
+        roots = list(_pending) if root is None else [root] if root in _pending else []
+        timers = [_pending.pop(checkout) for checkout in roots]
     for timer in timers:
         timer.cancel()
-    for root in roots:
-        _flush_now(root)
+    for checkout in roots:
+        _flush_now(checkout)
 
 
 def _prune_due() -> bool:

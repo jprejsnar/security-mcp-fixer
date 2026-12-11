@@ -1415,7 +1415,7 @@ def test_typed_numeric_cwe_is_checked_and_retained_in_false_positive_audit(tmp_p
 
 
 def test_source_approval_description_uses_reviewed_code_and_preserves_audit(tmp_path):
-    """Show the source-backed explanation separately without weakening the GitLab comment."""
+    """Send the approved explanation to GitLab and keep detailed evidence locally."""
     # Arrange
     engine, _source, review = _source_engine(tmp_path)
     engine.verify_security_finding("finding-1", source_review=review)
@@ -1428,9 +1428,10 @@ def test_source_approval_description_uses_reviewed_code_and_preserves_audit(tmp_
     assert candidates[0]["description"] == review["reason"]
     assert "Files reviewed:" not in candidates[0]["description"]
     comment = candidates[0]["reason"]
-    assert review["reason"] in comment
-    assert review["finding_analysis"] in comment
-    assert review["reviewed_files"][0]["sha256"] in comment
+    assert comment == review["reason"]
+    audit = engine.state.findings[0]["falsePositiveAudit"]
+    assert review["finding_analysis"] in audit
+    assert review["reviewed_files"][0]["sha256"] in audit
     assert result["status"] == "OK"
     engine.gitlab.dismiss_false_positive.assert_called_once_with(
         GID, "finding-1", "group/app", comment
@@ -1797,7 +1798,7 @@ def test_non_regex_source_review_records_conclusion_and_retracts_stale_evidence(
         audit = payload["false_positive_audits"]["finding-1"]
         assert review["finding_analysis"] in audit
         assert review["reviewed_files"][0]["sha256"] in audit
-        assert candidates[0]["reason"] == audit
+        assert candidates[0]["reason"] == review["reason"]
     else:
         assert payload["false_positive_audits"] == {}
     assert bool(candidates) is (decision == "FALSE_POSITIVE")

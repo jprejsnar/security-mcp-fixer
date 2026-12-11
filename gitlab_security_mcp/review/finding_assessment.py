@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from gitlab_security_mcp.dependencies.manifests import (
+    NUGET_LOCKFILE,
     locate_package,
     manifests_were_parsed,
 )
@@ -52,6 +53,10 @@ _CATEGORY_DAST = "dast"
 _FUZZING_CATEGORIES = frozenset({"api_fuzzing", "coverage_fuzzing"})
 _SECRET_AND_DAST = frozenset({_CATEGORY_SECRET, _CATEGORY_DAST})
 _CITED_FILE_CATEGORIES = frozenset({_CATEGORY_SAST, _CATEGORY_SECRET})
+_NUGET_LOCATION_UNRESOLVED = (
+    "Could not resolve {} in the cited NuGet lockfile {}. "
+    "No other project's package evidence was substituted."
+)
 
 
 def _accept_category_decision(
@@ -287,12 +292,16 @@ def _assess_manifest(
         finding.get("id"), "Inspecting local dependency manifests and lockfiles"
     )
     files, files_truncated = self._snapshot()
+    cited_nuget_lock = bool(
+        location_file and Path(location_file).name == NUGET_LOCKFILE
+    )
     hit, truncated = locate_package(
         self.repo_root,
         component,
         finding.get("installedVersion"),
         files,
         truncated=files_truncated,
+        location_file=location_file,
     )
     declared_gradle = hit is not None and hit.manager == "gradle" and ":" in hit.name
     if hit is not None and declared_gradle:
@@ -312,6 +321,7 @@ def _assess_manifest(
         and category == "dependency_scanning"
         and component
         and not declared_gradle
+        and not cited_nuget_lock
     ):
         self._progress(
             finding.get("id"), "Inspecting the resolved Gradle dependency tree"
@@ -344,6 +354,11 @@ def _assess_manifest(
         if hit.version and not finding.get("installedVersion"):
             finding["installedVersion"] = hit.version
         finding["dependencyPath"] = ["direct" if hit.direct else "transitive"]
+    elif cited_nuget_lock and component:
+        local_review_reason = _NUGET_LOCATION_UNRESOLVED.format(
+            component, location_file
+        )
+        evidence.append(local_review_reason)
     elif truncated:
         evidence.append(
             "Manifest search hit the file cap, so absence is not evidence of a false positive."
@@ -385,7 +400,7 @@ def _assess_manifest(
     ecosystem = hit.ecosystem if hit else None
     package_name = hit.name if hit else component
     if local_review_reason and component:
-        if Path(str(location_file or "")).suffix.lower() in {
+        if cited_nuget_lock or Path(str(location_file or "")).suffix.lower() in {
             ".csproj",
             ".fsproj",
             ".vbproj",

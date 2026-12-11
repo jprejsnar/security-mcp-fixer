@@ -24,8 +24,10 @@ _RAISE_PACKAGE_RELEASE_CATALOG_CONTAINS_NO_COMPARABLE_STABLE_RELEASES = (
 _RAISE_PROVIDE_A_RELEASE_REVIEW_FOR_THE_ACTUAL_PROJECT = (
     "Provide a release review for the actual project runtime"
 )
-_RAISE_CONFIRM_PUBLISHER_SUPPORT_AND_COMPATIBILITY_WITH_THE_ACTUAL = (
-    "Confirm publisher support and compatibility with the actual project runtime"
+_RAISE_RELEASE_SUPPORT_OR_RUNTIME = (
+    "For an eligible target set supported=true and use runtime_compatible=null when "
+    "unknown. List documented unsupported or runtime-incompatible versions in "
+    "excluded_releases instead of marking the selected target false."
 )
 _RAISE_EXCLUDED_RELEASES_MUST_BE_A_LIST = "excluded_releases must be a list"
 _RAISE_THE_ADVISORY_FIX_FLOOR_IS_NOT_COMPARABLE = (
@@ -250,9 +252,8 @@ def release_published_at(catalog: dict, target: str) -> str | None:
 def reviewed_selection(catalog: dict, floor: str, review: dict) -> dict:
     """Choose the newest release not excluded by documented support/runtime/fee evidence.
 
-    The top-level supported/runtime_compatible attestations describe the selected
-    target. When the review's exclusions leave no eligible release, there is no
-    target to attest, so an honest false or null is accepted and nothing is edited.
+    The top-level attestations describe the selected target. Unknown runtime
+    compatibility does not exclude it; an explicit incompatibility does.
     """
     if not isinstance(review, dict):
         raise ValueError(_RAISE_PROVIDE_A_RELEASE_REVIEW_FOR_THE_ACTUAL_PROJECT)
@@ -285,13 +286,12 @@ def reviewed_selection(catalog: dict, floor: str, review: dict) -> dict:
         for raw in catalog["versions"]
         if raw not in excluded and parse_version(raw) >= minimum
     ]
+    runtime_compatible = review.get("runtime_compatible")
     if candidates and (
         review.get("supported") is not True
-        or review.get("runtime_compatible") is not True
+        or (runtime_compatible is not None and runtime_compatible is not True)
     ):
-        raise ValueError(
-            _RAISE_CONFIRM_PUBLISHER_SUPPORT_AND_COMPATIBILITY_WITH_THE_ACTUAL
-        )
+        raise ValueError(_RAISE_RELEASE_SUPPORT_OR_RUNTIME)
     paid = [item for item in exclusions if item["reason"] == "paid"]
     return {
         "target": candidates[0] if candidates else None,

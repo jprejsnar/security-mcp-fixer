@@ -332,15 +332,21 @@ function Register-SelectedEditors {
 }
 
 function Close-EditorsForUpgrade {
-    $editorNames = @('Code', 'Cursor')
+    $editorNames = @('Code', 'Code - Insiders', 'Cursor')
     $sessionId = (Get-Process -Id $PID).SessionId
     $terminalProgram = 'vscode'
     $closeTimeoutSeconds = 30
+    $forceCloseAnswer = 'Y'
     if ($env:TERM_PROGRAM -eq $terminalProgram) {
         throw 'Run -RestartEditors from a standalone PowerShell window, not an editor terminal.'
     }
-    $editors = @(Get-Process -Name $editorNames -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle })
+
+    function Get-SessionEditors {
+        Get-Process -ErrorAction Stop |
+            Where-Object { $_.SessionId -eq $sessionId -and $_.ProcessName -in $editorNames }
+    }
+
+    $editors = @(Get-SessionEditors | Where-Object MainWindowHandle)
     $paths = @($editors | Select-Object -ExpandProperty Path -Unique)
     foreach ($path in $paths) {
         if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -352,11 +358,34 @@ function Close-EditorsForUpgrade {
             Write-Warning "Could not close $($editor.ProcessName) automatically. Close it normally now; the installer will wait."
         }
     }
-    $remaining = @(Get-Process -Name $editorNames -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq $sessionId })
+    $remaining = @(Get-SessionEditors)
     if ($remaining) {
-        Write-Host "Waiting up to $closeTimeoutSeconds seconds for VS Code and Cursor to exit. Save your work and close any remaining windows."
+        Write-Host "Waiting up to $closeTimeoutSeconds seconds for VS Code, VS Code Insiders, and Cursor to exit. Save your work and close any remaining windows."
+        try {
+            $remaining | Wait-Process -Timeout $closeTimeoutSeconds -ErrorAction Stop
+        }
+        catch [TimeoutException] {
+            Write-Warning 'The normal editor shutdown timed out.'
+        }
+    }
+    $remaining = @(Get-SessionEditors)
+    if ($remaining) {
+        foreach ($editor in $remaining) {
+            Write-Host "$($editor.ProcessName) (PID $($editor.Id))"
+        }
+        $answer = Read-Host 'Force-close the remaining editor processes listed above? Unsaved work may be lost [y/N]'
+        if ($answer -ne $forceCloseAnswer) {
+            throw 'Force-close declined. Close the remaining editors and retry the installer.'
+        }
+        foreach ($editor in $remaining) {
+            if (-not $editor.HasExited) {
+                Stop-Process -Id $editor.Id -Force -Confirm:$false -ErrorAction Stop
+            }
+        }
         $remaining | Wait-Process -Timeout $closeTimeoutSeconds -ErrorAction Stop
+        if (Get-SessionEditors) {
+            throw 'Editor processes are still running. Close them before retrying the installer.'
+        }
     }
     return $paths
 }

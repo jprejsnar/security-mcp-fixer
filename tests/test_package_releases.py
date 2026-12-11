@@ -25,6 +25,7 @@ _TEST_WAIT_SECONDS = 5
 _TEST_WORKER_COUNT = 2
 _MANUAL_REVIEW = "MANUAL_REVIEW"
 _RELEASE_REVIEW_REQUIRED = "RELEASE_REVIEW_REQUIRED"
+_RELEASE_SELECTION_TOOL = "select_package_version"
 _NPM_COMPACT_MEDIA_TYPE = "application/vnd.npm.install-v1+json"
 _CATALOG_TEST_LIMIT_BYTES = 1024
 
@@ -261,6 +262,21 @@ def test_missing_support_or_arbitrary_major_exclusions_are_rejected(changes):
             "1.0.1",
             review,
         )
+
+
+def test_unknown_runtime_does_not_exclude_newest_major():
+    """Only a known runtime incompatibility excludes the newest supported major."""
+    # Arrange
+    catalog = {
+        "source": "https://registry.example/releases",
+        "versions": ["3.0.0", "2.0.1"],
+    }
+
+    # Act
+    result = reviewed_selection(catalog, "2.0.1", _support(runtime_compatible=None))
+
+    # Assert
+    assert result["target"] == "3.0.0"
 
 
 def test_uncomparable_stable_release_never_silently_selects_an_older_version():
@@ -832,6 +848,27 @@ def test_new_release_cannot_inherit_an_older_targets_review(release_engine, capl
         engine._require_package_version(engine.state.findings[0]["proposedFix"])
 
 
+def test_rejected_release_review_tells_host_how_to_submit_unknown_runtime(
+    release_engine,
+):
+    """Return a self-contained correction without approving an invalid review."""
+    # Arrange
+    review = _support(runtime_compatible=False)
+
+    # Act
+    rejected = release_engine.select_package_version("one", review)
+    review["runtime_compatible"] = None
+    corrected = release_engine.select_package_version("one", review)
+
+    # Assert
+    assert rejected["status"] == _RELEASE_REVIEW_REQUIRED
+    assert rejected["eligible_for_auto_fix"] is False
+    assert rejected["next_tool"] == _RELEASE_SELECTION_TOOL
+    assert "null if unknown" in rejected["requirements"]
+    assert "sources (official HTTPS URLs), and assessment" in rejected["requirements"]
+    assert corrected["status"] == "VERSION_SELECTED"
+
+
 def test_selected_release_omits_saved_review_from_mcp_receipt(
     release_engine, monkeypatch
 ):
@@ -850,7 +887,6 @@ def test_selected_release_omits_saved_review_from_mcp_receipt(
     assert result["proposed_fix"]["target"] == review["target"]
     assert result["proposed_fix"]["files"] == stored["files"]
     assert result["manager_documentation"]
-    assert "no build_only" in result["message"]
     assert "Cite manager_documentation" in result["message"]
     assert "qualifiers" not in result["proposed_fix"]
     assert "release_selection" not in result["proposed_fix"]

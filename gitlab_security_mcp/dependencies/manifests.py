@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from io import StringIO
 from pathlib import Path
-from xml.etree.ElementTree import ParseError
+from xml.etree.ElementTree import Element, ParseError
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
@@ -988,20 +988,39 @@ def _nested_nuget(name: str) -> str:
     )
 
 
+NUGET_LOCKFILE = "packages.lock.json"
+NUGET_PROJECT_SUFFIXES = {".csproj", ".fsproj", ".vbproj"}
+NUGET_CENTRAL_MANIFEST = "Directory.Packages.props"
+_NUGET_PROJECT_ELEMENT = "Project"
+_NUGET_PROJECT_REFERENCE = "ProjectReference"
+_NUGET_INCLUDE_ATTRIBUTE = "Include"
+_NUGET_REFERENCE_ELEMENT = "PackageReference"
+_NUGET_VERSION_ATTRIBUTE = "Version"
+_NUGET_VERSION_OVERRIDE_ATTRIBUTE = "VersionOverride"
+_NUGET_CENTRAL_PROPERTY = "ManagePackageVersionsCentrally"
+_NUGET_AMBIGUOUS_DEPENDENT_LOCK = (
+    "Could not identify a unique project for dependent NuGet lockfile {}."
+)
+_MSBUILD_PROPERTY_GROUP = "PropertyGroup"
+_MSBUILD_CONDITION = "Condition"
+_MSBUILD_TRUE = "true"
+_NUGET_PROJECT_END = re.compile(r"</Project\s*>(?=\s*(?:<!--[\s\S]*?-->\s*)*\Z)")
+
+
 def locate_nuget(root: Path, name: str, files: list[Path]) -> PackageHit | None:
     """Locate a NuGet reference in project or central package metadata."""
     patterns = _nuget_pin_patterns(name)
     for path in files:
         if (
-            path.suffix.lower() not in {".csproj", ".fsproj", ".vbproj"}
-            and path.name != "Directory.Packages.props"
+            path.suffix.lower() not in NUGET_PROJECT_SUFFIXES
+            and path.name != NUGET_CENTRAL_MANIFEST
         ):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         match = _active_nuget_pin(text, patterns)
         if match is not None:
             found = match[2].strip()
-            lock = path.parent / "packages.lock.json"
+            lock = path.parent / NUGET_LOCKFILE
             return PackageHit(
                 ecosystem="NuGet",
                 manager="nuget",
@@ -1015,30 +1034,93 @@ def locate_nuget(root: Path, name: str, files: list[Path]) -> PackageHit | None:
     return None
 
 
+def nuget_lock_versions(lock: Path, name: str) -> list[tuple[str, str | None]]:
+    """Return each matching resolved entry, including unresolved entries."""
+    data = _read_json(lock)
+    return [
+        (dep_name, meta.get("resolved"))
+        for deps in ((data or {}).get("dependencies") or {}).values()
+        if isinstance(deps, dict)
+        for dep_name, meta in deps.items()
+        if dep_name.lower() == name.lower() and isinstance(meta, dict)
+    ]
+
+
+def nuget_lock_owner(root: Path, lock: Path) -> Path | None:
+    """Identify the sole in-checkout project beside a standard NuGet lockfile."""
+    projects = [
+        project
+        for project in lock.parent.iterdir()
+        if project.suffix.lower() in NUGET_PROJECT_SUFFIXES and project.is_file()
+    ]
+    owner = projects[0] if len(projects) == 1 else None
+    return owner if owner is not None and resolve_inside(root, owner) == owner else None
+
+
+def nuget_dependent_locks(root: Path, owner: Path, files: list[Path]) -> list[str]:
+    """Find existing lockfiles of projects that transitively reference the owner."""
+    referenced_by: dict[Path, set[Path]] = {}
+    for path in files:
+        if path.suffix.lower() not in NUGET_PROJECT_SUFFIXES or path.is_symlink():
+            continue
+        project = resolve_inside(root, path)
+        if project is None:
+            continue
+        try:
+            xml = parse_xml(_read(project))
+        except ParseError as exc:
+            raise ValueError(f"{project}: {exc}") from exc
+        for item in xml.iter():
+            if item.tag.rsplit("}", 1)[-1] != _NUGET_PROJECT_REFERENCE:
+                continue
+            include = item.get(_NUGET_INCLUDE_ATTRIBUTE)
+            if include:
+                reference = resolve_inside(
+                    root, project.parent / include.replace("\\", "/")
+                )
+                if reference is not None:
+                    referenced_by.setdefault(reference, set()).add(project)
+    pending = [owner]
+    seen = {owner}
+    locks = []
+    while pending:
+        for project in sorted(referenced_by.get(pending.pop(), ())):
+            if project in seen:
+                continue
+            seen.add(project)
+            pending.append(project)
+            lock = project.with_name(NUGET_LOCKFILE)
+            if lock.is_file() and resolve_inside(root, lock) == lock:
+                if nuget_lock_owner(root, lock) != project:
+                    raise ValueError(_NUGET_AMBIGUOUS_DEPENDENT_LOCK.format(lock))
+                locks.append(_rel(root, lock))
+    return sorted(locks)
+
+
 def locate_nuget_lock(root: Path, name: str, files: list[Path]) -> PackageHit | None:
     """Locate a resolved NuGet dependency in a packages.lock.json file."""
     for path in files:
-        if path.name != "packages.lock.json":
+        if path.name != NUGET_LOCKFILE:
             continue
-        data = _read_json(path)
-        if not data:
+        versions = nuget_lock_versions(path, name)
+        if not versions:
             continue
-        for deps in (data.get("dependencies") or {}).values():
-            if not isinstance(deps, dict):
-                continue
-            for dep_name, meta in deps.items():
-                if dep_name.lower() != name.lower() or not isinstance(meta, dict):
-                    continue
-                return PackageHit(
-                    ecosystem="NuGet",
-                    manager="nuget",
-                    name=dep_name,
-                    version=meta.get("resolved"),
-                    spec=None,
-                    manifest=None,
-                    lockfile=_rel(root, path),
-                    direct=False,
-                )
+        owner = nuget_lock_owner(root, path)
+        dep_name, resolved = versions[0]
+        hit = locate_nuget(root, dep_name, [owner]) if owner is not None else None
+        if hit is not None:
+            hit.version = resolved
+            return hit
+        return PackageHit(
+            ecosystem="NuGet",
+            manager="nuget",
+            name=dep_name,
+            version=resolved,
+            spec=None,
+            manifest=_rel(root, owner) if owner is not None else None,
+            lockfile=_rel(root, path),
+            direct=False,
+        )
     return None
 
 
@@ -1048,6 +1130,8 @@ def locate_package(
     hinted_version: str | None = None,
     files: list[Path] | None = None,
     truncated: bool | None = None,
+    *,
+    location_file: str | None = None,
 ) -> tuple[PackageHit | None, bool]:
     """Find one package in manifests and lockfiles.
 
@@ -1060,13 +1144,21 @@ def locate_package(
         files, truncated = iter_files(root)
     elif truncated is None:
         truncated = False
-    hit = (
-        locate_npm(root, name, hinted_version, files)
-        or locate_nuget(root, name, files)
-        or locate_nuget_lock(root, name, files)
-        or locate_maven(root, name, hinted_version, files)
-        or locate_gradle(root, name, files)
-    )
+    if location_file and Path(location_file).name == NUGET_LOCKFILE:
+        lock = resolve_inside(root, location_file)
+        hit = (
+            locate_nuget_lock(root, name, [lock])
+            if lock is not None and lock.is_file()
+            else None
+        )
+    else:
+        hit = (
+            locate_npm(root, name, hinted_version, files)
+            or locate_nuget(root, name, files)
+            or locate_nuget_lock(root, name, files)
+            or locate_maven(root, name, hinted_version, files)
+            or locate_gradle(root, name, files)
+        )
     search_truncated = bool(truncated)
     if hit is not None:
         hit.search_truncated = search_truncated
@@ -1631,7 +1723,8 @@ def _nuget_pin_patterns(package: str) -> tuple[re.Pattern[str], ...]:
     """Match supported NuGet declarations in discovery and update order."""
     return (
         re.compile(
-            rf'(<PackageReference\s+Include="{re.escape(package)}"\s+Version=")([^"]+)(")',
+            rf'(<PackageReference\s+Include="{re.escape(package)}"'
+            rf'\s+(?:{_NUGET_VERSION_ATTRIBUTE}|{_NUGET_VERSION_OVERRIDE_ATTRIBUTE})=")([^"]+)(")',
             re.IGNORECASE,
         ),
         re.compile(_nested_nuget(package), re.IGNORECASE),
@@ -1686,44 +1779,93 @@ def _nuget_pin_comment_prefix(
 _NUGET_ID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
 
 
+def _nuget_central_setting(project: Element) -> str | None:
+    """Read an unconditional project-level setting without evaluating MSBuild."""
+    settings = (
+        (prop.text or "").strip().casefold()
+        for group in project
+        if group.tag.rsplit("}", 1)[-1] == _MSBUILD_PROPERTY_GROUP
+        and group.get(_MSBUILD_CONDITION) is None
+        for prop in group
+        if prop.tag.rsplit("}", 1)[-1] == _NUGET_CENTRAL_PROPERTY
+        and prop.get(_MSBUILD_CONDITION) is None
+    )
+    return next(reversed(list(settings)), None)
+
+
+def _nuget_version_attribute(root: Path, path: Path, project: Element) -> str:
+    """Use a project-scoped override instead of changing a shared central pin."""
+    setting = _nuget_central_setting(project)
+    if setting is None:
+        for parent in path.parents:
+            if not parent.is_relative_to(root):
+                break
+            props = parent / NUGET_CENTRAL_MANIFEST
+            if props.is_file():
+                central = _destination(root, str(props))
+                try:
+                    setting = _nuget_central_setting(parse_xml(_read(central)))
+                except ParseError as exc:
+                    raise ValueError(f"{central}: {exc}") from exc
+                break
+    return (
+        _NUGET_VERSION_OVERRIDE_ATTRIBUTE
+        if setting == _MSBUILD_TRUE
+        else _NUGET_VERSION_ATTRIBUTE
+    )
+
+
 def add_nuget_reference(
     root: Path,
+    manifest: str,
     package: str,
     version: str,
-    files: list[Path] | None = None,
     *,
     pin_note: str | None = None,
-) -> str | None:
-    """Add a direct PackageReference when the repo has exactly one project."""
+) -> bool:
+    """Add an unconditional direct reference to the planned NuGet project."""
     # Both values land inside an XML attribute, so they are checked rather
     # than escaped: a valid NuGet id or version never needs escaping.
     if not _NUGET_ID.fullmatch(package) or not re.fullmatch(
         r"[0-9A-Za-z.+-]{1,64}", version
     ):
-        return None
-    if files is None:
-        files, _truncated = iter_files(root)
-    projects = [path for path in files if path.suffix.lower() == ".csproj"]
-    if len(projects) != 1:
-        return None
-    path = projects[0]
+        return False
+    path = _destination(root, manifest)
+    if path.suffix.lower() not in NUGET_PROJECT_SUFFIXES:
+        return False
     text = _read(path)
+    try:
+        project = parse_xml(text)
+    except ParseError as exc:
+        raise ValueError(f"{manifest}: {exc}") from exc
+    if project.tag.rsplit("}", 1)[-1] != _NUGET_PROJECT_ELEMENT or any(
+        element.tag.rsplit("}", 1)[-1] == _NUGET_REFERENCE_ELEMENT
+        and element.get("Include", "").casefold() == package.casefold()
+        for element in project.iter()
+    ):
+        return False
+    end = _NUGET_PROJECT_END.search(text)
+    if end is None:
+        return False
     newline = "\r\n" if "\r\n" in text else "\n"
-    reference = f'<PackageReference Include="{package}" Version="{version}" />'
-    updated, count = re.subn(
-        r"^([ \t]*)</ItemGroup>",
-        lambda match: (
-            (f"{match[1]}  <!-- {pin_note} -->{newline}" if pin_note else "")
-            + f"{match[1]}  {reference}{newline}{match[1]}</ItemGroup>"
-        ),
-        text,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    if count != 1:
-        return None
+    attribute = _nuget_version_attribute(root.resolve(), path, project)
+    reference = f'<PackageReference Include="{package}" {attribute}="{version}" />'
+    position = end.start()
+    line_start = text.rfind("\n", 0, position) + 1
+    indent = text[line_start:position]
+    if indent.strip():
+        indent = ""
+        insertion = newline
+    else:
+        position = line_start
+        insertion = ""
+    insertion += f"{indent}  <ItemGroup>{newline}"
+    if pin_note:
+        insertion += f"{indent}    <!-- {pin_note} -->{newline}"
+    insertion += f"{indent}    {reference}{newline}{indent}  </ItemGroup>{newline}"
+    updated = text[:position] + insertion + text[position:]
     _write(path, updated)
-    return _rel(root, path)
+    return True
 
 
 def add_java_override(

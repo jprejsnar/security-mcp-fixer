@@ -53,8 +53,19 @@ reports. The host AI reads code and performs only human-selected source fixes.
 The human approves package and source selections through native Windows dialogs
 or the host elicitation form.
 
+For source findings verified as false positives, the AI keeps a clear existing
+justification or writes a short, plain-language explanation grounded in the
+code. The explanation shown for approval is the comment sent through GitLab
+GraphQL. The detailed review and supporting evidence stay in the local report.
+Confirmed or uncertain findings are not eligible for false-positive dismissal.
+
 For multi-checkout use, pass `repo_root` to tools when more than one checkout is
 active. The server keys run state and progress by the resolved checkout path.
+When two IDE windows target the same checkout, the run owner keeps its lock
+through final report and archive publication. Overlapping audit submissions
+and workflow advances return a busy response instead of queueing. Shared
+diagnostics file locks have bounded waits, and editor progress delivery does
+not block command output readers.
 
 ## Workflow
 
@@ -80,7 +91,7 @@ flowchart TD
 |---|---|---|
 | **1. Pre-checks** | Verifies Git safety, the checkout, the configured branch, and required tools before any remediation starts. Creates or reuses today's `security-fixes-YYYY-MM-DD` branch when appropriate. | Server performs checks and branch preparation. A dirty or unsafe worktree blocks edits until it is resolved. |
 | **2. Download findings** | Retrieves active GitLab vulnerability findings, normalizes them, and separates package findings from source/config findings. | Server reads GitLab and retains full finding records locally. The human or host does not invent findings. |
-| **3. Package updates** | Shows eligible updates for unchecked approval after exact-target review. If Windows needs more review evidence, it opens a shortlist first. | Host reviews requested targets. Human approves reviewed updates. Server edits, resolves dependencies, and validates the approved batch without running unit or integration tests. |
+| **3. Package updates** | Shows eligible updates for unchecked approval after exact-target review. If Windows needs more review evidence, it opens a shortlist first. | Host follows `version_selection_tool` when present, then reviews the selected targets. Human approves reviewed updates. Server edits, resolves dependencies, and validates the approved batch without running unit or integration tests. A GitLab-cited NuGet lockfile scopes the edit to its owning project; ambiguous ownership blocks the edit. The restore must resolve the approved version in that lockfile. |
 | **4. False-positive review** | Groups candidate false positives and asks for independent, evidence-backed approval. | Human checks only findings to dismiss. Server submits only checked entries and verifies persisted GitLab `DISMISSED` / `FALSE_POSITIVE` state. |
 | **5. Source and config fixes** | Shows unchecked GitLab source/config findings after package and false-positive work. | Human selects findings. Host AI applies selected source patches. Server records outcomes, validation, and unresolved work. |
 | **6. Optional deep-dive audit** | Asks Yes/No before scanning additional source. A Yes run generates a coverage-checked report, then an unchecked finding-fix form. | Human consents and selects audit fixes. Host AI supplies reproduced defects and tests/checks. Server keeps report and coverage evidence. |
@@ -90,10 +101,25 @@ A job is not complete until its result receipt is saved. Canceling a selection
 does not imply consent, but it permits the workflow to continue to the next job
 unless that job is blocked by a real prerequisite.
 
-Package findings require exact-target compatibility, runtime, license, and
-manager evidence. Major updates require caller/API review. Unit and integration
-tests are not substituted for package build and resolution validation. Source
-findings require a cited source window and an explicit host review.
+The command runner allows a project-targeted NuGet restore only for an
+absolute project path inside the checkout, without extra restore options.
+For projects with Central Package Management enabled in the project or its
+nearest `Directory.Packages.props`, a new transitive pin uses a project-local
+`VersionOverride` rather than changing the shared file.
+The update plan also lists existing lockfiles of projects that depend on the
+owner through literal project references. Those lockfiles are refreshed before
+locked validation, without running tests.
+
+The newest eligible stable release is preferred, including major updates.
+Known framework/runtime incompatibility, required source or test edits, and
+licensing restrictions block an automatic package update. Unknown compatibility
+does not: the update can reach human approval as a build-only trial. Exact-target
+release, manager, and license review still apply. Release review responses include
+the evidence fields and explain how to disclose unknown runtime compatibility.
+Approved updates must pass
+production build and exact-version resolution checks; those checks do not prove
+runtime or test compatibility. Source findings require a cited source window and
+an explicit host review.
 
 ## Native Windows selection
 
@@ -104,11 +130,17 @@ Selection handoffs are in
 
 Every checkbox starts unchecked, and the dialogs have no selection deadline.
 If Job 3 starts with a shortlist, submitting it authorizes no edits. The host
-waits on the returned `next_tool` and receives the missing reviews for just
-those choices in the same turn. It then submits those reviews to open final
-approval; no chat message is needed between dialogs. Canceling or leaving the
-shortlist empty moves on to false-positive review without package edits. The
-host can also defer the shortlist if it cannot complete the reviews.
+waits on the returned `next_tool` and receives evidence requests for just those
+choices in the same turn. The host reviews upstream release and license
+documentation for each exact target and reports known blockers. Missing
+runtime or caller evidence is disclosed before approval rather than treated
+as a blocker, even for a major or transitive update.
+
+The submitted reviews open final approval without authorizing edits. Canceling
+or leaving the shortlist empty moves on to false-positive review without
+package edits. If the entire package job cannot proceed, `complete_security_run`
+requires `package_deferral_reason` with `defer_package_updates=true` and records
+the blocker in the unresolved report.
 
 Final approval shows the reviewed risks before authorizing server-owned package
 or configuration work. Source fixes remain for the host AI. Native startup
@@ -205,14 +237,17 @@ Requirements:
 
 Extract `security-mcp-fixer_<UTC timestamp>_<version>.zip` and follow
 [`installer.txt`](installer.txt) from the extracted folder. Finish active MCP
-runs and close Grok Build manually. Run this from a standalone PowerShell 7
-window. `-RestartEditors` closes VS Code and Cursor normally and reopens them
-after the upgrade. If the automatic close is declined, close the editor
-yourself while the installer waits. Omit the option if both editors are
-already closed.
+runs and close standalone Grok Build terminal sessions manually. Run step 2
+from a standalone PowerShell 7 window; the ZIP's instructions contain the
+exact wheel filename. `-RestartEditors` first attempts a normal close of VS
+Code, VS Code Insiders, and Cursor, including Cursor-hosted Grok Build. If
+editor processes remain in your Windows session, it asks before force-closing
+them. Save your work first; declining stops the upgrade. The installer reopens
+editors that had windows after a successful upgrade. Omit the option if the
+editors are already closed.
 
 ```powershell
-.\Install-GitLabSecurityMcp.ps1 -WheelPath (Get-Item .\gitlab_security_mcp-*.whl).FullName -ConfigureEditors -RestartEditors
+.\Install-GitLabSecurityMcp.ps1 -WheelPath ".\gitlab_security_mcp-<version>-py3-none-any.whl" -ConfigureEditors -RestartEditors
 ```
 
 The installer checks prerequisites, pip dependencies, launcher locks, and editor
@@ -458,7 +493,7 @@ The test suite uses pytest parallelism and Python 3.15.2.
 | No package/source form appears | Verify native Windows desktop availability and MCP host form support. Inspect `server.log` for dialog startup or pipe errors. |
 | Dialog opens on another monitor | Inspect `Approval window pid=... reported diagnostics`; the server falls back to the active monitor. |
 | Dialog process fails | Use the process ID and exit code in `server.log`. No selection is authorized when startup or response parsing fails. |
-| Package review is required | Supply exact-target, runtime, compatibility, license, and manager evidence in `package_reviews`. |
+| Package review is required | Supply exact-target release, license, and manager evidence in `package_reviews`; report known blockers and disclose compatibility unknowns. |
 | `SOURCE_REVIEW_REQUIRED` | Call `verify_security_finding` and submit a cited source review. |
 | False-positive remains unchanged | Compare local evidence with independent GitLab read-back for `DISMISSED` / `FALSE_POSITIVE`. |
 | NVD returns 429/503 or times out | Review pacing and retry spans. Do not bypass rate limits or infer safety. |

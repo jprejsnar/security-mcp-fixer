@@ -55,7 +55,6 @@ _MAJOR_UPDATE_WARNING = (
     "Do not keep or merge the update unless both builds succeed and every unit "
     "test passes. Automated package validation does not run those tests."
 )
-_MAJOR_UPDATE_REVIEW = "API/caller compatibility review is still required."
 
 
 def _checkbox_model(name: str, candidates: list[dict], text) -> type[BaseModel]:
@@ -209,10 +208,7 @@ def _fix_choice_text(item: dict) -> tuple[str, str]:
         )
         if major:
             title = f"{_MAJOR_UPDATE_WARNING_LABEL} | {title}"
-            facts[:0] = [
-                f"{_MAJOR_UPDATE_WARNING_LABEL}: {_MAJOR_UPDATE_WARNING}",
-                _MAJOR_UPDATE_REVIEW,
-            ]
+            facts.insert(0, f"{_MAJOR_UPDATE_WARNING_LABEL}: {_MAJOR_UPDATE_WARNING}")
         facts.extend(
             [
                 f"Package: {plan['package']} ({plan.get('ecosystem') or 'unknown ecosystem'})",

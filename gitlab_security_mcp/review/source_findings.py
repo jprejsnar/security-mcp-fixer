@@ -64,6 +64,19 @@ _RAISE_AI_SOURCE_REVIEW_EXCEEDED_ITS_COMPLETE_FILE_EVIDENCE = (
 
 _MIN_AUDIT_SENTENCE = 24
 _MAX_APPROVAL_REASON = 400
+FALSE_POSITIVE_REASON_GUIDANCE = (
+    "Read the finding and the cited code; trace the caller and input. When the "
+    "rule or its conditions are unclear, consult primary sources such as the "
+    "scanner's rule documentation, the vendor advisory, or NVD. Only use "
+    "FALSE_POSITIVE when the reviewed evidence rules out the reported behavior. "
+    "Otherwise use CONFIRMED_VULNERABILITY or MANUAL_REVIEW as supported. "
+    "For a false positive, keep an already clear justification; otherwise write "
+    f"2–3 plain, professional sentences (at most {_MAX_APPROVAL_REASON} characters) "
+    "that identify what the code does and why the reported issue does not apply. "
+    "Do not add recommendations, severity, jargon, generic assurances, or new claims. "
+    "The reason is the GitLab comment after human approval; put the detailed "
+    "trace and supporting evidence in the other review fields."
+)
 _MAX_REVIEWED_SOURCE_FILES = 100
 _MAX_CITED_TEXT = 2000
 _MAX_CONTEXT_LINE_TEXT = 1000
@@ -210,7 +223,7 @@ class SourceReview(BaseModel):
     decision: Literal["FALSE_POSITIVE", "CONFIRMED_VULNERABILITY", "MANUAL_REVIEW"]
     reason: str = Field(
         min_length=1,
-        description=f"Concise everyday explanation of the verdict. False-positive reasons must be at most {_MAX_APPROVAL_REASON} characters.",
+        description="Verdict explanation; for false positives, the GitLab comment.",
     )
     input_origin: str = Field(min_length=1)
     finding_analysis: str = Field(
@@ -317,11 +330,8 @@ def pending_source_reviews(findings: list[dict], decisions: dict[str, dict]) -> 
         "action": (
             "Call verify_security_finding for every listed ID. This list does "
             "not include the cited lines. verify_security_finding returns "
-            f"{_CITED_WINDOW_BODY} source_review.reason "
-            "is the text a non-developer sees: at most 2 sentences and 400 "
-            "characters, saying what was flagged and what the review established. "
-            "Put the trace in input_origin, finding_analysis, "
-            "reachability_analysis, and reviewed_files. Then complete_security_run."
+            f"{_CITED_WINDOW_BODY} {FALSE_POSITIVE_REASON_GUIDANCE} "
+            "Then complete_security_run."
         )
         if count
         else None,
@@ -522,9 +532,9 @@ def assessment_false_positive_comment(finding: dict, assessment: dict) -> str:
 def audit_false_positive_comment(
     finding: dict, review: dict, documentation: list[dict]
 ) -> str:
-    """Build the audit comment from the source review and retrieved record pages.
+    """Build the local audit narrative from the review and retrieved record pages.
 
-    The comment is what a reviewer and GitLab retain. It keeps the host analysis
+    The report retains the host analysis
     and states whether each CVE or CWE page GitLab named was available.
     """
     location = finding.get("location") or {}

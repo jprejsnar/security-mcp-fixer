@@ -222,6 +222,7 @@ _LOG_BRANCH_KEPT = "Kept security branch %s because Git reports unmerged work on
 
 _owned: dict[Path, tuple[int, Path]] = {}
 _owned_lock = threading.Lock()
+OWNER_MANAGED = "owner_managed"
 
 
 def _resume_directory(root: Path) -> Path:
@@ -620,13 +621,22 @@ def _resumed_audit(root: Path, saved: dict, current_job: int) -> dict:
 
 def resume_run(engine: Engine) -> dict[str, Any]:
     """Continue an interrupted run at the job it was in."""
+    with engine._tool_access():
+        return _resume_run_locked(engine)
+
+
+def _resume_run_locked(engine: Engine) -> dict[str, Any]:
+    """Read the recovery checkpoint only after taking checkout ownership."""
     root = engine.repo_root.resolve()
-    checkpoint = _read_checkpoint(root)
-    if checkpoint is None:
-        logger.info(_LOG_NO_CHECKPOINT, root, "resume")
+    if owns_run(root):
         return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
     if blocker := claim_run(root, engine.git):
         return blocker
+    checkpoint = _read_checkpoint(root)
+    if checkpoint is None:
+        logger.info(_LOG_NO_CHECKPOINT, root, "resume")
+        release_run(root)
+        return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
     try:
         saved_git = checkpoint["git"]
         if not saved_git.get("restorable"):
@@ -655,6 +665,7 @@ def resume_run(engine: Engine) -> dict[str, Any]:
                     if key in known and key != "server_version"
                 }
             )
+            state.workflow[OWNER_MANAGED] = True
             number, label = _job(checkpoint)
             state.software_audit = _resumed_audit(root, state.software_audit, number)
             jobs = state.workflow.get("jobs") or []
@@ -698,10 +709,22 @@ def resume_run(engine: Engine) -> dict[str, Any]:
 
 def abort_run(engine: Engine) -> dict[str, Any]:
     """Stash the interrupted run's edits, return to main, and reset the run."""
+    with engine._tool_access():
+        return _abort_run_locked(engine)
+
+
+def _abort_run_locked(engine: Engine) -> dict[str, Any]:
+    """Do not touch the worktree without a checkpoint read under ownership."""
     root = engine.repo_root.resolve()
-    checkpoint = _read_checkpoint(root)
+    if owns_run(root):
+        return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
     if blocker := claim_run(root, engine.git):
         return blocker
+    checkpoint = _read_checkpoint(root)
+    if checkpoint is None:
+        logger.info(_LOG_NO_CHECKPOINT, root, "abort")
+        release_run(root)
+        return {"status": "NO_INTERRUPTED_RUN", "repo_root": str(root)}
     try:
         operation = engine.git.in_progress_operation()
         if operation:
@@ -739,11 +762,11 @@ def abort_run(engine: Engine) -> dict[str, Any]:
             "repo_root": str(root),
             "reason": str(exc),
         }
-    release_run(root)
     message = _ABORTED_MESSAGE.format(branch=branch or _MAIN_BRANCH)
     if stash:
         message += _STASHED_MESSAGE.format(stash=stash)
     _publish(engine, JOB_PRECHECKS, "Prior run aborted", message, _JOB_FINISHED)
+    release_run(root)
     logger.info(_LOG_ABORTED, root, stash, deleted)
     return {
         "status": "PRIOR_RUN_ABORTED",
@@ -772,9 +795,11 @@ def refusal_next_tool(status: str, reason: str) -> str | None:
 def start(engine: Engine) -> None:
     """Create one sequential run; disk receipts are never loaded as permission."""
     with engine._lock:
-        if owns_run(engine.repo_root):
+        owned = owns_run(engine.repo_root)
+        if owned:
             clear_checkpoint(engine.repo_root)
         engine.state.workflow = {
+            **({OWNER_MANAGED: True} if owned else {}),
             "current": JOB_PRECHECKS,
             "jobs": [
                 {
@@ -810,8 +835,14 @@ def activity(engine: Engine, message: str, *, status: str = _JOB_RUNNING) -> Non
     )
 
 
-def advance(engine: Engine, *, status: str = _JOB_FINISHED, message: str = "") -> None:
-    """Finish exactly one job and checkpoint its successor or release ownership."""
+def advance(
+    engine: Engine,
+    *,
+    status: str = _JOB_FINISHED,
+    message: str = "",
+    release_owner: bool = True,
+) -> None:
+    """Finish one job; the report caller can retain ownership through archiving."""
     with engine._lock:
         workflow = engine.state.workflow
         workflow["jobs"][workflow["current"] - 1].update(status=status, message=message)
@@ -819,12 +850,14 @@ def advance(engine: Engine, *, status: str = _JOB_FINISHED, message: str = "") -
             workflow["current"] += 1
             workflow["jobs"][workflow["current"] - 1]["status"] = _JOB_RUNNING
         engine._remember()
-        if workflow["jobs"][-1]["status"] in {_JOB_RUNNING, _JOB_PENDING}:
+        pending = workflow["jobs"][-1]["status"] in {_JOB_RUNNING, _JOB_PENDING}
+        if pending:
             write_checkpoint(engine)
-        else:
+        elif release_owner:
             clear_checkpoint(engine.repo_root)
-            release_run(engine.repo_root)
         activity(engine, message or _NEXT_JOB_MESSAGE)
+        if release_owner and not pending:
+            release_run(engine.repo_root)
 
 
 def require(engine: Engine, *numbers: int) -> dict | None:
@@ -837,7 +870,7 @@ def require(engine: Engine, *numbers: int) -> dict | None:
     next_tool = (
         _PRECHECK_NEXT_TOOL.get(engine.state.status, _DEFAULT_NEXT_TOOL)
         if current == JOB_PRECHECKS
-        else _DEFAULT_NEXT_TOOL
+        else _NEXT_TOOL.get(current, _DEFAULT_NEXT_TOOL)
     )
     return {
         "status": _JOB_ORDER_STATUS,

@@ -79,6 +79,7 @@ def false_positive_candidates(self) -> dict:
             )
         else:
             description = reason.strip()
+            comment = reason
             source_review = finding.get("sourceReview")
             resolution = finding.get("mainBranchResolution")
             if resolution:
@@ -90,6 +91,9 @@ def false_positive_candidates(self) -> dict:
                 )
             elif isinstance(source_review, dict):
                 description = source_review["reason"].strip()
+                comment = description
+            else:
+                comment = assessment_false_positive_comment(finding, assessment)
             candidates.append(
                 {
                     "id": finding["id"],
@@ -98,12 +102,7 @@ def false_positive_candidates(self) -> dict:
                     "title": finding.get("title"),
                     "location": finding.get("location") or {},
                     "description": description,
-                    "reason": finding.get("falsePositiveAudit")
-                    or (
-                        reason
-                        if resolution
-                        else assessment_false_positive_comment(finding, assessment)
-                    ),
+                    "reason": comment,
                     "assessment": deepcopy(assessment),
                     "source_review": deepcopy(finding.get("sourceReview")),
                     **(

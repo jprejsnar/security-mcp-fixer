@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from gitlab_security_mcp.dependencies.manifests import NUGET_PROJECT_SUFFIXES
 from gitlab_security_mcp.util import (
     PROGRESS_PUBLISH_FAILURES,
     atomic_write_text,
@@ -35,6 +36,7 @@ from gitlab_security_mcp.util import (
     utc_now_iso,
 )
 
+DOTNET_RESTORE = "restore"
 _RAISE_REFUSING_TO_RUN_AN_EMPTY_COMMAND = "Refusing to run an empty command"
 _RAISE_REFUSING_COMMAND_ARGUMENTS_THAT_CONTAIN_SHELL_METACHARACTERS = (
     "Refusing command arguments that contain shell metacharacters"
@@ -424,8 +426,8 @@ _EXACT_ARGUMENTS: dict[str, frozenset[tuple[str, ...]]] = {
     "dotnet": frozenset(
         {
             ("--version",),
-            ("restore",),
-            ("restore", "--locked-mode"),
+            (DOTNET_RESTORE,),
+            (DOTNET_RESTORE, "--locked-mode"),
             ("format", "--verify-no-changes", "--no-restore"),
             ("build", "--configuration", "Release", "--nologo"),
         }
@@ -499,9 +501,18 @@ def _yarn_ok(args: list[str]) -> bool:
     return False
 
 
-def _dotnet_ok(args: list[str]) -> bool:
-    """Allow SDK probes, restores, and Release production builds."""
-    return _exact("dotnet", args)
+def _dotnet_ok(args: list[str], repo_root: Path) -> bool:
+    """Allow fixed SDK commands and restore of one project inside the checkout."""
+    if _exact("dotnet", args):
+        return True
+    if len(args) != 2 or args[0] != DOTNET_RESTORE:
+        return False
+    project = Path(args[1])
+    return (
+        project.is_absolute()
+        and project.suffix.lower() in NUGET_PROJECT_SUFFIXES
+        and _inside_repo(args[1], repo_root)
+    )
 
 
 def _maven_ok(args: list[str]) -> bool:
@@ -554,7 +565,7 @@ _CHECKERS = {
     "npm": lambda args, _root: _npm_ok(args),
     "pnpm": lambda args, _root: _pnpm_ok(args),
     "yarn": lambda args, _root: _yarn_ok(args),
-    "dotnet": lambda args, _root: _dotnet_ok(args),
+    "dotnet": _dotnet_ok,
     "mvn": lambda args, _root: _maven_ok(args),
     "mvnw": lambda args, _root: _maven_ok(args),
     "gradle": lambda args, _root: _gradle_ok(args),

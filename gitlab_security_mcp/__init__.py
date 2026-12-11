@@ -1,3 +1,3 @@
 """Local-only GitLab security remediation MCP server."""
 
-__version__ = "1.0.126"
+__version__ = "1.0.132"

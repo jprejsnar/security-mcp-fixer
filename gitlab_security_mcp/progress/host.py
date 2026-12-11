@@ -9,12 +9,19 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
+if TYPE_CHECKING:
+    from gitlab_security_mcp.engine import Engine
+
 _AUDIT_REVIEW_TOOL = "choose_software_audit_action"
+_FINALIZING_CHECKOUTS: ContextVar[dict[Path, Engine] | None] = ContextVar(
+    "finalizing_checkouts", default=None
+)
 _SUMMARY_PROGRESS_BY_TOOL = {
     "run_prechecks": {"PRECHECK_PASSED"},
     "pull_main_twice": {"PULLS_SUCCEEDED"},
@@ -226,6 +233,30 @@ def _publish_extension_reload_notice(root: Path) -> None:
 
 
 async def _progress_middleware(
+    context: ServerRequestContext, call_next: CallNext
+) -> HandlerResult:
+    """Keep checkout ownership until the final middleware record is archived."""
+    from gitlab_security_mcp import workflow
+
+    finalizing: dict[Path, Engine] = {}
+    token = _FINALIZING_CHECKOUTS.set(finalizing)
+    try:
+        return await _deliver_progress(context, call_next)
+    finally:
+        _FINALIZING_CHECKOUTS.reset(token)
+        for root, engine in finalizing.items():
+            try:
+                archive = engine.state.workflow.get("final_result", {}).get(
+                    "log_archive", {}
+                )
+                if archive.get("status") in {"ARCHIVED", "NO_LOGS"}:
+                    workflow.clear_checkpoint(root)
+                    workflow.release_run(root)
+            finally:
+                engine._report_finalizing.clear()
+
+
+async def _deliver_progress(
     context: ServerRequestContext[Any, Any], call_next: CallNext
 ) -> HandlerResult:
     """Deliver live text bars to the active MCP request without crossing checkouts."""
@@ -259,7 +290,8 @@ async def _progress_middleware(
         )
         return recovery
     arguments = params.get("arguments")
-    root = arguments.get("repo_root") if isinstance(arguments, dict) else None
+    raw_root = arguments.get("repo_root") if isinstance(arguments, dict) else None
+    root = raw_root if isinstance(raw_root, str) and raw_root else None
     with mcp_server._progress_console_lock:
         mcp_server._progress_calls += 1
         name = (getattr(context, "params", None) or {}).get("name")
@@ -272,6 +304,8 @@ async def _progress_middleware(
         }:
             mcp_server._progress_console_enabled = True
     loop = mcp_server.asyncio.get_running_loop()
+    editor_io = asyncio.Lock()
+    editor_root: Path | None = None
     messages: asyncio.Queue[str] = mcp_server.asyncio.Queue(
         maxsize=mcp_server._MAX_QUEUED_PROGRESS_MESSAGES
     )
@@ -288,29 +322,29 @@ async def _progress_middleware(
         """Resolve registered checkouts without constructing an engine for UI output."""
         from gitlab_security_mcp import server as mcp_server
 
+        nonlocal editor_root
+        if editor_root is None and root:
+            editor_root = mcp_server.Path(root).expanduser().resolve()
         with mcp_server._registry_lock:
             selected = (
-                mcp_server._engines.get(mcp_server.Path(root).expanduser().resolve())
-                if root
+                mcp_server._engines.get(editor_root)
+                if editor_root is not None
                 else next(iter(mcp_server._engines.values()))
                 if len(mcp_server._engines) == 1
                 else None
             )
         if selected is not None and name != "get_run_status":
+            editor_root = selected.repo_root
+            if selected.state.workflow.get(
+                mcp_server.workflow.OWNER_MANAGED
+            ) and not mcp_server.workflow.owns_run(selected.repo_root):
+                return
             mcp_server._editor_progress(
                 selected.repo_root, editor_task, str(name), text, status=status
             )
             if status == "RUNNING":
                 if not mcp_server._publish_audit_activity(selected):
                     mcp_server.workflow.activity(selected, text)
-        elif root and name == mcp_server._TOOL_RUN_PRECHECKS:
-            mcp_server._editor_progress(
-                mcp_server.Path(root).expanduser().resolve(),
-                editor_task,
-                f"Job {mcp_server.JOB_PRECHECKS}/{mcp_server.JOB_COUNT}: Pre-checks",
-                text,
-                status=status,
-            )
 
     def enqueue(text: str) -> None:
         """Keep the most recent updates if a client consumes notifications slowly."""
@@ -327,26 +361,31 @@ async def _progress_middleware(
         messages.put_nowait(text)
 
     def publish(text: str) -> None:
-        """Schedule updates from either command reader thread onto the MCP loop."""
-        from gitlab_security_mcp import server as mcp_server
-
-        nonlocal latest
+        """Return promptly from a command reader, including during disk or console I/O."""
         if finished.is_set():
             return
         text = str(text)[: mcp_server._MAX_PROGRESS_TEXT]
-        latest = text
-        editor_update(text)
-        console = mcp_server._console_for_progress()
-        if console is not None:
-            console.write(text)
         try:
             loop.call_soon_threadsafe(enqueue, text)
         except RuntimeError as exc:
             mcp_server.logger.warning(
-                mcp_server._LOG_PROGRESS_LOOP_CLOSED,
-                exc,
-                exc_info=True,
+                mcp_server._LOG_PROGRESS_LOOP_CLOSED, exc, exc_info=True
             )
+
+    async def emit(text: str) -> None:
+        """Update slow editor sinks off the event loop and off the pipe readers."""
+        nonlocal latest
+        latest = text
+
+        def write() -> None:
+            """Keep the editor and console updates in one worker operation."""
+            editor_update(text)
+            console = mcp_server._console_for_progress()
+            if console is not None:
+                console.write(text)
+
+        async with editor_io:
+            await mcp_server._report_worker(write)
 
     async def deliver() -> None:
         """Send monotonic notification sequence numbers with count-based text bars."""
@@ -356,6 +395,7 @@ async def _progress_middleware(
         while True:
             text = await messages.get()
             try:
+                await emit(text)
                 sequence += 1
                 await context.session.report_progress(sequence, None, text)
                 if progress_requested:
@@ -376,12 +416,15 @@ async def _progress_middleware(
 
         while True:
             await mcp_server.asyncio.sleep(mcp_server._BACKGROUND_HEARTBEAT_SECONDS)
-            editor_update(latest)
+            async with editor_io:
+                await mcp_server._report_worker(editor_update, latest)
 
     ticker = mcp_server.asyncio.create_task(pulse())
     terminal = True
     tool_outcome = _FAILED_PROGRESS_STATUS
     result = None
+    payload = None
+    status = None
     try:
         result = await call_next(context)
         if (
@@ -456,7 +499,6 @@ async def _progress_middleware(
         ticker.cancel()
         with mcp_server.contextlib.suppress(mcp_server.asyncio.CancelledError):
             await ticker
-        editor_update(latest, tool_outcome)
         mcp_server.progress_sink.reset(token)
         try:
             async with mcp_server.asyncio.timeout(
@@ -474,6 +516,17 @@ async def _progress_middleware(
             sender.cancel()
             with mcp_server.contextlib.suppress(mcp_server.asyncio.CancelledError):
                 await sender
+            if status not in (
+                mcp_server.workflow.RUN_ACTIVE_ELSEWHERE,
+                mcp_server.workflow.RUN_OWNER_LOCK_ERROR,
+            ):
+                if (
+                    status == _COMPLETED_WORKFLOW_STATUS
+                    and isinstance(summary := payload.get("message"), str)
+                    and summary
+                ):
+                    latest = summary
+                await asyncio.to_thread(editor_update, latest, tool_outcome)
             console = mcp_server._finish_progress_call(terminal)
             if console is not None:
                 await mcp_server.asyncio.to_thread(console.close)
@@ -542,14 +595,16 @@ async def _progress_middleware(
             and isinstance(archive, dict)
             and archive.get("status") == mcp_server._ARCHIVED_LOG_STATUS
         ):
-            refreshed = await mcp_server.asyncio.to_thread(
+            refreshed = await mcp_server._report_worker(
                 mcp_server._refresh_final_tool_archive,
                 root,
                 archive,
             )
             payload["log_archive"] = refreshed
             if refreshed.get("status") == mcp_server._STATUS_ERROR:
-                editor_update(latest, _FAILED_PROGRESS_STATUS)
+                await mcp_server._report_worker(
+                    editor_update, latest, _FAILED_PROGRESS_STATUS
+                )
                 if isinstance(result, mcp_server.CallToolResult):
                     result.is_error = True
                     result.content.append(
