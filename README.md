@@ -129,9 +129,13 @@ Selection handoffs are in
 [gitlab_security_mcp/approval/forms.py](gitlab_security_mcp/approval/forms.py).
 
 Every checkbox starts unchecked, and the dialogs have no selection deadline.
-If Job 3 starts with a shortlist, submitting it authorizes no edits. The host
-waits on the returned `next_tool` and receives evidence requests for just those
-choices in the same turn. The host reviews upstream release and license
+After downloading findings, the server starts Job 3 selection on Windows.
+If the checkout requires project rules to be read first, the response directs
+the host to do that and open selection in the same turn. On hosts without
+native dialogs, the download returns `select_security_fixes` as the next step.
+Submitting a shortlist authorizes no edits. The host follows `next_tool` in
+the same turn and receives evidence requests for just those choices. The host
+reviews upstream release and license
 documentation for each exact target and reports known blockers. Missing
 runtime or caller evidence is disclosed before approval rather than treated
 as a blocker, even for a major or transitive update.
@@ -143,8 +147,14 @@ requires `package_deferral_reason` with `defer_package_updates=true` and records
 the blocker in the unresolved report.
 
 Final approval shows the reviewed risks before authorizing server-owned package
-or configuration work. Source fixes remain for the host AI. Native startup
-failures are saved to run state and do not authorize edits.
+or configuration work. Source fixes remain for the host AI. If the chat turn
+is interrupted during package selection, false-positive review, or source work, `get_run_status`
+can return the next tool for the same checkout; follow it without restarting
+the run. A pending package review resumes from its latest evidence request.
+If a code outcome submission is rejected, use the exact IDs in
+`pending_ids` to correct it in the same turn without repeating edits or
+approval. Native startup failures are saved to run state and do not authorize
+edits.
 
 ## Architecture
 
@@ -247,8 +257,13 @@ editors that had windows after a successful upgrade. Omit the option if the
 editors are already closed.
 
 ```powershell
-.\Install-GitLabSecurityMcp.ps1 -WheelPath ".\gitlab_security_mcp-<version>-py3-none-any.whl" -ConfigureEditors -RestartEditors
+pwsh -NoProfile -ExecutionPolicy Bypass -File ".\Install-GitLabSecurityMcp.ps1" -WheelPath ".\gitlab_security_mcp-<version>-py3-none-any.whl" -ConfigureEditors -RestartEditors
 ```
+
+`-ExecutionPolicy Bypass` applies to this PowerShell process only; use it with a
+trusted release ZIP. If Python 3.15.2 or a later 3.15 patch is unavailable, the
+interactive Windows installer shows an error dialog and stops before changing
+the installation. With `-NonInteractive` it reports the error in the console.
 
 The installer checks prerequisites, pip dependencies, launcher locks, and editor
 progress versions. Existing `gitlab-security-mcp.exe` entries in VS Code's
@@ -263,8 +278,12 @@ Declined updates, remote entries, and entries already pointing to the
 installed launcher are left unchanged. Use manual setup for another profile
 or if registration is blocked by a non-JSON configuration. The installer saves
 a VS Code agent-host approval for every `gitlab-security` tool. Start a new
-chat after install; an open chat keeps asking. Package, source, and
-false-positive selection windows still appear. The installer also
+chat after install to load it. If prompts remain, run **Chat: Manage Tool
+Approval** and check the approval in the target repository. Use a
+repository- or session-scoped approval where offered instead of **Allow
+Once** on repeated calls. Non-MCP tools and result review can prompt separately.
+Package, source, false-positive, and optional audit decisions still require
+human approval. The installer also
 writes a versioned VSIX fallback in the installed environment. In VS Code or Cursor, press
 **Ctrl+Shift+P** and run
 **Developer: Reload Window** after installation.
@@ -376,6 +395,12 @@ not compiler or build subprocesses.
 Audit coverage and handoffs have separate task-performance records. Long
 project names are shortened with a stable digest in report and archive names;
 atomic writes use short temporary names independent of the destination name.
+
+The optional software audit report adds a **Potential Solution** column to
+each finding. Alongside the short **Solution** summary, it describes the
+specific code change the AI would make and a focused regression check.
+Conditional findings name what must be verified first. These are proposals,
+not applied fixes; selecting fixes still requires separate human approval.
 
 ### AI context size
 

@@ -312,7 +312,11 @@ def _list_result(mcp_server: Any, selected: Any, result: dict[str, Any]):
         return result
     if result["status"] == mcp_server._STATUS_OK:
         _workflow().advance(selected)
-        return mcp_server._index_listed_findings(result)
+        return {
+            **mcp_server._index_listed_findings(result),
+            "repo_root": str(selected.repo_root),
+            "next_tool": mcp_server._TOOL_SELECT_SECURITY_FIXES,
+        }
     if _failed(result):
         _block(mcp_server, selected, result)
     return result

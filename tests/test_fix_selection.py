@@ -97,9 +97,13 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
     )
 
     # Act
-    early = server.list_security_findings(repo_root=str(tmp_path))
+    early = asyncio.run(
+        server.list_security_findings(_context(), repo_root=str(tmp_path))
+    )
     branch = server.create_security_branch(repo_root=str(tmp_path))
-    result = server.list_security_findings(repo_root=str(tmp_path))
+    result = asyncio.run(
+        server.list_security_findings(_context(), repo_root=str(tmp_path))
+    )
 
     # Assert
     assert early["status"] == "JOB_ORDER_REQUIRED"
@@ -118,6 +122,8 @@ def test_download_tool_returns_an_index_and_keeps_the_full_record(
     ]
     assert result["server_verified"] == {}
     assert result["note"] == server._FINDING_INDEX_NOTE
+    assert result["next_tool"] == _PACKAGE_SELECTION_TOOL_NAME
+    assert result["repo_root"] == str(tmp_path)
     assert engine.state.findings[0]["scannerEvidence"]["request"]["body"] == (
         "secret-body"
     )
@@ -445,12 +451,14 @@ def test_precheck_branch_and_download_tools_start_jobs_in_order(tmp_path, monkey
 
     # Act
     prechecked = server.run_prechecks(str(tmp_path))
-    denied = server.list_security_findings(repo_root=str(tmp_path))
+    denied = asyncio.run(
+        server.list_security_findings(_context(), repo_root=str(tmp_path))
+    )
     pulled = server.pull_main_twice(str(tmp_path))
     assert engine.state.workflow["current"] == 1
     server.create_security_branch(str(tmp_path))
     assert engine.state.workflow["current"] == 2
-    server.list_security_findings(repo_root=str(tmp_path))
+    asyncio.run(server.list_security_findings(_context(), repo_root=str(tmp_path)))
 
     # Assert
     assert prechecked["next_tool"] == "pull_main_twice"
@@ -869,6 +877,34 @@ def test_source_fixed_outcome_uses_the_server_build(
     assert result.structured_content["status"] != "ERROR"
 
 
+def test_rejected_source_outcome_returns_exact_ids_for_recovery(tmp_path, monkeypatch):
+    """Keep the source job open when the host mistypes an approved finding ID."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=workflow.JOB_SOURCE)
+    engine.record_fix_selection(
+        engine.fix_selection_candidates()["candidates"], ["source"], "APPROVED"
+    )
+    outcome = {"id": "source", "status": server._CODE_FIX_FAILED, "reason": "Blocked."}
+    typo = "sourcf"
+
+    # Act
+    result = asyncio.run(
+        server.complete_security_run(
+            _context(), str(tmp_path), code_results=[outcome, {**outcome, "id": typo}]
+        )
+    )
+
+    # Assert
+    receipt = result.structured_content
+    assert result.is_error
+    assert receipt["reason"] == server._RAISE_NOT_A_SELECTED_CODE_FIX.format(typo)
+    assert receipt["pending_ids"] == [outcome["id"]]
+    assert receipt["next_tool"] == server._TOOL_COMPLETE_SECURITY_RUN
+    assert receipt["repo_root"] == str(tmp_path)
+    assert engine.state.workflow["current"] == workflow.JOB_SOURCE
+    assert engine.state.workflow["code_results"] == {}
+
+
 def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     tmp_path, monkeypatch
 ):
@@ -930,7 +966,7 @@ def test_checkout_guardrail_receipt_gates_selection_and_stale_edits(
     # Assert
     assert first["status"] == REVIEW_REQUIRED
     assert mismatched["status"] == REVIEW_REQUIRED
-    assert "next_tool" not in first and "next_tool" not in mismatched
+    assert first["next_tool"] == mismatched["next_tool"] == _PACKAGE_SELECTION_TOOL_NAME
     assert inventory["instructions"] not in first["message"]
     assert inventory["rules"] == [duo_rule.relative_to(tmp_path).as_posix(), rule.name]
     assert inventory["skills"] == [duo_skill.relative_to(tmp_path).as_posix()]
@@ -2169,9 +2205,20 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
 ):
     """Wait for the shortlist, deliver exact review work, and require final consent."""
     # Arrange
-    engine = _ordered_engine(tmp_path, monkeypatch)
-    for candidate in engine.fix_selection_candidates()["candidates"]:
-        engine._finding(candidate["id"])["proposedFix"]["manager"] = "npm"
+    engine = _ordered_engine(tmp_path, monkeypatch, job=workflow.JOB_DOWNLOAD)
+    monkeypatch.setattr(
+        engine,
+        "list_security_findings",
+        Mock(
+            return_value={
+                "status": server._STATUS_OK,
+                "findings": engine.state.findings,
+            }
+        ),
+    )
+    for finding in engine.state.findings:
+        if "proposedFix" in finding:
+            finding["proposedFix"]["manager"] = "npm"
     monkeypatch.setattr(server.desktop_approval, "available", lambda: True)
     ctx = _context(supported=False)
     root = str(tmp_path)
@@ -2221,7 +2268,7 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
 
         first.wait = shortlist_response
         final.wait = approval_response
-        opening = await server.select_security_fixes(ctx, root)
+        opening = await server.list_security_findings(ctx, repo_root=root)
         assert opening["status"] == "AWAITING_HUMAN"
         assert opening["message"].startswith(
             server.approval_forms._SHORTLIST_OPEN_MESSAGE
@@ -2267,6 +2314,7 @@ def test_native_shortlist_continues_job_three_without_another_chat_message(
         retry = await server.select_security_fixes(ctx, root)
         assert retry["status"] == "PACKAGE_REVIEW_REQUIRED"
         assert [row["finding_id"] for row in retry["required_reviews"]] == ["one"]
+        assert await server.choose_software_audit_action(ctx, root) == retry
         opened.assert_awaited_once()
 
         prep = Mock(return_value=reviewed)
@@ -2344,6 +2392,29 @@ def test_run_status_limits_package_results_without_losing_saved_evidence(
         "result_count": len(results),
     }
     assert engine.state.fix_selection["package_execution"]["results"] == results
+
+
+@pytest.mark.parametrize(
+    ("job", "next_tool"),
+    [
+        (workflow.JOB_PACKAGES, _PACKAGE_SELECTION_TOOL_NAME),
+        (workflow.JOB_FALSE_POSITIVES, server._NATIVE_SELECTION_HANDOFF_TOOL),
+        (workflow.JOB_SOURCE, server._NATIVE_SELECTION_HANDOFF_TOOL),
+    ],
+)
+def test_run_status_routes_interrupted_host_work(tmp_path, monkeypatch, job, next_tool):
+    """Recover the current job without replaying earlier jobs or opening a new run."""
+    # Arrange
+    engine = _ordered_engine(tmp_path, monkeypatch, job=job)
+    root = str(tmp_path)
+
+    # Act
+    status = server.get_run_status(root)
+
+    # Assert
+    assert status["next_tool"] == next_tool
+    assert status["repo_root"] == root
+    assert status["workflow"]["current"] == engine.state.workflow["current"] == job
 
 
 def test_run_status_revision_skips_unchanged_detail_and_returns_changes(

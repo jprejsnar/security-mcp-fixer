@@ -47,6 +47,7 @@ function Get-PythonVersion {
         [string[]] $PrefixArguments
     )
 
+    $PSNativeCommandUseErrorActionPreference = $false
     $output = @( & $Executable @PrefixArguments -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" )
     if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) {
         return $null
@@ -58,13 +59,33 @@ function Get-PythonVersion {
     return $parsed
 }
 
+function Show-PythonPrerequisiteError {
+    param([string] $Message)
+
+    $nonInteractiveArgument = '-NonInteractive'
+    if (-not [Environment]::UserInteractive -or $WhatIfPreference -or
+        $nonInteractiveArgument -in [Environment]::GetCommandLineArgs()) {
+        return
+    }
+    $title = 'GitLab Security MCP - Python required'
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $null = [System.Windows.Forms.MessageBox]::Show(
+            $Message, $title, [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+    catch [System.Management.Automation.RuntimeException] {
+        Write-Warning "Could not display the Python prerequisite error: $($_.Exception.Message)"
+    }
+}
+
 function Assert-PythonFloorInstalled {
     param([string] $ExistingPython)
 
     $MinimumPython = [version]'3.15.2'
-    $missing = ('Installation blocked: Python 3.15.2 or newer is not installed. ' +
-        'Install Python 3.15.2 or newer from python.org, including the py launcher and pip, ' +
-        'then rerun this installer.')
+    $missing = ("Installation blocked: Python $MinimumPython or newer is not installed. " +
+        'Install the latest Python 3.15.x release from python.org, ' +
+        'including the Windows py launcher and pip, then rerun this installer.')
     if (Test-Path -LiteralPath $ExistingPython -PathType Leaf) {
         $version = Get-PythonVersion -Executable $ExistingPython -PrefixArguments @()
         if ($null -ne $version -and $version -ge $MinimumPython) {
@@ -79,11 +100,12 @@ function Assert-PythonFloorInstalled {
     }
     $launcher = Get-Command -Name py -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
-    if ($null -eq $launcher) {
-        throw $missing
+    $version = $null
+    if ($null -ne $launcher) {
+        $version = Get-PythonVersion -Executable $launcher.Source -PrefixArguments @('-3.15')
     }
-    $version = Get-PythonVersion -Executable $launcher.Source -PrefixArguments @('-3.15')
     if ($null -eq $version -or $version -lt $MinimumPython) {
+        Show-PythonPrerequisiteError -Message $missing
         throw $missing
     }
     $null = & $launcher.Source -3.15 -c 'import venv, ensurepip'

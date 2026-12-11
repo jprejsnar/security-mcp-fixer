@@ -44,6 +44,7 @@ _STRICT_JSON_FIX_RULE = (
 )
 _NO_LOCAL_IMAGE_BUILD_RULE = "never build a container image locally"
 _DOCKER_BUILD_COMMAND = "docker build"
+_POTENTIAL_SOLUTION_COLUMN = "Potential Solution"
 
 
 def _receipt(
@@ -2692,6 +2693,45 @@ def test_format_issues_name_missing_sections_and_unlinked_locations():
     assert "Missing required section: Investigated and rejected" in issues
     assert any("F1 location is not a Markdown link" in issue for issue in issues)
     assert audit_format_issues(compliant) == []
+
+
+def test_report_guide_examples_supply_potential_solutions_for_both_finding_tables():
+    """Keep proposals in the finding tables, separate from fix authorization."""
+    # Arrange
+    prompt = render_audit_prompt(datetime(2026, 12, 11, tzinfo=UTC), "abc123")
+    quality, security = [
+        block
+        for block in prompt.split("\n\n")
+        if block.startswith("| ID ") and len(block.splitlines()) == 3
+    ]
+    report = _compliant_report("### 7. Selectable findings\nNo selectable findings.\n")
+    for section, table in zip(
+        REQUIRED_REPORT_SECTIONS[1:3], (quality, security), strict=True
+    ):
+        report = report.replace(f"{section}\n\n", f"{section}\n\n{table}\n\n")
+    security_header, _, security_row = security.splitlines()
+    proposal_column = security_header.split("|").index(
+        f" {_POTENTIAL_SOLUTION_COLUMN} "
+    )
+    proposal = security_row.split("|")[proposal_column]
+    without_column = report.replace(
+        security_header, security_header.replace(f" {_POTENTIAL_SOLUTION_COLUMN} |", "")
+    )
+    blank_proposal = report.replace(security_row, security_row.replace(proposal, " "))
+
+    # Act
+    complete_issues = audit_format_issues(report)
+    missing_issues = audit_format_issues(without_column)
+    blank_issues = audit_format_issues(blank_proposal)
+
+    # Assert
+    assert complete_issues == []
+    assert (
+        f"Missing {_POTENTIAL_SOLUTION_COLUMN} column in findings table: {REQUIRED_REPORT_SECTIONS[2]}"
+        in missing_issues
+    )
+    assert f"Finding S02 has no {_POTENTIAL_SOLUTION_COLUMN}" in blank_issues
+    assert audit_items(report) == []
 
 
 def test_report_ready_requests_the_required_format_once(tmp_path, monkeypatch):

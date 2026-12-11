@@ -78,6 +78,9 @@ from gitlab_security_mcp.report import (
     write_unresolved_report,
 )
 from gitlab_security_mcp.review.project_guardrails import (
+    REVIEW_REQUIRED as PROJECT_GUARDRAILS_REQUIRED,
+)
+from gitlab_security_mcp.review.project_guardrails import (
     candidate_targets,
     discover_project_guardrails,
     require_project_guardrails,
@@ -259,8 +262,12 @@ _RAISE_THE_AUDIT_HANDOFF_BELONGED_TO_A_REPLACED_RUN = (
 _RAISE_MORE_THAN_ONE_REPOSITORY_IS_ACTIVE_PASS_REPO = (
     "More than one repository is active. Pass repo_root to select the checkout."
 )
-_RAISE_IS_NOT_A_SELECTED_FIX_OR_LACKS_ITS = (
-    "{} is not a selected fix or lacks its outcome reason."
+_RAISE_NOT_A_SELECTED_CODE_FIX = "{} is not a selected fix."
+_RAISE_MISSING_CODE_FIX_REASON = "{} needs a nonblank outcome reason."
+_CODE_OUTCOME_RETRY_MESSAGE = (
+    "{} No outcomes from this submission were recorded. Correct the submission "
+    "and call complete_security_run again in this turn with the same repo_root. "
+    "Copy the exact IDs from pending_ids; do not reopen approval or repeat completed edits."
 )
 _RAISE_NEEDS_THE_ACTUAL_VALIDATION_COMMAND_RESULT_BEFORE_REPORTING = (
     "{} needs the actual validation command/result before reporting fixed."
@@ -294,7 +301,7 @@ _SOURCE_FIX_HANDOFF_MESSAGE = (
     "- Reuse verify_security_finding source/review; open callers or changed code as needed.\n"
     "- Report progress via complete_security_run(progress={id,message}); submit "
     "complete_security_run(code_results=[{id,status:fixed|failed,reason}]) "
-    "for every selected host fix.\n"
+    "for every selected host fix; copy IDs exactly from selected_ids.\n"
     "- Leave validation empty: the server runs and records the production build regardless of host text. "
     "Do not run it or paste its log. Container recipes: use status=applied_unverified "
     "with recipe checks; no local image build.\n"
@@ -353,6 +360,9 @@ Workflow
   Never create another Engine or resume from saved JSON.
 - Follow next_tool or status/message. Do not overlap jobs or mix package and source selections.
   Retry only with new evidence, corrected inputs or explicit human action.
+- Follow actionable job handoffs in the same turn; do not end with a progress summary
+  or ask the user to say "resume". On package review, finish the requested shortlist
+  reviews or record specific blockers, then return to selection for human approval.
 - PRIOR_RUN_INTERRUPTED: ask once, then call resolve_interrupted_run. RUN_RESUMED:
   follow next_tool. PRIOR_RUN_ABORTED: the user may restart.
 - DNS failure: ask the user to connect to VPN and stop. Precheck, branch or execution
@@ -1433,9 +1443,9 @@ _offer_recovery_window = run_recovery._offer_recovery_window
 
 _FINDING_INDEX_NOTE = (
     "- Read-only host-review index; descriptions, solutions and scanner bodies stay server-side.\n"
-    "- server_verified counts dependency, container and other server-owned findings. "
-    "Use IDs from package_finding_ids with select_package_version; it verifies unassessed dependencies.\n"
-    "- select_security_fixes verifies remaining findings and lists undecided IDs. "
+    "- server_verified counts dependency, container and other server-owned findings.\n"
+    "- Follow next_tool before reviewing individual packages. Select versions only "
+    "for the findings requested by the package review handoff. "
     "Call verify_security_finding for host-review IDs only when requested."
 )
 _FINDING_INDEX_LOCATION_KEYS = ("file", "startLine", "endLine", "image")
@@ -1592,14 +1602,28 @@ def create_security_branch(repo_root: str | None = None) -> dict[str, Any]:
 
 @mcp.tool(
     annotations=ToolAnnotations(
-        title="List security findings", read_only_hint=True, open_world_hint=True
+        title="List security findings and start package selection",
+        read_only_hint=False,
+        destructive_hint=False,
+        open_world_hint=True,
     )
 )
-def list_security_findings(
-    project_id: str | None = None, repo_root: str | None = None
-) -> dict[str, Any]:
-    """Job 2: download GitLab findings; infer project from origin. Verify branch-resolution claims locally."""
-    return _run(_TOOL_LIST_SECURITY_FINDINGS, project_id, repo_root=repo_root)
+async def list_security_findings(
+    ctx: Context, project_id: str | None = None, repo_root: str | None = None
+) -> dict[str, Any] | InputRequiredResult:
+    """Download findings and start Windows package selection; no choice is made for the user."""
+    result = await asyncio.to_thread(
+        _run, _TOOL_LIST_SECURITY_FINDINGS, project_id, repo_root=repo_root
+    )
+    if result.get("next_tool") != _TOOL_SELECT_SECURITY_FIXES:
+        return result
+    if not desktop_approval.available():
+        return result
+    selection = await select_security_fixes(ctx, result["repo_root"])
+    if isinstance(selection, InputRequiredResult):
+        return selection
+    result.pop("next_tool")
+    return {**result, **selection}
 
 
 _WORKFLOW_SOURCE = "source"
@@ -1755,6 +1779,10 @@ _PACKAGE_APPROVAL_MESSAGE = (
     "The shortlisted packages have no outstanding review requests. Call select_security_fixes "
     "with the same checkout to show the reviewed approval window. Do not edit before approval."
 )
+_PACKAGE_REVIEW_CONTINUE_MESSAGE = (
+    "\nContinue in this turn. If evidence cannot be obtained, record the specific "
+    "blocker for that package and keep going with the remaining choices."
+)
 _NATIVE_SELECTION_HANDOFF_MESSAGE = (
     "- Stay in this turn: call choose_software_audit_action once with repo_root only. "
     "Wait for native work and follow the package review, source or audit handoff as host AI.\n"
@@ -1778,7 +1806,9 @@ def _package_review_handoff(
         "repo_root": str(selected.repo_root),
         "next_tool": _TOOL_SELECT_SECURITY_FIXES,
         "defer_package_updates": _DEFER_PACKAGE_UPDATES_GUIDANCE,
-        "message": prepared["message"] if rows else _PACKAGE_APPROVAL_MESSAGE,
+        "message": prepared["message"] + _PACKAGE_REVIEW_CONTINUE_MESSAGE
+        if rows
+        else _PACKAGE_APPROVAL_MESSAGE,
     }
     if rows:
         result["required_reviews"] = rows
@@ -1925,6 +1955,10 @@ async def select_security_fixes(
     if guardrail_blocker := require_project_guardrails(
         guardrails, project_guardrails_receipt
     ):
+        if guardrail_blocker["status"] == PROJECT_GUARDRAILS_REQUIRED:
+            guardrail_blocker.update(
+                next_tool=_TOOL_SELECT_SECURITY_FIXES, repo_root=str(selected.repo_root)
+            )
         return guardrail_blocker
     reviewed_guardrails = (targets, guardrails.get("receipt"))
     schema = _checkbox_model("SecurityFixSelection", candidates, _fix_choice_text)
@@ -1941,7 +1975,11 @@ async def select_security_fixes(
                     job != JOB_PACKAGES
                     or selected.state.fix_selection.get("status") == PACKAGE_SHORTLISTED
                 ):
-                    return _package_review_handoff(selected, prepared)
+                    handoff = _package_review_handoff(selected, prepared)
+                    if job == JOB_PACKAGES:
+                        selected.state.fix_selection["package_review_request"] = handoff
+                        selected._remember()
+                    return handoff
                 result = await _open_fix_selection(
                     ctx,
                     selected,
@@ -2603,10 +2641,10 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
         if len({item.id for item in parsed}) != len(parsed):
             raise ValueError(_RAISE_DUPLICATE_CODE_FIX_OUTCOME_IDS)
         for item in parsed:
-            if item.id not in ids or not item.reason.strip():
-                raise ValueError(
-                    _RAISE_IS_NOT_A_SELECTED_FIX_OR_LACKS_ITS.format(item.id)
-                )
+            if item.id not in ids:
+                raise ValueError(_RAISE_NOT_A_SELECTED_CODE_FIX.format(item.id))
+            if not item.reason.strip():
+                raise ValueError(_RAISE_MISSING_CODE_FIX_REASON.format(item.id))
             container = not audit and CONTAINER_PACKAGE_IDENTITY in (
                 state.fix_selection.get("approved_findings") or {}
             ).get(item.id, {})
@@ -2623,7 +2661,14 @@ def _record_code_results(selected: Engine, results: list[dict] | None) -> dict |
                 )
     except ValueError as exc:
         logger.warning(_LOG_CODE_OUTCOME_REJECTED, exc, exc_info=True)
-        return {"status": "ERROR", "reason": str(exc)}
+        return {
+            "status": "ERROR",
+            "reason": str(exc),
+            "message": _CODE_OUTCOME_RETRY_MESSAGE.format(exc),
+            "next_tool": _TOOL_COMPLETE_SECURITY_RUN,
+            "repo_root": str(selected.repo_root),
+            "pending_ids": [item for item in ids if f"{prefix}:{item}" not in stored],
+        }
     for item in parsed:
         container = not audit and CONTAINER_PACKAGE_IDENTITY in (
             state.fix_selection.get("approved_findings") or {}
@@ -4050,6 +4095,24 @@ def _live_run_status(
     if "package_review_request" in state.fix_selection:
         result.update(
             next_tool=_NATIVE_SELECTION_HANDOFF_TOOL, repo_root=str(selected.repo_root)
+        )
+    elif state.workflow.get("current") == JOB_PACKAGES and not state.workflow.get(
+        "final_result"
+    ):
+        result.update(
+            next_tool=_NATIVE_SELECTION_HANDOFF_TOOL
+            if state.fix_selection
+            else _TOOL_SELECT_SECURITY_FIXES,
+            repo_root=str(selected.repo_root),
+        )
+    elif state.workflow.get("current") in {
+        JOB_FALSE_POSITIVES,
+        JOB_SOURCE,
+    } and not state.workflow.get("final_result"):
+        result.update(
+            next_tool=_NATIVE_SELECTION_HANDOFF_TOOL,
+            repo_root=str(selected.repo_root),
+            message=_NATIVE_SELECTION_HANDOFF_MESSAGE,
         )
     if not include_audit_details:
         result["workflow"] = _compact_workflow(selected.state.workflow)

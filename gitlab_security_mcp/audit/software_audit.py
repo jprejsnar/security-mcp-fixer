@@ -1240,11 +1240,13 @@ _SELECTABLE = re.compile(r"^###\s+(?:\d+\.\s+)?selectable findings$", re.IGNOREC
 _ITEM = re.compile(
     r"^-\s+([A-Z][A-Z0-9]{1,8})\s+\|\s+([^|]+?)\s+\|\s+([^|]+?)\s+\|\s+(.+?)\s*$"
 )
+_QUALITY_FINDINGS_SECTION = "Functional, reliability, performance, and quality findings"
+_SECURITY_FINDINGS_SECTION = "Security findings"
 # Section titles from the prompt's "Output format"; numbering and heading level may vary.
 REQUIRED_REPORT_SECTIONS = (
     "Scope summary",
-    "Functional, reliability, performance, and quality findings",
-    "Security findings",
+    _QUALITY_FINDINGS_SECTION,
+    _SECURITY_FINDINGS_SECTION,
     "Verification performed",
     "Recommended fix order",
     "Limitations",
@@ -1258,13 +1260,60 @@ _MISSING_SECTION = "Missing required section: {}"
 _UNLINKED_LOCATION = (
     "Selectable finding {} location is not a Markdown link with a #L line: {}"
 )
+_FINDINGS_TABLE_HEADER_PREFIX = ["ID", "Severity", "Issue Type"]
+_POTENTIAL_SOLUTION_COLUMN = "Potential Solution"
+_FINDINGS_TABLE_SECTIONS = tuple(
+    title.lower() for title in (_QUALITY_FINDINGS_SECTION, _SECURITY_FINDINGS_SECTION)
+)
+_TABLE_CELL_SEPARATOR = re.compile(r"(?<!\\)\|")
+_TABLE_DIVIDER = re.compile(r":?-{3,}:?")
+_MISSING_POTENTIAL_SOLUTION_COLUMN = "Missing {} column in findings table: {}"
+_EMPTY_POTENTIAL_SOLUTION = "Finding {} has no {}"
+
+
+def _potential_solution_issues(lines: list[str]) -> list[str]:
+    """Check finding tables without interpreting proposals as selectable items."""
+    issues = []
+    section = ""
+    column = None
+    for raw in lines:
+        line = raw.strip()
+        if heading := _HEADING.fullmatch(line):
+            section = heading[1]
+        if not (
+            section.lower().startswith(_FINDINGS_TABLE_SECTIONS)
+            and line.startswith("|")
+            and line.endswith("|")
+        ):
+            column = None
+            continue
+        cells = [cell.strip() for cell in _TABLE_CELL_SEPARATOR.split(line[1:-1])]
+        if cells[: len(_FINDINGS_TABLE_HEADER_PREFIX)] == _FINDINGS_TABLE_HEADER_PREFIX:
+            if _POTENTIAL_SOLUTION_COLUMN in cells:
+                column = cells.index(_POTENTIAL_SOLUTION_COLUMN)
+            else:
+                column = None
+                issues.append(
+                    _MISSING_POTENTIAL_SOLUTION_COLUMN.format(
+                        _POTENTIAL_SOLUTION_COLUMN, section
+                    )
+                )
+        elif column is not None and not _TABLE_DIVIDER.fullmatch(cells[0]):
+            if column >= len(cells) or not cells[column]:
+                issues.append(
+                    _EMPTY_POTENTIAL_SOLUTION.format(
+                        cells[0], _POTENTIAL_SOLUTION_COLUMN
+                    )
+                )
+    return issues
 
 
 def audit_format_issues(text: str) -> list[str]:
-    """List departures from the prompt's required report structure and link format."""
+    """List departures from the prompt's report structure, links, and finding tables."""
+    lines = text.splitlines()
     headings = [
         matched.group(1).lower()
-        for line in text.splitlines()
+        for line in lines
         if (matched := _HEADING.match(line.strip()))
     ]
     issues = [
@@ -1277,7 +1326,7 @@ def audit_format_issues(text: str) -> list[str]:
         for item in audit_items(text)
         if not _LINKED_LOCATION.fullmatch(item["location"])
     )
-    return issues
+    return issues + _potential_solution_issues(lines)
 
 
 _AUDIT_PROMPT_TEXT: str | None = None

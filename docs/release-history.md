@@ -2,6 +2,27 @@
 
 These notes record older releases. They are not the operating guide. Current operation, diagrams, and artifact tables stay in [the README](../README.md).
 
+## 2026-12-11
+
+Software audit finding tables now include **Potential Solution**: a concrete
+proposed code change and regression check, separate from fix approval.
+
+The Windows workflow starts package selection as part of downloading findings
+instead of relying on the chat to start Job 3. Other hosts receive an explicit
+next tool. Live status now routes Job 3, and a resumed shortlist uses its
+latest evidence request. Human approvals remain required.
+
+Live run status now directs an interrupted host back to the current
+false-positive review or source-fix job. Rejected code outcomes distinguish
+unapproved IDs from missing reasons and return the exact pending IDs for
+correction without reopening approval.
+
+The Windows ZIP instructions now launch the installer with a process-scoped
+execution policy. The installer shows a desktop error for a missing or outdated
+Python runtime and still exits with a console error in non-interactive use.
+The instructions distinguish saved Copilot tool approvals from human decisions
+inside a remediation run.
+
 ## 2026-12-10
 
 A failed fan-out no longer waits forever for a sibling that is still running.

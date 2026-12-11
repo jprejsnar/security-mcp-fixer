@@ -136,9 +136,9 @@ The checkout in these examples is under the home directory at `source/app`. Comp
 
 **Confirmed finding.** Section 2 row, then the explanation:
 
-| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution |
-|----|----------|------------|----------|-------------|---------|----------|
-| R03 | Medium | ISO 8601 date-time | [src/report/query.ts:41](./source/app/src/report/query.ts#L41) | 41 | `buildQuery` formats the caller-supplied `startFrom` at line 41 as `"2026-01-01 00:00:00.000"`, with a space and no offset. `ReportController.run` passes the user-selected start date into that formatter and posts the result to the reporting API. The service then reads the timestamp in its own time zone. | Send `startFrom.toISOString()` |
+| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution | Potential Solution |
+|----|----------|------------|----------|-------------|---------|----------|--------------------|
+| R03 | Medium | ISO 8601 date-time | [src/report/query.ts:41](./source/app/src/report/query.ts#L41) | 41 | `buildQuery` formats the caller-supplied `startFrom` at line 41 as `"2026-01-01 00:00:00.000"`, with a space and no offset. `ReportController.run` passes the user-selected start date into that formatter and posts the result to the reporting API. The service then reads the timestamp in its own time zone. | Send an unambiguous UTC timestamp. | In `buildQuery`, replace only the outgoing `startFrom` formatter with `startFrom.toISOString()`; keep the request field name and caller unchanged. Update the query test to assert the exact UTC value with a `Z` suffix. |
 
 R03 reachability: `ReportController.run` ([src/report/report.controller.ts:18](./source/app/src/report/report.controller.ts#L18)) passes the user-selected start date to `buildQuery`, which formats it at line 41 and posts it to the reporting API. Evidence: [api/openapi.yaml:212](./source/app/api/openapi.yaml#L212) declares `format: date-time`. The value has no offset, so the service reads it in its own time zone. [src/report/query.spec.ts:30](./source/app/src/report/query.spec.ts#L30) asserts the current string. It shows today's behavior and must change with the fix. Why enough: this one formatter call produces the value, and ISO 8601 with `Z` removes the ambiguity.
 
@@ -150,9 +150,9 @@ R03 reachability: `ReportController.run` ([src/report/report.controller.ts:18](.
 
 **Conditional security item.** Section 3 row:
 
-| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution | CWE | Reachability |
-|----|----------|------------|----------|-------------|---------|----------|-----|--------------|
-| S02 | Conditional | Security | [src/files/export.ts:23](./source/app/src/files/export.ts#L23) | 23 | `exportFile` joins the request's `name` into a path without normalizing it | Resolve the path and reject it unless it stays under the export root | CWE-22 | Not established: `exportFile` is dispatched by job name from `jobs.yaml`, and the job runner that reads it is in an external package |
+| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution | Potential Solution | CWE | Reachability |
+|----|----------|------------|----------|-------------|---------|----------|--------------------|-----|--------------|
+| S02 | Conditional | Security | [src/files/export.ts:23](./source/app/src/files/export.ts#L23) | 23 | `exportFile` joins the request's `name` into a path without normalizing it | Restrict exports to the configured directory. | If the external dispatcher can reach `exportFile`, enforce canonical path containment under the configured root before opening the file. Verify that a valid in-root export still succeeds and that the containment check rejects out-of-root paths. | CWE-22 | Not established: `exportFile` is dispatched by job name from `jobs.yaml`, and the job runner that reads it is in an external package |
 
 Conditional because the dangerous call was opened and the caller could not be traced. A proven-absent caller belongs in section 9, or section 8 when unfinished.
 
@@ -175,12 +175,14 @@ What was reviewed, which stacks were detected, and which project AI rules were l
 
 ### 2. Functional, reliability, performance, and quality findings
 
-| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution |
-|----|----------|------------|----------|-------------|---------|----------|
+| ID | Severity | Issue Type | Filename | Line Number | Problem | Solution | Potential Solution |
+|----|----------|------------|----------|-------------|---------|----------|--------------------|
 
 ID is a short ID (`R01`, `R02`) that section 7 reuses. Severity is High, Medium, or Low. Issue Type is one checklist category: Performance, Scalability, Concurrency, Locking, Memory/CPU growth, Resource lifetime, Exception handling, Error handling, Deprecated API, ISO 8601 date-time, General defect, or Language quality. Security findings, including PHI/PII, go in section 3.
 
-The Problem cell is two or three sentences in that one cell. Name what the cited code does, the input or caller that reaches it, and the wrong result, stall, or exposure. A headline alone is not enough. Do not put a line break or a `|` in the cell. The Solution cell stays one sentence.
+The Problem cell is two or three sentences in that one cell. Name what the cited code does, the input or caller that reaches it, and the wrong result, stall, or exposure. A headline alone is not enough. The Solution cell is a one-sentence summary.
+
+Fill Potential Solution for every finding. In one or two sentences, name the affected function or code path, the smallest change you would make, and a focused regression check. Say what must be verified first when the proposal is conditional. Describe defensive changes only; do not include exploit payloads or claim the proposal was applied or tested. Do not put line breaks or literal `|` characters in these cells.
 
 Below the table, for each ID: the problem, the proposed surgical fix, reachability, evidence with linked lines, why the change is enough, each existing test that asserts the current behavior and must change, and suggested new tests. Do **not** apply the fix while writing this report.
 

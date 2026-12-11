@@ -18,6 +18,9 @@ TEST_PRODUCT_LAUNCHER = "Test-ProductLauncher"
 COPILOT_HOME_ENV = "COPILOT_HOME"
 CONFIGURE_EDITORS_FLAG = "-ConfigureEditors"
 RESTART_EDITORS_FLAG = "-RestartEditors"
+ASSERT_PYTHON_FLOOR = "Assert-PythonFloorInstalled"
+PYTHON_POPUP_MARKER = "Python prerequisite popup:"
+PYTHON_FLOOR_ERROR = "Python 3.15.2 or newer is not installed"
 CLOSE_EDITORS = "Close-EditorsForUpgrade"
 EDITOR_EXIT_TIMEOUT = 30
 EDITOR_WAIT_FAILURE = "Simulated editor exit failure."
@@ -455,8 +458,40 @@ def test_installer_stops_when_the_python_floor_is_not_installed(tmp_path):
     # Assert
     combined = result.stdout + result.stderr
     assert result.returncode != 0
-    assert "Python 3.15.2 or newer is not installed" in combined
+    assert PYTHON_FLOOR_ERROR in combined
     assert not install.exists()
+
+
+@pytest.mark.parametrize("version", [None, "3.15.1"])
+def test_python_floor_requests_popup_for_missing_or_old_python(tmp_path, version):
+    """Request a desktop error before failing, without opening a modal in tests."""
+    # Arrange
+    executable = _shell("pwsh")
+    probe = "$null" if version is None else f"[version]{_quote(version)}"
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_quote(INSTALLER)}, [ref]$null, [ref]$null); "
+        "$definition = $ast.Find({param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        f"-and $node.Name -eq '{ASSERT_PYTHON_FLOOR}'"
+        "}, $false); . ([scriptblock]::Create($definition.Extent.Text)); "
+        "function Get-Command { [pscustomobject]@{Source='fake-py.exe'} }; "
+        f"function Get-PythonVersion {{ return {probe} }}; "
+        "function Show-PythonPrerequisiteError { param($Message); "
+        f'Write-Output "{PYTHON_POPUP_MARKER} $Message" }}; '
+        f"{ASSERT_PYTHON_FLOOR} -ExistingPython {_quote(tmp_path / 'python.exe')}"
+    )
+
+    # Act
+    result = _run_restricted(executable, command)
+
+    # Assert
+    assert result.returncode != 0
+    assert f"{PYTHON_POPUP_MARKER} Installation blocked: {PYTHON_FLOOR_ERROR}" in (
+        result.stdout
+    )
+    assert "python.org" in result.stdout
+    assert PYTHON_FLOOR_ERROR in result.stderr
 
 
 def _python_314(executable):

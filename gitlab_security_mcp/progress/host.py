@@ -22,12 +22,13 @@ _AUDIT_REVIEW_TOOL = "choose_software_audit_action"
 _FINALIZING_CHECKOUTS: ContextVar[dict[Path, Engine] | None] = ContextVar(
     "finalizing_checkouts", default=None
 )
+_SELECTION_PROGRESS_STATUSES = frozenset({"AWAITING_HUMAN", "SKIPPED"})
 _SUMMARY_PROGRESS_BY_TOOL = {
     "run_prechecks": {"PRECHECK_PASSED"},
     "pull_main_twice": {"PULLS_SUCCEEDED"},
     "create_security_branch": {"BRANCH_CREATED"},
-    "list_security_findings": {"OK"},
-    "select_security_fixes": {"AWAITING_HUMAN", "SKIPPED"},
+    "list_security_findings": {"OK", *_SELECTION_PROGRESS_STATUSES},
+    "select_security_fixes": _SELECTION_PROGRESS_STATUSES,
     "qualify_package_update": {"QUALIFIED"},
     "apply_minimal_fix": {"APPLIED"},
     "run_validation_matrix": {"VALIDATION_COMPLETE"},
