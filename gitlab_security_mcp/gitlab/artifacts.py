@@ -505,6 +505,7 @@ def archive_run_logs(
         raise ValueError(_RAISE_UNSAFE_LOG_ARCHIVE)
     descriptor, temporary = tempfile.mkstemp(dir=destination, suffix=".zip.tmp")
     os.close(descriptor)
+    published = False
     try:
         with zipfile.ZipFile(
             temporary, "w", compression=zipfile.ZIP_DEFLATED
@@ -559,9 +560,10 @@ def archive_run_logs(
             ):
                 raise ValueError(_RAISE_LOGS_CHANGED_DURING_ARCHIVE)
         os.replace(temporary, target)
-    except OSError, ValueError, zipfile.BadZipFile:
-        Path(temporary).unlink(missing_ok=True)
-        raise
+        published = True
+    finally:
+        if not published:
+            Path(temporary).unlink(missing_ok=True)
     removed = []
     for path, info in snapshot.items():
         if path.suffix.lower() not in _LOG_SUFFIXES:

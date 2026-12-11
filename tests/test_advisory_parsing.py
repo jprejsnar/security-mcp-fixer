@@ -476,6 +476,68 @@ def test_concurrent_nvd_misses_share_one_paced_batch(monkeypatch, partial, throt
         assert not any(errors)
 
 
+def test_nvd_batch_reuses_one_result_for_a_repeated_cve(monkeypatch):
+    """Two waiters for one CVE share its ticket instead of replacing it."""
+    # Arrange
+    from gitlab_security_mcp.review import advisory
+
+    requests = []
+    monkeypatch.setattr(advisory, "_NVD_BATCH_WINDOW_SECONDS", 0.2)
+
+    def handler(request):
+        """Record the CVE ids in this NVD request."""
+        requests.append(request.url.params[advisory._NVD_CVE_IDS_PARAMETER])
+        return httpx.Response(
+            200,
+            json={"vulnerabilities": [{"cve": {"id": _NVD_FIXTURE_CVE}}]},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        with AdvisoryClient(http=http) as client:
+            # Act
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                work = [
+                    pool.submit(client._batched_nvd, _NVD_FIXTURE_CVE) for _ in range(2)
+                ]
+                results = [future.result(timeout=2) for future in work]
+
+    # Assert
+    assert requests == [_NVD_FIXTURE_CVE]
+    assert results == [
+        {"cve": {"id": _NVD_FIXTURE_CVE}},
+        {"cve": {"id": _NVD_FIXTURE_CVE}},
+    ]
+
+
+def test_nvd_batch_leader_failure_releases_every_waiter(monkeypatch):
+    """A leader that fails while gathering the batch does not leave waiters blocked."""
+    # Arrange
+    from gitlab_security_mcp.review import advisory
+
+    monkeypatch.setattr(advisory, "_NVD_BATCH_WINDOW_SECONDS", 0.2)
+
+    def explode(self, ids):
+        """Fail the shared read after the waiters have joined."""
+        raise RuntimeError("nvd down")
+
+    monkeypatch.setattr(AdvisoryClient, "_nvd_batch_records", explode)
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    ) as http:
+        with AdvisoryClient(http=http) as client:
+            # Act
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                work = [
+                    pool.submit(client._batched_nvd, ident)
+                    for ident in (_NVD_FIXTURE_CVE, _NVD_SECOND_FIXTURE_CVE)
+                ]
+                outcomes = [future.exception(timeout=2) for future in work]
+
+    # Assert
+    assert all(isinstance(outcome, RuntimeError) for outcome in outcomes)
+    assert all(str(outcome) == "nvd down" for outcome in outcomes)
+
+
 @pytest.mark.parametrize("key, minimum", [(None, 6), ("fixture-api-key", 0.6)])
 def test_nvd_rate_limit_is_shared_across_checkout_clients(nvd_clock, key, minimum):
     """Respect NVD request spacing even when different repositories use separate clients."""

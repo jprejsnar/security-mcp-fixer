@@ -696,32 +696,59 @@ class AdvisoryClient:
             sources.append(f"nvd:{cve}")
         return record
 
-    def _batched_nvd(self, cve: str) -> dict | None:
-        """Gather concurrent cache misses; never wait for HTTP while holding the batch lock."""
-        ticket: Future[dict | None] = Future()
+    def _fail_nvd_batch(
+        self, batch: dict[str, Future[dict | None]], exc: BaseException
+    ) -> None:
+        """Release every waiter when the leader leaves the batch without a result."""
         with self._nvd_batch_ready:
-            batch = self._nvd_batch
-            leader = not batch
-            batch[cve] = ticket
-            if len(batch) == _NVD_BATCH_LIMIT:
+            if self._nvd_batch is batch:
                 self._nvd_batch = {}
                 self._nvd_batch_ready.notify_all()
-            if leader:
-                self._nvd_batch_ready.wait_for(
-                    lambda: self._nvd_batch is not batch, _NVD_BATCH_WINDOW_SECONDS
-                )
-                if self._nvd_batch is batch:
-                    self._nvd_batch = {}
-        if not leader:
-            return ticket.result()
+        for pending in batch.values():
+            if pending.done():
+                continue
+            pending.set_exception(exc)
+
+    def _batched_nvd(self, cve: str) -> dict | None:
+        """Gather concurrent cache misses; never wait for HTTP while holding the batch lock.
+
+        A CVE already in the open batch waits on that result. Replacing its
+        ticket would leave the first waiter blocked. A leader that fails,
+        including while it is still gathering the batch, fails every waiter.
+        """
+        ticket: Future[dict | None] = Future()
+        leader = False
+        batch: dict[str, Future[dict | None]] = {}
         try:
+            with self._nvd_batch_ready:
+                batch = self._nvd_batch
+                existing = batch.get(cve)
+                if existing is not None:
+                    ticket = existing
+                else:
+                    leader = not batch
+                    batch[cve] = ticket
+                    if len(batch) == _NVD_BATCH_LIMIT:
+                        self._nvd_batch = {}
+                        self._nvd_batch_ready.notify_all()
+                if leader:
+                    self._nvd_batch_ready.wait_for(
+                        lambda: self._nvd_batch is not batch,
+                        _NVD_BATCH_WINDOW_SECONDS,
+                    )
+                    if self._nvd_batch is batch:
+                        self._nvd_batch = {}
+            if not leader:
+                return ticket.result()
             records = self._nvd_batch_records(tuple(batch))
         except BaseException as exc:
-            for pending in batch.values():
-                pending.set_exception(exc)
+            if leader:
+                self._fail_nvd_batch(batch, exc)
             raise
         for ident, pending in batch.items():
             record = records.get(ident)
+            if pending.done():
+                continue
             if isinstance(record, BaseException):
                 pending.set_exception(record)
             else:

@@ -367,8 +367,9 @@ archive under `~/softwareSecurityAuditReports/`. Typical files:
 | `lint-issues.json` | Lint findings |
 | `run-state.json` | Final run state |
 
-Concurrent NVD lookups share a small batch. Batches preserve per-CVE evidence,
-the shared API rate limit, and retry cooldowns. HTTP timing records identify
+Concurrent NVD lookups share a small batch. A repeated CVE waits on the
+in-flight result, and a leader that fails releases every waiter. Batches
+preserve per-CVE evidence, the shared API rate limit, and retry cooldowns. HTTP timing records identify
 NVD requests, and server diagnostics record the batch size, separately from
 the network duration. CPU, memory, and GC samples describe the server process,
 not compiler or build subprocesses.

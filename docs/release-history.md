@@ -4,6 +4,11 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-10
 
+A failed fan-out no longer waits forever for a sibling that is still running.
+That sibling is logged, and work that has not started is cancelled. Concurrent
+NVD lookups for one CVE share one result, and a leader that fails releases
+every waiter. An interrupted evidence archive deletes its temporary zip.
+
 NuGet package remediation now uses the GitLab-cited lockfile to select the
 owning project in multi-project checkouts. It restores that project and checks
 the resolved version in the lockfile before reporting the update as applied.

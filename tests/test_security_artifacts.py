@@ -389,6 +389,37 @@ def test_archive_skips_reports_left_by_an_earlier_run(tmp_path, server_spool):
     assert all((reports / name).exists() for name in stale)
 
 
+def test_archive_removes_its_temporary_zip_when_writing_is_interrupted(
+    tmp_path, monkeypatch
+):
+    """An interrupted archive deletes the temporary zip before the error propagates."""
+    # Arrange
+    from datetime import UTC, datetime
+
+    from gitlab_security_mcp.gitlab import artifacts
+
+    metadata = tmp_path / ".security-mcp"
+    metadata.mkdir()
+    (metadata / "audit.jsonl").write_text("audit\n", encoding="utf-8")
+    monkeypatch.setattr(artifacts.Path, "home", lambda: tmp_path)
+
+    def fail_open(*_args, **_kwargs):
+        """Stop after the temporary zip has been created."""
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(artifacts.zipfile, "ZipFile", fail_open)
+    destination = tmp_path / artifacts.LOG_ARCHIVE_DIRECTORY
+
+    # Act
+    with pytest.raises(KeyboardInterrupt):
+        artifacts.archive_run_logs(
+            tmp_path, "sample", datetime(2026, 12, 10, tzinfo=UTC)
+        )
+
+    # Assert
+    assert list(destination.glob("*.zip.tmp")) == []
+
+
 def test_archive_retries_merge_all_nested_logs_into_one_zip(tmp_path, server_spool):
     """Keep earlier members and include nonstandard logs without retaining checkout logs."""
     # Arrange

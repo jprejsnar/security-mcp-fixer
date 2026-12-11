@@ -1421,6 +1421,39 @@ def test_fanout_failure_joins_workers_and_does_not_consume_more_input(monkeypatc
     assert all(not thread.is_alive() for thread in threads)
 
 
+def test_fanout_does_not_wait_forever_when_a_sibling_stays_running(monkeypatch, caplog):
+    """A stuck sibling is logged and does not block the caller's failure."""
+    # Arrange
+    from gitlab_security_mcp import fanout
+
+    monkeypatch.setattr(fanout, "_FANOUT_WORKER_JOIN_SECONDS", 0.05)
+    running = threading.Event()
+    release = threading.Event()
+
+    def work(item):
+        """Fail one job only after the other job is already running."""
+        if item == 1:
+            running.set()
+            release.wait()
+            return item
+        assert running.wait(2)
+        raise RuntimeError("lookup failed")
+
+    # Act
+    started = time.perf_counter()
+    try:
+        with caplog.at_level(logging.WARNING, logger="gitlab_security_mcp"):
+            with pytest.raises(RuntimeError, match="lookup failed"):
+                map_ordered(work, (0, 1))
+        elapsed = time.perf_counter() - started
+    finally:
+        release.set()
+
+    # Assert
+    assert elapsed < 2
+    assert fanout._FANOUT_WORKER_STILL_RUNNING in caplog.text
+
+
 def test_fanout_refills_workers_without_waiting_for_the_first_result(monkeypatch):
     """Keep spare workers busy while an earlier ordered result is still pending."""
     # Arrange
