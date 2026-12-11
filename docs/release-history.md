@@ -4,6 +4,16 @@ These notes record older releases. They are not the operating guide. Current ope
 
 ## 2026-12-11
 
+GitLab SSO pull failures now give sign-in guidance and omit the sign-in
+URL's query and fragment from tool results and logs.
+
+The audit prompt now reuses official documentation and limits redundant page
+reads and retries without removing stack or finding-evidence requirements.
+
+New software audits record project AI guidance and version-specific primary
+stack documentation before review. Missing online documentation is recorded as
+a limitation; changed guidance or version sources require a fresh attestation.
+
 Software audit finding tables now include **Potential Solution**: a concrete
 proposed code change and regression check, separate from fix approval.
 

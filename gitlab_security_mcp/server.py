@@ -2297,7 +2297,7 @@ async def submit_false_positive_approvals(
                 receipt,
                 {
                     "status": "AWAITING_HUMAN",
-                    "next_tool": "choose_software_audit_action",
+                    "next_tool": audit_delivery._AUDIT_REVIEW_TOOL,
                     "message": _FALSE_POSITIVE_WINDOW_OPEN.format(
                         repo_root=str(selected.repo_root)
                     ),
@@ -3402,6 +3402,8 @@ _AUDIT_REVIEW_CONTRACT = (
 _AUDIT_PREFLIGHT_REQUIRED = (
     "- Before source review, use generator_sources (<line>|<code>); read only "
     "read_generator_locally paths in bounded sections. No duplicate reads or tree walk.\n"
+    "- Review guidance_files and primary-stack official documentation; submit "
+    "progress.review_context as specified in audit_prompt, including unavailable-page limitations.\n"
     "- Call choose_software_audit_action with progress.generation_preflight_done=true "
     "and all generated outputs in progress.generated_exclusions.\n"
     "- Next: next_sources excludes generated code; reuse_sources names already sent files."
@@ -3768,6 +3770,35 @@ async def _choose_audit_action(
         except (OSError, ValueError) as exc:
             log_unexpected(exc, "software audit coverage")
             return {"status": "ERROR", "reason": str(exc)}
+        if details.review_context is not None:
+            try:
+                coverage[audit_delivery._REVIEW_CONTEXT] = await asyncio.to_thread(
+                    audit_delivery.record_review_context,
+                    selected.repo_root,
+                    coverage,
+                    details.review_context,
+                )
+            except (OSError, ValueError) as exc:
+                log_unexpected(exc, audit_delivery._CONTEXT_OPERATION)
+                return {"status": _STATUS_ERROR, "reason": str(exc)}
+        if details.generation_preflight_done and coverage.get(
+            audit_delivery._REVIEW_CONTEXT_REQUIRED
+        ):
+            try:
+                context_current = await asyncio.to_thread(
+                    audit_delivery.review_context_current, selected.repo_root, coverage
+                )
+            except OSError as exc:
+                log_unexpected(exc, audit_delivery._CONTEXT_VALIDATION_OPERATION)
+                return {"status": _STATUS_ERROR, "reason": str(exc)}
+            if not context_current:
+                return {
+                    "status": _STATUS_ERROR,
+                    "reason": audit_delivery._CONTEXT_CHANGED
+                    if coverage.get(audit_delivery._REVIEW_CONTEXT)
+                    else audit_delivery._CONTEXT_MISSING,
+                    "guidance_files": coverage["guidance_files"],
+                }
         if details.generation_preflight_done:
             coverage[_AUDIT_PREFLIGHT_KEY] = True
         if coverage["files"]:
@@ -3856,6 +3887,25 @@ async def _choose_audit_action(
         coverage = previous.get("coverage") or await asyncio.to_thread(
             audit_inventory, selected.repo_root
         )
+        if coverage.get(audit_delivery._REVIEW_CONTEXT_REQUIRED):
+            try:
+                context_current = await asyncio.to_thread(
+                    audit_delivery.review_context_current, selected.repo_root, coverage
+                )
+            except OSError as exc:
+                log_unexpected(exc, audit_delivery._CONTEXT_VALIDATION_OPERATION)
+                return {"status": _STATUS_ERROR, "reason": str(exc)}
+            if not context_current:
+                return {
+                    "status": _STATUS_ERROR,
+                    "reason": audit_delivery._CONTEXT_CHANGED
+                    if coverage.get(audit_delivery._REVIEW_CONTEXT)
+                    else audit_delivery._CONTEXT_MISSING,
+                    "guidance_files": (
+                        await asyncio.to_thread(audit_inventory, selected.repo_root)
+                    )["guidance_files"],
+                    "next_tool": "choose_software_audit_action",
+                }
         gaps = await asyncio.to_thread(
             audit_coverage_gaps, selected.repo_root, coverage
         )

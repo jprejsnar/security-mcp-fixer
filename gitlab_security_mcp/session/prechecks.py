@@ -9,7 +9,14 @@ from socket import SOCK_STREAM, gaierror
 
 from gitlab_security_mcp.git_ops import branch_name_for
 from gitlab_security_mcp.gitlab.artifacts import review_security_artifacts
-from gitlab_security_mcp.util import GIT_OPERATION_FAILURES
+from gitlab_security_mcp.util import GIT_OPERATION_FAILURES, redact_log_text
+
+_GITLAB_SSO_REQUIRED = "cannot find valid sso session"
+_GITLAB_SSO_REASON = "GitLab rejected the pull because it requires a fresh SSO sign-in."
+_GITLAB_SSO_ACTION = (
+    "Sign in through your GitLab group's SSO page, then rerun the workflow."
+)
+_PULL_OUTPUT_TAIL_CHARS = 500
 
 
 def _check_corporate_dns(self, failure_status: str) -> dict | None:
@@ -218,13 +225,18 @@ def pull_main_twice(self) -> dict:
                 {
                     "pull": number,
                     "exit_code": result.exit_code,
-                    "stdout": result.stdout[-500:],
-                    "stderr": result.stderr[-500:],
+                    "stdout": redact_log_text(result.stdout)[-_PULL_OUTPUT_TAIL_CHARS:],
+                    "stderr": redact_log_text(result.stderr)[-_PULL_OUTPUT_TAIL_CHARS:],
                     "start_head": start,
                     "end_head": end,
                 }
             )
             if result.exit_code != 0:
+                recovery = (
+                    {"reason": _GITLAB_SSO_REASON, "action": _GITLAB_SSO_ACTION}
+                    if _GITLAB_SSO_REQUIRED in result.stderr.lower()
+                    else {}
+                )
                 return self._stop(
                     "PULL_FAILED",
                     f"pull_{number}",
@@ -232,6 +244,7 @@ def pull_main_twice(self) -> dict:
                         "status": "PULL_FAILED",
                         "failed_pull": number,
                         "results": results,
+                        **recovery,
                     },
                 )
         except GIT_OPERATION_FAILURES as exc:

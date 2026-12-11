@@ -195,6 +195,49 @@ def test_dns_loss_blocks_pulls_or_pnpm_preparation(
     assert engine.create_security_branch()["status"] == "BRANCH_CREATION_FAILED"
 
 
+def test_sso_pull_failure_stops_and_returns_redacted_sign_in_guidance(
+    tmp_path, corporate_dns
+):
+    """A rejected GitLab pull must not expose the sign-in token or retry."""
+    # Arrange
+    from unittest.mock import Mock
+
+    from gitlab_security_mcp.session.prechecks import (
+        _GITLAB_SSO_ACTION,
+        _GITLAB_SSO_REASON,
+    )
+
+    engine = Engine(tmp_path, gitlab=Mock(), advisory=Mock())
+    engine.state.status = "PRECHECK_PASSED"
+    engine.git = Mock()
+    engine.git.current_branch.return_value = "main"
+    engine.git.head.return_value = "unchanged"
+    endpoint = "https://gitlab.example/groups/example/-/saml/sso"
+    secret = "synthetic-ticket"
+    pull = ["pull", "--ff-only"]
+    engine.git.run.return_value = CommandResult(
+        ["git", *pull],
+        1,
+        "",
+        f"remote: Cannot find valid SSO session. Please sign in at {endpoint}?token={secret}",
+        0,
+        False,
+        None,
+        None,
+    )
+
+    # Act
+    result = engine.pull_main_twice()
+
+    # Assert
+    engine.git.run.assert_called_once_with(pull, check=False)
+    assert result["status"] == "PULL_FAILED"
+    assert result["reason"] == _GITLAB_SSO_REASON
+    assert result["action"] == _GITLAB_SSO_ACTION
+    assert result["results"][0]["stderr"].endswith(endpoint)
+    assert secret not in str(result)
+
+
 def test_open_checkout_wins_over_a_shared_repo_root(tmp_path, monkeypatch):
     """Each editor window uses the checkout it opened, not one shared path."""
     # Arrange

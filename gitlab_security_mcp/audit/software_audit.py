@@ -290,6 +290,32 @@ _SOURCE_SUFFIXES = {
     ".css",
     ".scss",
 }
+_GUIDANCE_NAMES = frozenset({"agents.md", "claude.md", ".cursorrules"})
+_GUIDANCE_DIRECTORIES = frozenset(
+    {
+        ".agents/agents",
+        ".agents/skills",
+        ".agents/rules",
+        ".github/instructions",
+        ".github/agents",
+        ".github/skills",
+        ".github/prompts",
+        ".cursor/rules",
+        ".cursor/agents",
+        ".cursor/skills",
+        ".claude/rules",
+        ".claude/agents",
+        ".claude/skills",
+        ".gemini/rules",
+        ".gemini/agents",
+        ".gemini/skills",
+    }
+)
+_GUIDANCE_SUFFIXES = (".md", ".mdc")
+_GUIDANCE_FILE_SUFFIXES = (".instructions.md", ".agent.md")
+_SKILL_FILE = "skill.md"
+_SKILLS_DIRECTORY = "skills"
+_COPILOT_INSTRUCTIONS = ".github/copilot-instructions.md"
 _AUDIT_SKIP = SKIP_DIRS | {
     "coverage",
     "vendor",
@@ -483,6 +509,19 @@ def append_coverage_appendix(report: Path, coverage: dict) -> None:
         )
     for phase, reason in sorted((coverage.get("not_applicable_phases") or {}).items()):
         appendix += f"Phase {phase} not applicable: {reason}\n"
+    context = coverage.get("review_context")
+    if context:
+        appendix += "\nProject guidance and documentation (host attestations):\n"
+        for item in context["guidance"]:
+            appendix += f"- Guidance `{item['path']}`: {item['assessment']}\n"
+        for item in context["documentation"]:
+            appendix += (
+                f"- {item['component']} {item['version']} "
+                f"(`{item['source_path']}`): {item['status']} {item['url']} "
+                f"- {item['assessment']}\n"
+            )
+        if context["stack_limitation"]:
+            appendix += f"- Stack limitation: {context['stack_limitation']}\n"
     if coverage.get("gitignored_file_count"):
         appendix += (
             f"Excluded by .gitignore (untracked and ignored by Git): "
@@ -880,6 +919,11 @@ def audit_inventory(
         exclusion["scanner_skipped_files"] = len(skipped.get(number, ()))
     return {
         "files": paths,
+        "guidance_files": sorted(
+            path.relative_to(root).as_posix()
+            for path in files
+            if _is_project_guidance(path.relative_to(root).as_posix())
+        ),
         "truncated": truncated,
         "reviews": {},
         "completed_phases": [],
@@ -887,6 +931,26 @@ def audit_inventory(
         "ci_exclusions": ci_exclusions,
         "gitignored_file_count": len(gitignored),
     }
+
+
+def _is_project_guidance(relative: str) -> bool:
+    """Identify project AI instruction and skill files, not their executable helpers."""
+    lowered = relative.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    return (
+        name in _GUIDANCE_NAMES
+        or lowered.endswith(_GUIDANCE_FILE_SUFFIXES)
+        or lowered == _COPILOT_INSTRUCTIONS
+        or lowered.endswith("/" + _COPILOT_INSTRUCTIONS)
+        or (name == _SKILL_FILE and _SKILLS_DIRECTORY in lowered.split("/")[:-1])
+        or (
+            lowered.endswith(_GUIDANCE_SUFFIXES)
+            and any(
+                ("/" + directory + "/") in ("/" + lowered)
+                for directory in _GUIDANCE_DIRECTORIES
+            )
+        )
+    )
 
 
 def forced_high_risk(relative: str) -> str | None:
@@ -1129,6 +1193,7 @@ def record_audit_coverage(
     updated = {
         **coverage,
         "files": current["files"],
+        "guidance_files": current["guidance_files"],
         "truncated": current["truncated"],
         "generated_exclusions": current["generated_exclusions"],
         "ci_exclusions": current["ci_exclusions"],

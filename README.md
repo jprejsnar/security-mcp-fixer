@@ -395,12 +395,26 @@ not compiler or build subprocesses.
 Audit coverage and handoffs have separate task-performance records. Long
 project names are shortened with a stable digest in report and archive names;
 atomic writes use short temporary names independent of the destination name.
+If GitLab rejects a pull because its SSO session is invalid, the run stops
+and tells you to sign in again. Pull results and command logs retain the
+sign-in URL's path but omit its query and fragment.
 
 The optional software audit report adds a **Potential Solution** column to
 each finding. Alongside the short **Solution** summary, it describes the
 specific code change the AI would make and a focused regression check.
 Conditional findings name what must be verified first. These are proposals,
 not applied fixes; selecting fixes still requires separate human approval.
+
+For new audits, the server discovers project AI instruction, rule, agent, and
+skill files and asks the host to record their applicability before source
+review. The host also records version-specific official documentation for the
+primary stack, or an explicit limitation when it cannot be reviewed. It reuses
+pages already read and opens additional pages only when a contract needs them.
+This reduces repeated context but does not impose a fixed token budget. The server
+checks the guidance list and hashes its files and the cited version sources; it
+appends the host's documentation receipts and limitations to the report. These
+are host attestations: the server cannot prove the AI read a page, identify
+every framework, or guarantee identical findings across AI runs.
 
 ### AI context size
 

@@ -16,7 +16,12 @@ import pytest
 from mcp.types import ClientCapabilities
 
 from gitlab_security_mcp import server, workflow
-from gitlab_security_mcp.audit.delivery import remember_audit_sources
+from gitlab_security_mcp.audit.delivery import (
+    AuditReviewContext,
+    record_review_context,
+    remember_audit_sources,
+    review_context_current,
+)
 from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
     REQUIRED_REPORT_SECTIONS,
@@ -108,6 +113,15 @@ def _context():
     context.elicit = AsyncMock()
     context.session.client_capabilities = None
     return context
+
+
+def _empty_review_context():
+    """Provide an explicit limitation for fixtures without declared stack versions."""
+    return {
+        "guidance": [],
+        "documentation": [],
+        "stack_limitation": "Fixture has no declared stack version.",
+    }
 
 
 def _record_human_audit(engine, choice="generate_report"):
@@ -510,6 +524,7 @@ def test_ordered_audit_consent_report_checkboxes_and_recorded_fix_report(
             progress={
                 "message": "All five review phases completed.",
                 "not_applicable_phases": _NOT_APPLICABLE,
+                "review_context": _empty_review_context(),
             },
         )
         selected = await server.choose_software_audit_action(
@@ -736,7 +751,7 @@ def test_render_audit_prompt_fills_the_date_and_revision():
         "Apply this prompt's sections from context; do not copy them into the reply"
         in flat
     )
-    assert "Do not read publisher documentation up front" in flat
+    assert "read relevant official documentation for the declared version" in flat
     assert "`rejected_leads`" in text and "`candidate_notes`" in text
     assert "Do not review those CI-excluded" not in flat
     assert "review from it instead of opening" not in flat
@@ -1402,10 +1417,165 @@ def test_audit_consent_withholds_source_until_the_generation_preflight(
     assert "generation_preflight" not in engine.state.software_audit
 
 
+def test_review_context_discovers_guidance_and_invalidates_changed_sources(tmp_path):
+    """Keep guidance and documentation attestations tied to current project files."""
+    # Arrange
+    for name in (
+        "AGENTS.md",
+        ".github/copilot-instructions.md",
+        ".cursor/rules/review.mdc",
+        ".github/skills/review/SKILL.md",
+        ".agents/skills/review/SKILL.md",
+        "pyproject.toml",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("project guidance or version\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    guidance = coverage["guidance_files"]
+    context = AuditReviewContext.model_validate(
+        {
+            "guidance": [
+                {"path": name, "assessment": "Applies to this checkout."}
+                for name in guidance
+            ],
+            "documentation": [
+                {
+                    "component": "Python",
+                    "version": "3.15",
+                    "source_path": "pyproject.toml",
+                    "url": "https://docs.python.org/3/",
+                    "status": "unavailable",
+                    "assessment": "Publisher page could not be reached.",
+                }
+            ],
+        }
+    )
+
+    # Act
+    coverage["review_context"] = record_review_context(tmp_path, coverage, context)
+    report = tmp_path / "report.md"
+    report.write_text("# Report\n", encoding="utf-8")
+    append_coverage_appendix(report, coverage)
+
+    # Assert
+    assert set(guidance) == {
+        "AGENTS.md",
+        ".github/copilot-instructions.md",
+        ".cursor/rules/review.mdc",
+        ".github/skills/review/SKILL.md",
+        ".agents/skills/review/SKILL.md",
+    }
+    assert review_context_current(tmp_path, coverage)
+    assert "unavailable https://docs.python.org/3/" in report.read_text(
+        encoding="utf-8"
+    )
+    (tmp_path / "pyproject.toml").write_text("changed\n", encoding="utf-8")
+    assert not review_context_current(tmp_path, coverage)
+    (tmp_path / "pyproject.toml").write_text(
+        "project guidance or version\n", encoding="utf-8"
+    )
+    (tmp_path / "CLAUDE.md").write_text("New guidance\n", encoding="utf-8")
+    assert not review_context_current(tmp_path, coverage)
+
+
+def test_review_context_rejects_missing_guidance_and_unsafe_documentation(tmp_path):
+    """Do not accept an incomplete guidance list or non-HTTPS publisher URL."""
+    # Arrange
+    (tmp_path / "AGENTS.md").write_text("Rules\n", encoding="utf-8")
+    coverage = audit_inventory(tmp_path)
+    missing = AuditReviewContext.model_validate(_empty_review_context())
+
+    # Act
+    with pytest.raises(ValueError, match="every discovered project guidance"):
+        record_review_context(tmp_path, coverage, missing)
+    # Assert
+    with pytest.raises(ValueError, match="HTTPS"):
+        AuditReviewContext.model_validate(
+            {
+                "guidance": [],
+                "documentation": [
+                    {
+                        "component": "Python",
+                        "version": "3.15",
+                        "source_path": "AGENTS.md",
+                        "url": "http://example.org/docs",
+                        "status": "read",
+                        "assessment": "Contract.",
+                    }
+                ],
+            }
+        )
+
+
+def test_audit_requires_review_context_before_source_and_completion(
+    tmp_path, monkeypatch
+):
+    """Do not release the batch or accept a stale context for a new audit."""
+    # Arrange
+    engine = _engine(tmp_path / "checkout")
+    (engine.repo_root / "AGENTS.md").write_text("Rules\n", encoding="utf-8")
+    (engine.repo_root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_engine_for", lambda root: engine)
+    monkeypatch.setenv("PROGRESS_CONSOLE", "off")
+    initial = _record_human_audit(engine)
+    review_context = {
+        "guidance": [{"path": "AGENTS.md", "assessment": "Applies."}],
+        "documentation": [
+            {
+                "component": "Python",
+                "version": "unknown",
+                "source_path": "pyproject.toml",
+                "url": "https://docs.python.org/3/",
+                "status": "unavailable",
+                "assessment": "Publisher page unavailable.",
+            }
+        ],
+        "stack_limitation": "Runtime version is not declared.",
+    }
+
+    async def exercise():
+        """Submit missing, complete, and then stale context."""
+        missing = await server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={"generation_preflight_done": True},
+        )
+        accepted = await server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={
+                "generation_preflight_done": True,
+                "review_context": review_context,
+            },
+        )
+        (engine.repo_root / "AGENTS.md").write_text("Changed rules\n", encoding="utf-8")
+        stale = await server.choose_software_audit_action(
+            _context(), str(engine.repo_root), report_ready=True
+        )
+        return missing, accepted, stale
+
+    # Act
+    missing, accepted, stale = asyncio.run(exercise())
+
+    # Assert
+    assert initial["guidance_files"] == ["AGENTS.md"]
+    assert missing["status"] == "ERROR" and "review_context" in missing["reason"]
+    assert accepted["status"] == "AUDIT_IN_PROGRESS" and "next_sources" in accepted
+    assert stale["status"] == "ERROR" and "changed" in stale["reason"]
+
+
 @pytest.mark.parametrize(
     "progress, accepted",
     [
-        ({"generation_preflight_done": True, "generated_exclusions": []}, True),
+        (
+            {
+                "generation_preflight_done": True,
+                "generated_exclusions": [],
+                "review_context": _empty_review_context(),
+            },
+            True,
+        ),
         ({"generated_exclusions": []}, False),
         ({"generation_preflight_done": True, "message": ""}, False),
     ],
@@ -2213,7 +2383,11 @@ def test_rejected_receipt_keeps_valid_ones_and_resends_no_source(tmp_path, monke
         server.choose_software_audit_action(
             _context(),
             str(engine.repo_root),
-            progress={"message": "preflight", "generation_preflight_done": True},
+            progress={
+                "message": "preflight",
+                "generation_preflight_done": True,
+                "review_context": _empty_review_context(),
+            },
         )
     )
     unexplained = _receipt("b.py", risk="high")
@@ -2311,7 +2485,11 @@ def test_audit_partial_receipts_reuse_source_but_changes_and_resume_replay_it(
         first = await server.choose_software_audit_action(
             _context(),
             root,
-            progress={"message": "preflight", "generation_preflight_done": True},
+            progress={
+                "message": "preflight",
+                "generation_preflight_done": True,
+                "review_context": _empty_review_context(),
+            },
         )
         partial = await server.choose_software_audit_action(
             _context(), root, progress={"message": "batch", "files": [_receipt("a.py")]}
@@ -2355,6 +2533,7 @@ def test_report_guide_is_sent_once_and_notes_only_when_changed(tmp_path, monkeyp
                 progress={
                     "message": "batch",
                     "generation_preflight_done": True,
+                    "review_context": _empty_review_context(),
                     "files": [receipt],
                 },
             )
@@ -2476,6 +2655,7 @@ def test_progress_draft_is_persisted_but_cannot_be_accepted_as_a_finished_report
             str(engine.repo_root),
             progress={
                 "message": "Read the entry and caller.",
+                "review_context": _empty_review_context(),
                 "files": [
                     _receipt(
                         "app.java",
@@ -2590,6 +2770,7 @@ def test_scan_progress_then_report_ready_opens_the_exact_report(tmp_path, monkey
                 "reviewed_files": 2,
                 "total_files": 4,
                 "generation_preflight_done": True,
+                "review_context": _empty_review_context(),
             },
         )
         assert progress["progress"]["reviewed_files"] == 2
@@ -2652,6 +2833,14 @@ def test_report_ready_never_uses_an_unrelated_report(
             engine,
             "fix_from_report",
             select_after_report=True,
+        )
+        await server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={
+                "message": "Context reviewed.",
+                "review_context": _empty_review_context(),
+            },
         )
         _report(
             home, "### 7. Selectable findings\n- R99 | Low | old.cs:1 | Old finding\n"
@@ -2753,6 +2942,14 @@ def test_report_ready_requests_the_required_format_once(tmp_path, monkeypatch):
             engine,
             "fix_from_report",
             select_after_report=True,
+        )
+        await server.choose_software_audit_action(
+            _context(),
+            str(engine.repo_root),
+            progress={
+                "message": "Context reviewed.",
+                "review_context": _empty_review_context(),
+            },
         )
         await asyncio.to_thread(
             Path(initial["output_path"]).write_text,
@@ -2885,6 +3082,14 @@ def test_background_handoff_stays_visible_after_the_starting_request(
 
         async def finish(context):
             """Record a completed empty scan through the actual middleware."""
+            await server.choose_software_audit_action(
+                _context(),
+                str(engine.repo_root),
+                progress={
+                    "message": "Context reviewed.",
+                    "review_context": _empty_review_context(),
+                },
+            )
             ready = await server.choose_software_audit_action(
                 _context(), str(engine.repo_root), report_ready=True
             )
@@ -3243,6 +3448,16 @@ def test_failed_audit_offer_is_explicit_and_does_not_authorize_an_action(
         asyncio.CancelledError() if interrupted else RuntimeError("Host form failed")
     )
     initial = asyncio.run(server.complete_security_run(context, str(tmp_path)))
+    asyncio.run(
+        server.choose_software_audit_action(
+            context,
+            str(tmp_path),
+            progress={
+                "message": "Context reviewed.",
+                "review_context": _empty_review_context(),
+            },
+        )
+    )
     Path(initial.structured_content["software_audit"]["output_path"]).write_text(
         _compliant_report(
             "### 7. Selectable findings\n- R01 | Low | App.cs:1 | Local defect\n"
@@ -3685,6 +3900,7 @@ def test_partial_review_is_rejected_but_one_evidenced_finding_is_allowed(
             str(root),
             progress={
                 "message": "Read controller",
+                "review_context": _empty_review_context(),
                 "files": [receipt("Controller.java")],
                 "completed_phases": ["entry_points"],
             },
@@ -3745,6 +3961,7 @@ def test_changed_files_invalidate_a_completed_review(tmp_path, monkeypatch):
             str(root),
             progress={
                 "message": "Read service and callers",
+                "review_context": _empty_review_context(),
                 "files": [
                     _receipt(
                         source.name,

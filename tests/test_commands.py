@@ -1270,6 +1270,30 @@ def test_command_log_redacts_an_identifier_across_the_flush_boundary():
     assert suffix in text
 
 
+def test_command_log_redacts_sso_url_across_the_flush_boundary():
+    """Keep the sign-in endpoint but never write the URL's secret suffix."""
+    # Arrange
+    from io import StringIO
+
+    from gitlab_security_mcp.commands import _MAX_LOG_IDENTIFIER_CHARS, _RedactedLog
+    from gitlab_security_mcp.util import redact_log_text
+
+    endpoint = "https://gitlab.example/groups/example/-/saml/sso"
+    secret = "synthetic-ticket"
+    query = f"?token={secret}#fragment"
+    suffix = "x" * (_MAX_LOG_IDENTIFIER_CHARS - len(query) // 2)
+    log = StringIO()
+    writer = _RedactedLog(log)
+
+    # Act
+    writer.write(f"Sign in: {endpoint}{query} {suffix}")
+    writer.close()
+
+    # Assert
+    assert log.getvalue() == f"Sign in: {endpoint} {suffix}"
+    assert redact_log_text(f'"{endpoint}{query}"') == f'"{endpoint}"'
+
+
 def test_ai_token_log_splits_each_task_and_omits_billed_usage(
     caplog, monkeypatch, tmp_path
 ):

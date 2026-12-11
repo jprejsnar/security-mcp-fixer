@@ -63,6 +63,10 @@ _EMAIL_MARKER = "@"
 _MEMORY_KIND = "working_set" if os.name == "nt" else "peak_rss"
 _URL_WITH_USERINFO = re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@")
 _URL_QUERY_OR_FRAGMENT = re.compile(r"(?i)(https?://[^\s?#]+)[?#][^\s]*")
+_SAML_SSO_URL_QUERY = re.compile(
+    r"""(?i)(https?://[^\s?#"'<>]+/-/saml/sso)[?#][^\s"'<>]*"""
+)
+_KEEP_URL_PATH = r"\1"
 _REDACTED_EMAIL = "[redacted-email]"
 _REDACTED_PHONE = "[redacted-phone]"
 _REDACTED_SSN = "[redacted-ssn]"
@@ -1264,7 +1268,9 @@ def redact_log_text(text: str) -> str:
     stays, including a date of birth that has no field label. Clinical prose
     has no reliable pattern and is not detected here.
     """
-    cleaned = redact(text, environment_secrets())
+    cleaned = redact(
+        _SAML_SSO_URL_QUERY.sub(_KEEP_URL_PATH, text), environment_secrets()
+    )
     if _EMAIL_MARKER in cleaned:
         cleaned = _EMAIL_ADDRESS.sub(_REDACTED_EMAIL, cleaned)
     cleaned = _PHONE_NUMBER.sub(_REDACTED_PHONE, cleaned)
@@ -1291,7 +1297,7 @@ def _sensitive_spans(text: str) -> list[tuple[int, int]]:
     """Return spans redact_log_text would replace, including those not yet flushed."""
     spans = [
         match.span()
-        for pattern in (_PHONE_NUMBER, _SSN, _LABELED_IDENTIFIER)
+        for pattern in (_PHONE_NUMBER, _SSN, _LABELED_IDENTIFIER, _SAML_SSO_URL_QUERY)
         for match in pattern.finditer(text)
     ]
     if _EMAIL_MARKER in text:

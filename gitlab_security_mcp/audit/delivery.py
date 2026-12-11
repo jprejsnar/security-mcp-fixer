@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -23,9 +24,11 @@ from gitlab_security_mcp.audit.software_audit import (
     CHECKLIST_CATEGORIES,
     NO_SELECTABLE_FINDINGS,
     REVIEW_PHASES,
+    _file_sha256,
     audit_fix_rules,
     audit_format_issues,
     audit_has_no_findings,
+    audit_inventory,
     audit_items,
     audit_report_is_draft,
     audit_report_path,
@@ -82,6 +85,139 @@ _BLOCKED_SOURCE_ACTION = (
     "them. Report the blocker and continue reviewing safe paths."
 )
 _UNSAFE_AUDIT_SOURCE = "Audit source is not a regular file inside the checkout."
+_REVIEW_CONTEXT_REQUIRED = "review_context_required"
+_REVIEW_CONTEXT = "review_context"
+_CONTEXT_MISSING = (
+    "Submit progress.review_context with all discovered guidance and stack "
+    "documentation before completing the audit."
+)
+_CONTEXT_CHANGED = (
+    "Project guidance or a documentation source file changed; review and submit "
+    "progress.review_context again."
+)
+_CONTEXT_GUIDANCE_MISMATCH = (
+    "Review context must list every discovered project guidance file exactly once."
+)
+_CONTEXT_SOURCE_INVALID = "Review context source is not a regular checkout file: {}"
+_CONTEXT_DOCUMENTATION_REQUIRED = (
+    "Review context needs documentation for the detected stack or a stack limitation."
+)
+_CONTEXT_HTTPS_REQUIRED = "Documentation URL must be an HTTPS URL without credentials."
+_CONTEXT_BLANK = "Review context fields must not be blank."
+_DOCUMENTATION_STATUSES = frozenset({"read", "unavailable"})
+_CONTEXT_STATUS_INVALID = "Documentation status must be read or unavailable."
+_CONTEXT_OPERATION = "software audit review context"
+_CONTEXT_VALIDATION_OPERATION = "software audit review context validation"
+
+
+class AuditGuidanceReceipt(BaseModel):
+    """Host attestation for a discovered project guidance file."""
+
+    path: str = Field(min_length=1)
+    assessment: str = Field(
+        min_length=1, description="What applies, or why it does not."
+    )
+
+    @field_validator("path", "assessment")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        """Reject whitespace-only guidance attestations."""
+        if not value.strip():
+            raise ValueError(_CONTEXT_BLANK)
+        return value
+
+
+class AuditDocumentationReceipt(BaseModel):
+    """Host attestation for a version-specific official documentation page."""
+
+    component: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    source_path: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+    status: str = Field(description="Use read or unavailable.")
+    assessment: str = Field(
+        min_length=1,
+        description="Relevant contract and version, or the reason the page was unavailable.",
+    )
+
+    @field_validator("component", "version", "source_path", "assessment")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        """Reject whitespace-only documentation fields."""
+        if not value.strip():
+            raise ValueError(_CONTEXT_BLANK)
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _https_documentation(cls, value: str) -> str:
+        """Require a credential-free HTTPS documentation URL."""
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            raise ValueError(_CONTEXT_HTTPS_REQUIRED)
+        return value
+
+    @field_validator("status")
+    @classmethod
+    def _known_status(cls, value: str) -> str:
+        """Accept only a read receipt or an unavailable-page limitation."""
+        if value not in _DOCUMENTATION_STATUSES:
+            raise ValueError(_CONTEXT_STATUS_INVALID)
+        return value
+
+
+class AuditReviewContext(BaseModel):
+    """Record the host's guidance and stack-documentation preflight."""
+
+    guidance: list[AuditGuidanceReceipt]
+    documentation: list[AuditDocumentationReceipt]
+    stack_limitation: str = ""
+
+    @model_validator(mode="after")
+    def _documentation_or_limitation(self) -> AuditReviewContext:
+        """Require documentation receipts or an explicit stack limitation."""
+        if not self.documentation and not self.stack_limitation.strip():
+            raise ValueError(_CONTEXT_DOCUMENTATION_REQUIRED)
+        return self
+
+
+def record_review_context(
+    root: Path, coverage: dict, context: AuditReviewContext
+) -> dict:
+    """Validate discovered paths and bind host attestations to current checkout bytes."""
+    data = context.model_dump()
+    paths = [item["path"] for item in data["guidance"]]
+    if len(paths) != len(set(paths)) or set(paths) != set(coverage["guidance_files"]):
+        raise ValueError(_CONTEXT_GUIDANCE_MISMATCH)
+    for item in [*data["guidance"], *data["documentation"]]:
+        name = item.get("path") or item["source_path"]
+        path = resolve_inside(root, name)
+        if path is None or not path.is_file():
+            raise ValueError(_CONTEXT_SOURCE_INVALID.format(name))
+        item["sha256"] = _file_sha256(path)
+    return data
+
+
+def review_context_current(root: Path, coverage: dict) -> bool:
+    """Detect guidance additions or changed inputs since the host's attestation."""
+    context = coverage.get(_REVIEW_CONTEXT)
+    if not context:
+        return False
+    current = audit_inventory(
+        root, generated_exclusions=coverage.get("generated_exclusions")
+    )
+    if set(current["guidance_files"]) != {item["path"] for item in context["guidance"]}:
+        return False
+    for item in [*context["guidance"], *context["documentation"]]:
+        path = resolve_inside(root, item.get("path") or item["source_path"])
+        if path is None or not path.is_file() or _file_sha256(path) != item["sha256"]:
+            return False
+    return True
 
 
 class AuditReviewedFile(BaseModel):
@@ -182,6 +318,10 @@ class SoftwareAuditProgress(BaseModel):
         default=False,
         strict=True,
         description="True once every project's generator configuration was read and its outputs registered.",
+    )
+    review_context: AuditReviewContext | None = Field(
+        default=None,
+        description="Project guidance and version-specific official documentation reviewed before source review.",
     )
     completed_phases: list[str] = Field(default_factory=list)
     not_applicable_phases: dict[str, str] = Field(
@@ -761,6 +901,8 @@ def _audit_review_handoff(
         remaining,
         preflight_done=bool(coverage.get(mcp_server._AUDIT_PREFLIGHT_KEY)),
     )
+    if coverage.get(_REVIEW_CONTEXT_REQUIRED) and not coverage.get(_REVIEW_CONTEXT):
+        handoff["guidance_files"] = coverage.get("guidance_files", [])
     batch = handoff["next_files"]
     if gaps is not None:
         response["coverage_gaps"] = {
@@ -855,6 +997,7 @@ def _software_audit_result(
     if choice == "generate_report" or select_after_report:
         destination = audit_report_path(project_name, when, engine.repo_root)
         coverage = mcp_server.audit_inventory(engine.repo_root)
+        coverage[_REVIEW_CONTEXT_REQUIRED] = True
         result = {
             "status": "GENERATE_AUDIT_REPORT",
             "choice": choice,
@@ -896,6 +1039,7 @@ def _software_audit_result(
                     result["coverage"]["files"],
                     preflight_done=False,
                 ),
+                "guidance_files": coverage["guidance_files"],
             },
             allow_reuse=False,
         )
