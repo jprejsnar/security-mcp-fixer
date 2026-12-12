@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["anyio>=4.16.0,<5", "pytest>=9.2.0", "pytest-xdist>=3.8.0,<4", "ruff>=0.17.6,<1"]
+dev = ["anyio>=4.16.0,<5", "pytest>=9.2.0", "pytest-xdist>=3.9.0,<4", "ruff>=0.17.7,<1"]
 
 [project.scripts]
 gitlab-security-mcp = "gitlab_security_mcp.server:main"

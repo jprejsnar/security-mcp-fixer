@@ -33,6 +33,10 @@ Python runtime and still exits with a console error in non-interactive use.
 The instructions distinguish saved Copilot tool approvals from human decisions
 inside a remediation run.
 
+Dev requirements now require Ruff 0.17.7 and pytest-xdist 3.9.0. Those are the
+newest stable releases inside the existing bounds that still support Python
+3.15.2. The other direct requirements were already at that newest release.
+
 ## 2026-12-10
 
 A failed fan-out no longer waits forever for a sibling that is still running.
